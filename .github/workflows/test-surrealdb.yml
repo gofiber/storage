@@ -32,6 +32,9 @@ jobs:
         go-version:
           - 1.26.x
           - 1.27.x
+        surrealdb:
+          - 'v2'
+          - 'v3'
     steps:
       - name: Fetch Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,7 +46,7 @@ jobs:
           cache-dependency-path: surrealdb/go.sum
       - name: Run Test
         env:
-          TEST_SURREALDB_IMAGE: "surrealdb/surrealdb:v2"
+          TEST_SURREALDB_IMAGE: "surrealdb/surrealdb:${{ matrix.surrealdb }}"
         uses: gofiber/.github/.github/actions/gotestsum@main
         with:
           working-directory: ./surrealdb
