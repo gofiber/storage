@@ -570,7 +570,8 @@ updates:
       directories:
           - "/s*"
           - "/t*"
-          - "/t*/*"
+          # testhelpers/* left out: bumped alone they get ahead of the modules that
+          # replace them (#3897); bump them by hand and tidy those modules in the same PR
       labels:
           - "🤖 Dependencies"
       schedule:
