@@ -23,9 +23,7 @@ import (
 
 var (
 	// surrealDb is the default image used for running surrealdb in tests.
-	// Pinned to v2: SurrealDB v3 no longer creates namespaces/databases
-	// implicitly on USE, which the storage implementation relies on.
-	surrealDb                   = "surrealdb/surrealdb:v2"
+	surrealDb                   = "surrealdb/surrealdb:v3"
 	surrealDbImageEnvVar string = "TEST_SURREALDB_IMAGE"
 	surrealDbUser        string = "root"
 	surrealDbPass        string = "root"
@@ -431,6 +429,64 @@ func Test_Surrealdb_NewWithContext_BadCredentials(t *testing.T) {
 	})
 	var rpcErr *connection.RPCError
 	require.ErrorAs(t, err, &rpcErr)
+}
+
+func Test_Surrealdb_NewWithContext_DefinesNamespaceAndDatabase(t *testing.T) {
+	cfg := newTestConfig(t)
+	cfg.Namespace = "fiber-ns `quoted` \\ name"
+	cfg.Database = "fiber-db `quoted` \\ name"
+
+	for range 2 {
+		testStore := New(cfg)
+		require.NoError(t, testStore.Set("john", []byte("doe"), 0))
+
+		result, err := testStore.Get("john")
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), result)
+		require.NoError(t, testStore.Close())
+	}
+}
+
+func Test_Surrealdb_NewWithContext_ViewerUsesExistingNamespace(t *testing.T) {
+	cfg := newTestConfig(t)
+	owner := New(cfg)
+	t.Cleanup(func() { require.NoError(t, owner.Close()) })
+	require.NoError(t, owner.Set("john", []byte("doe"), 0))
+
+	_, err := surrealdbclient.Query[any](context.Background(), owner.Conn(),
+		"DEFINE USER IF NOT EXISTS fiber_viewer ON ROOT PASSWORD 'fiber_viewer' ROLES VIEWER;", nil)
+	require.NoError(t, err)
+
+	cfg.Username = "fiber_viewer"
+	cfg.Password = "fiber_viewer"
+	viewer := New(cfg)
+	t.Cleanup(func() { require.NoError(t, viewer.Close()) })
+
+	result, err := viewer.Get("john")
+	require.NoError(t, err)
+	require.Equal(t, []byte("doe"), result)
+}
+
+func Test_Surrealdb_QuoteIdent(t *testing.T) {
+	require.Equal(t, "`fiber_storage`", quoteIdent("fiber_storage"))
+	require.Equal(t, "`a-b c`", quoteIdent("a-b c"))
+	require.Equal(t, "`a\\`b`", quoteIdent("a`b"))
+	require.Equal(t, "`a\\\\b`", quoteIdent(`a\b`))
+	require.Equal(t, "`a\\\\\\`b`", quoteIdent("a\\`b"))
+}
+
+func Test_Surrealdb_IsPermissionError(t *testing.T) {
+	denied := &surrealdbclient.QueryError{Message: "IAM error: Not enough permissions to perform this action"}
+	other := &surrealdbclient.QueryError{Message: "Parse error: unexpected token"}
+
+	require.False(t, isPermissionError(nil))
+	require.False(t, isPermissionError(errors.New("IAM error: Not enough permissions to perform this action")))
+	require.False(t, isPermissionError(other))
+	require.False(t, isPermissionError(errors.Join(denied, other)))
+	require.False(t, isPermissionError(errors.Join(denied, errors.New("connection reset"))))
+
+	require.True(t, isPermissionError(denied))
+	require.True(t, isPermissionError(errors.Join(denied, denied)))
 }
 
 func Test_Surrealdb_EmptyKeyAndValue(t *testing.T) {

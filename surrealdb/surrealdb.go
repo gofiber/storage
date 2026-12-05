@@ -62,11 +62,6 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 		_ = db.Close(closeCtx)
 	}
 
-	if err = db.Use(ctx, cfg.Namespace, cfg.Database); err != nil {
-		closeOwned()
-		panic(err)
-	}
-
 	authData := &surrealdb.Auth{
 		Username: cfg.Username,
 		Password: cfg.Password,
@@ -83,7 +78,49 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 		panic(err)
 	}
 
+	if err = defineNamespaceAndDatabase(ctx, db, cfg.Namespace, cfg.Database); err != nil {
+		closeOwned()
+		panic(err)
+	}
+
+	if err = db.Use(ctx, cfg.Namespace, cfg.Database); err != nil {
+		closeOwned()
+		panic(err)
+	}
+
 	return newStorage(db, true, cfg)
+}
+
+func defineNamespaceAndDatabase(ctx context.Context, db *surrealdb.DB, namespace, database string) error {
+	_, err := surrealdb.Query[any](ctx, db,
+		"DEFINE NAMESPACE IF NOT EXISTS "+quoteIdent(namespace)+"; USE NS "+quoteIdent(namespace)+
+			"; DEFINE DATABASE IF NOT EXISTS "+quoteIdent(database)+";",
+		nil,
+	)
+	if isPermissionError(err) {
+		return nil
+	}
+	return err
+}
+
+var identEscaper = strings.NewReplacer(`\`, `\\`, "`", "\\`")
+
+func quoteIdent(name string) string {
+	return "`" + identEscaper.Replace(name) + "`"
+}
+
+func isPermissionError(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := joined.Unwrap()
+		for _, e := range errs {
+			if !isPermissionError(e) {
+				return false
+			}
+		}
+		return len(errs) > 0
+	}
+	queryErr, ok := err.(*surrealdb.QueryError)
+	return ok && strings.Contains(strings.ToLower(queryErr.Message), "not enough permissions")
 }
 
 // NewFromConnection creates a SurrealDB storage on an existing client, which stays the caller's to close.
