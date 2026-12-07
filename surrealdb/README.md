@@ -149,15 +149,15 @@ func main() {
     }
     defer db.Close(ctx)
 
-    if err := db.Use(ctx, "fiber", "fiber"); err != nil {
-        panic(err)
-    }
-
     token, err := db.SignIn(ctx, &surrealdb.Auth{Username: "root", Password: "root"})
     if err != nil {
         panic(err)
     }
     if err := db.Authenticate(ctx, token); err != nil {
+        panic(err)
+    }
+
+    if err := db.Use(ctx, "fiber", "fiber"); err != nil {
         panic(err)
     }
 
