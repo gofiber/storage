@@ -38,7 +38,7 @@ func (s *Storage) List() ([]byte, error) {
 
 **Note:** Expirations are stored with a one-second granularity and rounded up, so an entry is never dropped before its expiration but may outlive it by up to a second.
 
-**Note:** `New` and `NewWithContext` sign in first, then define the configured namespace and database if they do not exist yet, because SurrealDB v3 no longer creates them when they are selected. A user who may not define them, such as one with the `VIEWER` role, needs them to exist already.
+**Note:** `New` and `NewWithContext` sign in before they select the namespace and database. On SurrealDB v3, selecting them creates them only for a user who may define them; a user with the `VIEWER` role needs them to exist already.
 
 ### Installation
 
@@ -128,7 +128,7 @@ GCInterval:       time.Second * 10,
 ```
 
 ### Using an Existing SurrealDB Connection
-If your application already holds a `*surrealdb.DB`, you can build the storage on it instead of connecting a second time. Selecting the namespace and database and signing in stay yours to do; only the `DefaultTable` and `GCInterval` options are read. On SurrealDB v3 the namespace and database must exist before you select them.
+If your application already holds a `*surrealdb.DB`, you can build the storage on it instead of connecting a second time. Selecting the namespace and database and signing in stay yours to do; only the `DefaultTable` and `GCInterval` options are read. On SurrealDB v3, sign in before you select the namespace and database, or make sure they exist.
 
 The connection stays yours to close: `Close` on a storage built this way stops the garbage collector but leaves the connection open, so the rest of your application keeps working. The storage itself is closed: any operation on it afterwards returns `ErrClosed`.
 

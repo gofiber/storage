@@ -431,10 +431,10 @@ func Test_Surrealdb_NewWithContext_BadCredentials(t *testing.T) {
 	require.ErrorAs(t, err, &rpcErr)
 }
 
-func Test_Surrealdb_NewWithContext_DefinesNamespaceAndDatabase(t *testing.T) {
+func Test_Surrealdb_NewWithContext_CreatesNamespaceAndDatabase(t *testing.T) {
 	cfg := newTestConfig(t)
-	cfg.Namespace = "fiber-ns `quoted` \\ name"
-	cfg.Database = "fiber-db `quoted` \\ name"
+	cfg.Namespace = "fiber_new_ns"
+	cfg.Database = "fiber_new_db"
 
 	for range 2 {
 		testStore := New(cfg)
@@ -465,28 +465,6 @@ func Test_Surrealdb_NewWithContext_ViewerUsesExistingNamespace(t *testing.T) {
 	result, err := viewer.Get("john")
 	require.NoError(t, err)
 	require.Equal(t, []byte("doe"), result)
-}
-
-func Test_Surrealdb_QuoteIdent(t *testing.T) {
-	require.Equal(t, "`fiber_storage`", quoteIdent("fiber_storage"))
-	require.Equal(t, "`a-b c`", quoteIdent("a-b c"))
-	require.Equal(t, "`a\\`b`", quoteIdent("a`b"))
-	require.Equal(t, "`a\\\\b`", quoteIdent(`a\b`))
-	require.Equal(t, "`a\\\\\\`b`", quoteIdent("a\\`b"))
-}
-
-func Test_Surrealdb_IsPermissionError(t *testing.T) {
-	denied := &surrealdbclient.QueryError{Message: "IAM error: Not enough permissions to perform this action"}
-	other := &surrealdbclient.QueryError{Message: "Parse error: unexpected token"}
-
-	require.False(t, isPermissionError(nil))
-	require.False(t, isPermissionError(errors.New("IAM error: Not enough permissions to perform this action")))
-	require.False(t, isPermissionError(other))
-	require.False(t, isPermissionError(errors.Join(denied, other)))
-	require.False(t, isPermissionError(errors.Join(denied, errors.New("connection reset"))))
-
-	require.True(t, isPermissionError(denied))
-	require.True(t, isPermissionError(errors.Join(denied, denied)))
 }
 
 func Test_Surrealdb_EmptyKeyAndValue(t *testing.T) {
