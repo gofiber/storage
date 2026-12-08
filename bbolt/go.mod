@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/gofiber/utils/v2 v2.6.6
 	github.com/stretchr/testify v1.12.1
-	go.etcd.io/bbolt v1.5.0
+	go.etcd.io/bbolt v1.5.1
 )
 
 require (
