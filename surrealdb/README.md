@@ -38,9 +38,11 @@ func (s *Storage) List() ([]byte, error) {
 
 **Note:** Expirations are stored with a one-second granularity and rounded up, so an entry is never dropped before its expiration but may outlive it by up to a second.
 
+**Note:** `New` and `NewWithContext` sign in before they select the namespace and database. On SurrealDB v3, selecting them creates them only for a user who may define them; a user with the `VIEWER` role needs them to exist already.
+
 ### Installation
 
-SurrealDB is tested on latest two version of Golang.
+SurrealDB is tested on latest two version of Golang, against SurrealDB v2 and v3.
 Make sure to initialize a Go module first if you haven’t already:
 
 ```bash
@@ -126,7 +128,7 @@ GCInterval:       time.Second * 10,
 ```
 
 ### Using an Existing SurrealDB Connection
-If your application already holds a `*surrealdb.DB`, you can build the storage on it instead of connecting a second time. Selecting the namespace and database and signing in stay yours to do; only the `DefaultTable` and `GCInterval` options are read.
+If your application already holds a `*surrealdb.DB`, you can build the storage on it instead of connecting a second time. Selecting the namespace and database and signing in stay yours to do; only the `DefaultTable` and `GCInterval` options are read. On SurrealDB v3, sign in before you select the namespace and database, or make sure they exist.
 
 The connection stays yours to close: `Close` on a storage built this way stops the garbage collector but leaves the connection open, so the rest of your application keeps working. The storage itself is closed: any operation on it afterwards returns `ErrClosed`.
 
@@ -147,15 +149,15 @@ func main() {
     }
     defer db.Close(ctx)
 
-    if err := db.Use(ctx, "fiber", "fiber"); err != nil {
-        panic(err)
-    }
-
     token, err := db.SignIn(ctx, &surrealdb.Auth{Username: "root", Password: "root"})
     if err != nil {
         panic(err)
     }
     if err := db.Authenticate(ctx, token); err != nil {
+        panic(err)
+    }
+
+    if err := db.Use(ctx, "fiber", "fiber"); err != nil {
         panic(err)
     }
 
