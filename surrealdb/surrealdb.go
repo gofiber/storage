@@ -62,11 +62,6 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 		_ = db.Close(closeCtx)
 	}
 
-	if err = db.Use(ctx, cfg.Namespace, cfg.Database); err != nil {
-		closeOwned()
-		panic(err)
-	}
-
 	authData := &surrealdb.Auth{
 		Username: cfg.Username,
 		Password: cfg.Password,
@@ -79,6 +74,11 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 	}
 
 	if err = db.Authenticate(ctx, token); err != nil {
+		closeOwned()
+		panic(err)
+	}
+
+	if err = db.Use(ctx, cfg.Namespace, cfg.Database); err != nil {
 		closeOwned()
 		panic(err)
 	}
