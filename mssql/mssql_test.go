@@ -353,7 +353,7 @@ func Test_MSSQL_Key_Too_Long(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte("doe"), result)
 
-	require.ErrorContains(t, store.Set(longest+"k", []byte("doe"), 0), "key too long")
+	require.ErrorIs(t, store.Set(longest+"k", []byte("doe"), 0), ErrInvalidKey)
 	result, err = store.Get(longest + "k")
 	require.NoError(t, err)
 	require.Nil(t, result)
@@ -368,7 +368,7 @@ func Test_MSSQL_Key_Trailing_NUL(t *testing.T) {
 	require.NoError(t, store.Set("x", []byte("doe"), 0))
 
 	for _, key := range []string{"x\x00", "x\x00\x00", "\x00"} {
-		require.ErrorContains(t, store.Set(key, []byte("other"), 0), "ends with a NUL byte", "%q", key)
+		require.ErrorIs(t, store.Set(key, []byte("other"), 0), ErrInvalidKey, "%q", key)
 
 		result, err := store.Get(key)
 		require.NoError(t, err)

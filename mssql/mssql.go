@@ -19,6 +19,10 @@ import (
 // ErrClosed is returned by every operation attempted after Close.
 var ErrClosed = errors.New("mssql: storage is closed")
 
+// ErrInvalidKey is returned by Set for a key the key column cannot hold: one longer than 256 bytes, or one that ends
+// with a NUL byte, which SQL Server cannot tell from the same key without it.
+var ErrInvalidKey = errors.New("mssql: key must be at most 256 bytes long and must not end with a NUL byte")
+
 // maxKeyLen is the width of the binary key column, which holds any key of the old VARCHAR(64) column.
 const maxKeyLen = 256
 
@@ -300,11 +304,8 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 		return nil
 	}
 	// The server would refuse a key wider than the column, or with ANSI_WARNINGS off cut it to another key's.
-	if len(key) > maxKeyLen {
-		return fmt.Errorf("mssql: key too long: %d bytes, the limit is %d", len(key), maxKeyLen)
-	}
-	if endsWithNUL(key) {
-		return errors.New("mssql: key ends with a NUL byte, which SQL Server ignores when it compares keys")
+	if len(key) > maxKeyLen || endsWithNUL(key) {
+		return ErrInvalidKey
 	}
 
 	var expSeconds int64
