@@ -263,6 +263,7 @@ func TestCouchbase_ErrorPaths(t *testing.T) {
 		var kvErr *gocb.KeyValueError
 		require.ErrorAs(t, err, &kvErr)
 		require.ErrorIs(t, err, gocb.ErrInvalidArgument)
+		require.EqualError(t, err, "couchbase: invalid argument")
 		require.Nil(t, val)
 	})
 
@@ -493,4 +494,55 @@ func TestClose_IsIdempotent(t *testing.T) {
 	require.NoError(t, store.Close())
 	require.NoError(t, store.Close())
 	require.True(t, store.isClosed())
+}
+
+func TestOperations_ErrorTextHasNoContext(t *testing.T) {
+	store := newUnreachableStore(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	// gocb's own text is the cause followed by " | {...}".
+	_, err := store.GetWithContext(ctx, "session:secret")
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "{")
+
+	err = store.SetWithContext(ctx, "session:secret", []byte("v"), 0)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "{")
+
+	err = store.DeleteWithContext(ctx, "session:secret")
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "{")
+
+	err = store.ResetWithContext(ctx)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "{")
+}
+
+func TestWithoutContext(t *testing.T) {
+	kvErr := &gocb.KeyValueError{
+		InnerError:       gocb.ErrInvalidArgument,
+		DocumentID:       "session:secret",
+		BucketName:       "internal_bucket",
+		LastDispatchedTo: "10.0.0.5:11210",
+	}
+	err := withoutContext(kvErr)
+	require.EqualError(t, err, "couchbase: invalid argument")
+	require.ErrorIs(t, err, gocb.ErrInvalidArgument)
+
+	var got *gocb.KeyValueError
+	require.ErrorAs(t, err, &got)
+	require.Same(t, kvErr, got)
+
+	// A management request that fails comes back as one gocb error inside another.
+	nested := &gocb.HTTPError{InnerError: &gocb.TimeoutError{
+		InnerError:       gocb.ErrTimeout,
+		LastDispatchedTo: "10.0.0.5:8091",
+	}}
+	require.EqualError(t, withoutContext(nested), "couchbase: "+gocb.ErrTimeout.Error())
+	require.ErrorIs(t, withoutContext(nested), gocb.ErrTimeout)
+
+	require.NoError(t, withoutContext(nil))
+	require.Equal(t, ErrClosed, withoutContext(ErrClosed))
 }

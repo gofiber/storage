@@ -123,3 +123,13 @@ func main() {
     defer store.Close()
 }
 ```
+
+### Errors
+An error from the cluster prints as `couchbase: ` followed by its root cause, for example `couchbase: invalid argument` or `couchbase: operation has timed out`. gocb's own text also carries the document ID, the bucket and the addresses of the node and the client, which do not belong in a response or a log line. The gocb error is still in the chain, so `errors.Is` (for example with `gocb.ErrAmbiguousTimeout`) and `errors.As` work as before, and the details are there when you need them:
+
+```go
+var kvErr *gocb.KeyValueError
+if errors.As(err, &kvErr) {
+    log.Printf("bucket %s, node %s", kvErr.BucketName, kvErr.LastDispatchedTo)
+}
+```

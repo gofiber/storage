@@ -14,6 +14,41 @@ import (
 // ErrClosed is returned by every operation attempted after Close.
 var ErrClosed = errors.New("couchbase: storage is closed")
 
+// opError is a gocb error that prints its root cause alone. gocb appends the context of the operation to
+// the text: the document ID (here often a session ID or a token), the bucket, and the addresses of the
+// node and of this client. Storage errors get logged and shown to clients, so the text leaves that out;
+// the gocb error stays in the chain for errors.Is and errors.As.
+type opError struct {
+	err   error
+	cause error
+}
+
+func (e *opError) Error() string {
+	return "couchbase: " + e.cause.Error()
+}
+
+func (e *opError) Unwrap() error {
+	return e.err
+}
+
+// withoutContext wraps the gocb errors that print a context; any other error is returned unchanged.
+func withoutContext(err error) error {
+	switch err.(type) {
+	case *gocb.KeyValueError, *gocb.TimeoutError, *gocb.HTTPError, *gocb.GenericError:
+	default:
+		return err
+	}
+
+	// gocb nests them, and a timed-out Reset holds a gocbcore error that prints the node as well, so only
+	// the root of the chain is known to be a plain message.
+	cause := err
+	for inner := errors.Unwrap(cause); inner != nil; inner = errors.Unwrap(cause) {
+		cause = inner
+	}
+
+	return &opError{err: err, cause: cause}
+}
+
 type Storage struct {
 	cb     *gocb.Cluster
 	bucket *gocb.Bucket
@@ -83,7 +118,7 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		if errors.Is(err, gocb.ErrDocumentNotFound) {
 			return nil, nil
 		}
-		return nil, err
+		return nil, withoutContext(err)
 	}
 
 	var value []byte
@@ -109,7 +144,7 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 		Expiry:     expiry(exp),
 		Transcoder: transcoder,
 	}); err != nil {
-		return err
+		return withoutContext(err)
 	}
 
 	return nil
@@ -148,7 +183,7 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 	if _, err := s.bucket.DefaultCollection().Remove(key, &gocb.RemoveOptions{
 		Context: ctx,
 	}); err != nil && !errors.Is(err, gocb.ErrDocumentNotFound) {
-		return err
+		return withoutContext(err)
 	}
 	return nil
 }
@@ -161,9 +196,9 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 	if s.isClosed() {
 		return ErrClosed
 	}
-	return s.cb.Buckets().FlushBucket(s.bucket.Name(), &gocb.FlushBucketOptions{
+	return withoutContext(s.cb.Buckets().FlushBucket(s.bucket.Name(), &gocb.FlushBucketOptions{
 		Context: ctx,
-	})
+	}))
 }
 
 func (s *Storage) Reset() error {
