@@ -107,8 +107,11 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 		return err
 	}
 
-	// The Put only detached the old entry from its lease, which would otherwise live on until its TTL.
-	s.revoke(ctx, clientv3.LeaseID(resp.PrevKv.GetLease()))
+	// The Put only detached the old entry from its lease, which would otherwise live on until its TTL. A Put the
+	// client had to send twice reports the lease granted above as the old one: that lease holds the entry, so it stays.
+	if prev := clientv3.LeaseID(resp.PrevKv.GetLease()); prev != lease.ID {
+		s.revoke(ctx, prev)
+	}
 	return nil
 }
 

@@ -505,6 +505,37 @@ func TestEtcd_SetWithTTL(t *testing.T) {
 		require.NoError(t, store.Delete("leased"))
 		requireRevoked(third)
 	})
+
+	t.Run("a put the client sends twice keeps its entry", func(t *testing.T) {
+		kv := store.Conn().KV
+		store.Conn().KV = resentPutKV{kv}
+		defer func() { store.Conn().KV = kv }()
+
+		require.NoError(t, store.Set("resent", []byte("v1"), time.Hour))
+
+		// The second put replaced the first, so the lease it reports as replaced is the one holding the entry.
+		val, err := store.Get("resent")
+		require.NoError(t, err)
+		require.Equal(t, []byte("v1"), val)
+
+		resp, err := store.Conn().Get(context.Background(), "resent")
+		require.NoError(t, err)
+		require.Len(t, resp.Kvs, 1)
+		require.NotEqual(t, clientv3.NoLease, clientv3.LeaseID(resp.Kvs[0].Lease))
+	})
+}
+
+// resentPutKV sends every Put twice and returns the second reply, as the client's retry does for a Put whose
+// attempt ended in a deadline or cancellation that was not the caller's.
+type resentPutKV struct {
+	clientv3.KV
+}
+
+func (kv resentPutKV) Put(ctx context.Context, key, val string, opts ...clientv3.OpOption) (*clientv3.PutResponse, error) {
+	if _, err := kv.KV.Put(ctx, key, val, opts...); err != nil {
+		return nil, err
+	}
+	return kv.KV.Put(ctx, key, val, opts...)
 }
 
 func TestEtcd_Close_ReportsClientCloseError_Once(t *testing.T) {
