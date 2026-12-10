@@ -32,6 +32,26 @@ func cacheKey(key string) string {
 	return zeroConflictSalt + key
 }
 
+// keyToHash is the hashing of the cache New builds: Ristretto's own, except that a string key whose conflict hash
+// is zero is hashed under the name cacheKey gives it. A storage on that cache passes keys as they are, so each
+// operation hashes its key once, and gets the same hashes as a storage that renames the key first.
+func keyToHash(key any) (uint64, uint64) {
+	slot, conflict := z.KeyToHash(key)
+	if name, ok := key.(string); ok && conflict == 0 {
+		return z.KeyToHash(zeroConflictSalt + name)
+	}
+	return slot, conflict
+}
+
+// name returns the name key is passed to the cache under: as it is to the cache New builds, which renames it in
+// keyToHash, and as cacheKey gives it to one from NewFromConnection, whose hashing is the caller's.
+func (s *Storage) name(key string) string {
+	if s.ownsCache {
+		return key
+	}
+	return cacheKey(key)
+}
+
 // Storage interface that is implemented by storage providers.
 type Storage struct {
 	cache        *ristretto.Cache
@@ -109,6 +129,7 @@ func New(config ...Config) *Storage {
 		NumCounters: cfg.NumCounters,
 		MaxCost:     cfg.MaxCost,
 		BufferItems: cfg.BufferItems,
+		KeyToHash:   keyToHash,
 	})
 	if err != nil {
 		panic(err)
@@ -158,7 +179,7 @@ func (s *Storage) Get(key string) ([]byte, error) {
 		return nil, ErrClosed
 	}
 
-	item, found := s.cache.Get(cacheKey(key))
+	item, found := s.cache.Get(s.name(key))
 	if !found {
 		return nil, nil
 	}
@@ -205,7 +226,7 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 
 	// Ristretto leaves sizing to the caller, so charge the value's bytes or MaxCost would only count entries.
 	// The result is ignored: a cache may drop a write under pressure or evict later, which is not an error.
-	name := cacheKey(key)
+	name := s.name(key)
 	s.cache.SetWithTTL(name, valCopy, s.defaultCost+int64(len(valCopy)), exp)
 
 	// Ristretto buffers writes, so without this a Get right after Set often misses; admission is still not guaranteed.
@@ -241,7 +262,7 @@ func (s *Storage) Delete(key string) error {
 		return ErrClosed
 	}
 
-	s.cache.Del(cacheKey(key))
+	s.cache.Del(s.name(key))
 	return nil
 }
 

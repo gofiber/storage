@@ -593,6 +593,40 @@ func Test_Ristretto_ZeroConflictHash_Key(t *testing.T) {
 }
 
 // A key whose conflict hash is zero is still an ordinary key to its owner.
+// The cache New builds renames a key whose conflict hash is zero in its own hashing, and leaves other keys alone.
+func Test_Ristretto_KeyToHash(t *testing.T) {
+	_, conflict := keyToHash(zeroConflictKey)
+	require.NotZero(t, conflict)
+
+	slot, conflict := keyToHash("session:victim")
+	wantSlot, wantConflict := z.KeyToHash("session:victim")
+	require.Equal(t, wantSlot, slot)
+	require.Equal(t, wantConflict, conflict)
+}
+
+// A storage on the cache New built renames keys in the cache's hashing, one from NewFromConnection before
+// hashing; both must find the same entries.
+func Test_Ristretto_ZeroConflictHash_SharedCache(t *testing.T) {
+	owner := newTestStore(t)
+	borrower := NewFromConnection(owner.Conn())
+	defer func() { require.NoError(t, borrower.Close()) }()
+
+	require.NoError(t, owner.Set(zeroConflictKey, []byte("doe"), 0))
+	result, err := borrower.Get(zeroConflictKey)
+	require.NoError(t, err)
+	require.Equal(t, []byte("doe"), result)
+
+	require.NoError(t, borrower.Set(zeroConflictKey, []byte("jane"), 0))
+	result, err = owner.Get(zeroConflictKey)
+	require.NoError(t, err)
+	require.Equal(t, []byte("jane"), result)
+
+	require.NoError(t, borrower.Delete(zeroConflictKey))
+	result, err = owner.Get(zeroConflictKey)
+	require.NoError(t, err)
+	require.Nil(t, result)
+}
+
 func Test_Ristretto_ZeroConflictHash_RoundTrip(t *testing.T) {
 	testStore := newTestStore(t)
 
