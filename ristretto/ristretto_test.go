@@ -301,7 +301,7 @@ func Test_Ristretto_SkipWaitForWrite(t *testing.T) {
 	testStore := New(Config{SkipWaitForWrite: true})
 	t.Cleanup(func() { _ = testStore.Close() })
 
-	// Set returns without waiting, so a Get right after may or may not see the value, but must not error.
+	// Only a Set of a new key waits, and admission is not guaranteed, so a Get right after may or may not see the value, but must not error.
 	require.NoError(t, testStore.Set("john", []byte("doe"), 0))
 
 	_, err := testStore.Get("john")
@@ -311,6 +311,30 @@ func Test_Ristretto_SkipWaitForWrite(t *testing.T) {
 		val, err := testStore.Get("john")
 		return err == nil && len(val) > 0
 	}, time.Second, 10*time.Millisecond)
+}
+
+// Ristretto discards a second buffered insert of one key, so Set must not leave the first one in the buffer.
+func Test_Ristretto_SkipWaitForWrite_LastSetWins(t *testing.T) {
+	testStore := New(Config{SkipWaitForWrite: true})
+	t.Cleanup(func() { _ = testStore.Close() })
+
+	for i := range 500 {
+		key := fmt.Sprintf("john-%d", i)
+		require.NoError(t, testStore.Set(key, []byte("old"), time.Hour))
+		require.NoError(t, testStore.Set(key, []byte("new"), time.Minute))
+	}
+	testStore.Conn().Wait()
+
+	for i := range 500 {
+		key := fmt.Sprintf("john-%d", i)
+		val, err := testStore.Get(key)
+		require.NoError(t, err)
+		require.Equal(t, "new", string(val))
+
+		ttl, found := testStore.Conn().GetTTL(key)
+		require.True(t, found)
+		require.LessOrEqual(t, ttl, time.Minute)
+	}
 }
 
 func Test_Ristretto_NewFromConnection(t *testing.T) {

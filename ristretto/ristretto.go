@@ -205,10 +205,15 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 
 	// Ristretto leaves sizing to the caller, so charge the value's bytes or MaxCost would only count entries.
 	// The result is ignored: a cache may drop a write under pressure or evict later, which is not an error.
-	s.cache.SetWithTTL(cacheKey(key), valCopy, s.defaultCost+int64(len(valCopy)), exp)
+	name := cacheKey(key)
+	s.cache.SetWithTTL(name, valCopy, s.defaultCost+int64(len(valCopy)), exp)
 
 	// Ristretto buffers writes, so without this a Get right after Set often misses; admission is still not guaranteed.
 	if s.waitForWrite {
+		s.cache.Wait()
+	} else if _, found := s.cache.GetTTL(name); !found {
+		// An overwrite is in the map already, but an insert is only buffered, and Ristretto discards a second
+		// buffered insert of the same key. Wait, or the next Set of this key would lose to this one.
 		s.cache.Wait()
 	}
 

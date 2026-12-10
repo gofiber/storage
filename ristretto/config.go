@@ -14,9 +14,9 @@ type Config struct {
 	// DefaultCost is charged per entry on top of the length of its value.
 	DefaultCost int64
 
-	// SkipWaitForWrite makes Set return as soon as the write is buffered. It is
-	// faster, and Ristretto's own design, but a Get straight after a Set can
-	// miss. Leave it off for the read-after-write the storage interface implies.
+	// SkipWaitForWrite makes Set of a key the cache already holds return without
+	// waiting for the write buffer, which is faster. Set of a new key still waits:
+	// Ristretto discards a second Set of a key whose first one is still buffered.
 	//
 	// Optional. Default is false
 	SkipWaitForWrite bool
