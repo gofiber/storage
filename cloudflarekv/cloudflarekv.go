@@ -107,6 +107,14 @@ func expirationTTL(exp time.Duration) int {
 	return int(math.Ceil(max(exp, minExpirationTTL).Seconds()))
 }
 
+// withoutURL drops the request URL from a transport error: it names the key (often a session ID or token), the account and the namespace.
+func withoutURL(err error) error {
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		return fmt.Errorf("cloudflarekv: %s request failed: %w", urlErr.Op, withoutURL(urlErr.Err))
+	}
+	return err
+}
+
 // requestContext bounds calls without a deadline; cloudflare-go's shared rate limiter would otherwise queue them indefinitely.
 func (s *Storage) requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if _, ok := ctx.Deadline(); ok || s.requestTimeout <= 0 {
@@ -130,6 +138,7 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		if _, ok := errors.AsType[*cloudflare.NotFoundError](err); ok {
 			return nil, nil
 		}
+		err = withoutURL(err)
 		log.Printf("Error occur in GetWorkersKV: %v", err)
 		return nil, err
 	}
@@ -166,6 +175,7 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	}
 
 	if err != nil {
+		err = withoutURL(err)
 		log.Printf("Error occur in Set: %v", err)
 		return err
 	}
@@ -191,6 +201,7 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 	})
 
 	if err != nil {
+		err = withoutURL(err)
 		log.Printf("Error occur in DeleteWorkersKVEntry: %v", err)
 		return err
 	}
@@ -217,6 +228,7 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 		cancel()
 
 		if err != nil {
+			err = withoutURL(err)
 			log.Printf("Error occur in ListWorkersKVKeys: %v", err)
 			return err
 		}
@@ -237,6 +249,7 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 			cancel()
 
 			if err != nil {
+				err = withoutURL(err)
 				log.Printf("Error occur in DeleteWorker: %v", err)
 				return err
 			}

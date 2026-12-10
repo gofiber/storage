@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -443,4 +444,49 @@ func Test_CloudflareKV_RequestContext(t *testing.T) {
 	defer cancel()
 	_, ok = ctx.Deadline()
 	require.False(t, ok)
+}
+
+// Not parallel: it redirects the standard logger to read what the driver logs.
+func Test_CloudflareKV_Error_OmitsURL(t *testing.T) {
+	var logged bytes.Buffer
+	output := log.Writer()
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(output) })
+
+	// The transport fails the way http.Client does when the deadline passes before the response headers arrive.
+	listKeys := false
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if listKeys && strings.HasSuffix(r.URL.Path, "/keys") {
+			reply := `{"success":true,"result":[{"name":"session:token"}]}`
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(reply)), Request: r}, nil
+		}
+		return nil, context.DeadlineExceeded
+	})
+	api, err := cloudflare.NewWithAPIToken("token", cloudflare.HTTPClient(&http.Client{Transport: transport}), cloudflare.UsingRateLimit(1000))
+	require.NoError(t, err)
+	store := NewFromConnection(api, Config{AccountID: "acc-id", NamespaceID: "ns-id"})
+
+	_, getErr := store.Get("session:token")
+	errs := []error{
+		getErr,
+		store.Set("session:token", []byte("doe"), 0),
+		store.Set("session:token", []byte("doe"), time.Minute),
+		store.Delete("session:token"),
+		store.Reset(),
+	}
+	// With the keys listed, Reset fails in the bulk delete.
+	listKeys = true
+	errs = append(errs, store.Reset())
+
+	for _, err := range errs {
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		for _, secret := range []string{"session:token", "acc-id", "ns-id"} {
+			require.NotContains(t, err.Error(), secret)
+		}
+	}
+
+	require.Equal(t, len(errs), strings.Count(logged.String(), context.DeadlineExceeded.Error()))
+	for _, secret := range []string{"session:token", "acc-id", "ns-id"} {
+		require.NotContains(t, logged.String(), secret)
+	}
 }
