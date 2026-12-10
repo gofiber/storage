@@ -2,15 +2,35 @@ package ristretto
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"sync"
 	"time"
 
 	"github.com/dgraph-io/ristretto"
+	"github.com/dgraph-io/ristretto/z"
 )
 
 // ErrClosed is returned after Close, since Ristretto silently drops operations on a closed cache.
 var ErrClosed = errors.New("ristretto: storage is closed")
+
+// zeroConflictSalt renames a key whose conflict hash is zero, see cacheKey. It is drawn once
+// per process, so every storage sharing a cache gives such a key the same name.
+var zeroConflictSalt = rand.Text()
+
+// cacheKey returns the name key has in the cache.
+//
+// Ristretto keeps no keys, only two hashes of each: one picks the slot and the other, the
+// conflict hash, tells apart the keys that share a slot. A conflict hash of zero means "do
+// not compare", so a key that hashes to zero would read, replace and delete whichever entry
+// holds its slot. The conflict hash is an unseeded xxhash64, for which such keys can be made
+// at will, so they are renamed with a salt no client knows. Every other key keeps its name.
+func cacheKey(key string) string {
+	if _, conflict := z.KeyToHash(key); conflict != 0 {
+		return key
+	}
+	return zeroConflictSalt + key
+}
 
 // Storage interface that is implemented by storage providers.
 type Storage struct {
@@ -103,6 +123,9 @@ func New(config ...Config) *Storage {
 // Storages built on the same cache share one operation lock, so each one's Reset — a
 // Clear, which Ristretto documents as non-atomic — excludes the others' operations
 // the same way it excludes its own.
+//
+// A cache configured with its own KeyToHash must not give a string key a conflict hash
+// of zero, which Ristretto matches against any entry in the same slot; see cacheKey.
 func NewFromConnection(cache *ristretto.Cache, config ...Config) *Storage {
 	if cache == nil {
 		panic("ristretto: nil cache")
@@ -135,7 +158,7 @@ func (s *Storage) Get(key string) ([]byte, error) {
 		return nil, ErrClosed
 	}
 
-	item, found := s.cache.Get(key)
+	item, found := s.cache.Get(cacheKey(key))
 	if !found {
 		return nil, nil
 	}
@@ -182,7 +205,7 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 
 	// Ristretto leaves sizing to the caller, so charge the value's bytes or MaxCost would only count entries.
 	// The result is ignored: a cache may drop a write under pressure or evict later, which is not an error.
-	s.cache.SetWithTTL(key, valCopy, s.defaultCost+int64(len(valCopy)), exp)
+	s.cache.SetWithTTL(cacheKey(key), valCopy, s.defaultCost+int64(len(valCopy)), exp)
 
 	// Ristretto buffers writes, so without this a Get right after Set often misses; admission is still not guaranteed.
 	if s.waitForWrite {
@@ -213,7 +236,7 @@ func (s *Storage) Delete(key string) error {
 		return ErrClosed
 	}
 
-	s.cache.Del(key)
+	s.cache.Del(cacheKey(key))
 	return nil
 }
 

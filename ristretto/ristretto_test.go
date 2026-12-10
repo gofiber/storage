@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/dgraph-io/ristretto"
+	"github.com/dgraph-io/ristretto/z"
 	"github.com/stretchr/testify/require"
 )
 
@@ -519,4 +520,67 @@ func Test_Ristretto_CloneBytes(t *testing.T) {
 
 	dst[0] = 'X'
 	require.Equal(t, []byte("doe"), src)
+}
+
+// zeroConflictKey is a key whose xxhash64, Ristretto's conflict hash for a string, is zero.
+const zeroConflictKey = "session:0000285f]RTWKuPg"
+
+// A key whose conflict hash is zero must name its own entry only, not whichever entry shares its slot.
+func Test_Ristretto_ZeroConflictHash_Key(t *testing.T) {
+	_, conflict := z.KeyToHash(zeroConflictKey)
+	require.Zero(t, conflict)
+
+	cache, err := ristretto.NewCache(&ristretto.Config{
+		NumCounters: ConfigDefault.NumCounters,
+		MaxCost:     ConfigDefault.MaxCost,
+		BufferItems: ConfigDefault.BufferItems,
+		// Every key lands in one slot: the collision a 32-bit build gives by chance, made certain.
+		KeyToHash: func(key any) (uint64, uint64) {
+			_, conflict := z.KeyToHash(key)
+			return 1, conflict
+		},
+	})
+	require.NoError(t, err)
+	defer cache.Close()
+
+	store := NewFromConnection(cache)
+	defer func() { require.NoError(t, store.Close()) }()
+
+	requireVictim := func() {
+		t.Helper()
+
+		result, err := store.Get("session:victim")
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), result)
+	}
+
+	require.NoError(t, store.Set("session:victim", []byte("doe"), 0))
+	requireVictim()
+
+	result, err := store.Get(zeroConflictKey)
+	require.NoError(t, err)
+	require.Nil(t, result)
+
+	require.NoError(t, store.Delete(zeroConflictKey))
+	requireVictim()
+
+	require.NoError(t, store.Set(zeroConflictKey, []byte("crafted"), 0))
+	requireVictim()
+}
+
+// A key whose conflict hash is zero is still an ordinary key to its owner.
+func Test_Ristretto_ZeroConflictHash_RoundTrip(t *testing.T) {
+	testStore := newTestStore(t)
+
+	require.NoError(t, testStore.Set(zeroConflictKey, []byte("doe"), 0))
+
+	result, err := testStore.Get(zeroConflictKey)
+	require.NoError(t, err)
+	require.Equal(t, []byte("doe"), result)
+
+	require.NoError(t, testStore.Delete(zeroConflictKey))
+
+	result, err = testStore.Get(zeroConflictKey)
+	require.NoError(t, err)
+	require.Nil(t, result)
 }
