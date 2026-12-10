@@ -88,6 +88,8 @@ jobs:
       # ~9 months of per-package publishes (24-27 in the 90 days before 2026-07)
       max-items-in-chart: 90
       setup-script: .github/scripts/benchmark-setup.sh
+      # nats needs Go 1.27 (nkeys v0.5); the rest keeps the reusable's default
+      go-version: ${{ matrix.package == 'nats' && '1.27.x' || '1.26.x' }}
       # the update-pages job below syncs the page once after all matrix legs
       sync-pages: false
 
