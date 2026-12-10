@@ -804,6 +804,25 @@ func Test_Cassandra_Lifecycle(t *testing.T) {
 		require.Equal(t, []byte("v2"), val)
 	})
 
+	t.Run("New with Reset drops only its table", func(t *testing.T) {
+		// schema_info belongs to the application here: this driver creates no table of that name.
+		neighbour := base.keyspace + ".schema_info"
+		require.NoError(t, base.Conn().Query(
+			fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (key text PRIMARY KEY, value blob)", neighbour),
+		).Exec())
+		require.NoError(t, base.Conn().Query(
+			fmt.Sprintf("INSERT INTO %s (key, value) VALUES (?, ?)", neighbour), "version", []byte("1"),
+		).Exec())
+
+		newStore(t, Config{Keyspace: base.keyspace, Table: "life_reset_only", Reset: true})
+
+		var value []byte
+		require.NoError(t, base.Conn().Query(
+			fmt.Sprintf("SELECT value FROM %s WHERE key = ?", neighbour), "version",
+		).Scan(&value))
+		require.Equal(t, []byte("1"), value)
+	})
+
 	t.Run("New creates a missing keyspace", func(t *testing.T) {
 		store := newStore(t, Config{Keyspace: "life_new_keyspace", Table: "life_new_table"})
 		require.NoError(t, store.Set("k", []byte("v"), 0))

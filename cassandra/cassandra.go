@@ -193,9 +193,9 @@ func (s *Storage) createOrVerifyKeySpace(reset bool) error {
 		s.session = nil
 	}
 
-	// Drop tables if reset is requested
+	// Drop the data table if reset is requested; as in NewFromConnection, nothing else in the keyspace is ours
 	if reset {
-		if err := s.dropTables(); err != nil {
+		if err := s.dropDataTable(); err != nil {
 			closeOwned()
 			return err
 		}
@@ -247,17 +247,6 @@ func (s *Storage) createDataTable() error {
 	`, s.keyspace, s.table)
 
 	// Use gocqlx session
-	return s.sx.Query(query, []string{}).ExecRelease()
-}
-
-// dropTables drops existing tables for reset
-func (s *Storage) dropTables() error {
-	if err := s.dropDataTable(); err != nil {
-		return err
-	}
-
-	// Drop schema_info table with proper escaping
-	query := fmt.Sprintf("DROP TABLE IF EXISTS %s.schema_info", s.keyspace)
 	return s.sx.Query(query, []string{}).ExecRelease()
 }
 
