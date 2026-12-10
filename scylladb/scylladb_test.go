@@ -451,6 +451,42 @@ func newSharedStore(t testing.TB, table string) *Storage {
 	return NewFromConnection(newSharedSession(t), Config{Table: table, Reset: true})
 }
 
+// A storage without Config.Keyspace lives in the keyspace its borrowed session is bound to, not in the
+// default one it would share with every other storage on the cluster.
+func Test_ScyllaDB_NewFromConnection_Uses_Session_Keyspace(t *testing.T) {
+	const keyspace, table = "session_keyspace", "inherited"
+
+	setup := newSharedSession(t)
+	require.NoError(t, setup.Query(fmt.Sprintf(createKeyspaceQuery, keyspace)).Exec())
+	inDefault := NewFromConnection(setup, Config{Table: table, Reset: true})
+
+	host, port := sharedScylla(t)
+	cluster := gocql.NewCluster(host)
+	cluster.Port = port
+	cluster.DisableInitialHostLookup = true
+	cluster.Keyspace = keyspace
+	session, err := cluster.CreateSession()
+	require.NoError(t, err)
+	defer session.Close()
+
+	store := NewFromConnection(session, Config{Table: table, Reset: true})
+	require.NoError(t, store.Set("john", []byte("doe"), 0))
+
+	value, err := NewFromConnection(setup, Config{Keyspace: keyspace, Table: table}).Get("john")
+	require.NoError(t, err)
+	require.Equal(t, []byte("doe"), value)
+
+	value, err = inDefault.Get("john")
+	require.NoError(t, err)
+	require.Nil(t, value)
+
+	// An explicit keyspace still wins over the session's.
+	require.NoError(t, NewFromConnection(session, Config{Keyspace: ConfigDefault.Keyspace, Table: table}).Set("jane", []byte("doe"), 0))
+	value, err = inDefault.Get("jane")
+	require.NoError(t, err)
+	require.Equal(t, []byte("doe"), value)
+}
+
 // sharedConfig returns a Config for a storage on its own table of the shared container, one that opens a
 // session of its own.
 func sharedConfig(t testing.TB, table string) Config {
@@ -525,12 +561,19 @@ func Test_ScyllaDB_ConfigDefault(t *testing.T) {
 		Reset:       true,
 	}
 	require.Equal(t, in, configDefault(in))
+
+	// A session that is not bound to a keyspace leaves the default in place.
+	require.Equal(t, ConfigDefault.Keyspace, configDefault(Config{Session: &gocql.Session{}}).Keyspace)
 }
 
 func Test_ScyllaDB_New_Invalid_Names_Panic(t *testing.T) {
 	// Names are validated before any connection is attempted, so no server is needed.
 	err := panicError(t, func() { New(Config{Keyspace: "bad-keyspace"}) })
 	require.ErrorContains(t, err, "invalid keyspace name")
+
+	// Unquoted, the server would fold the name and create a keyspace beside the one asked for.
+	err = panicError(t, func() { New(Config{Keyspace: "MyApp"}) })
+	require.ErrorContains(t, err, "must be lower case")
 
 	err = panicError(t, func() { New(Config{Table: "bad table"}) })
 	require.ErrorContains(t, err, "invalid table name")

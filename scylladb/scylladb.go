@@ -97,6 +97,11 @@ func New(config ...Config) *Storage {
 	if err := validateIdentifier(cfg.Keyspace, "keyspace"); err != nil {
 		panic(err)
 	}
+	// The names are not quoted, so CQL folds them to lower case: a keyspace with upper-case letters, such as
+	// one a session was bound to, would be created as another keyspace than the one the schema check reads.
+	if cfg.Keyspace != strings.ToLower(cfg.Keyspace) {
+		panic(fmt.Errorf("scylladb: invalid keyspace name %q: must be lower case", cfg.Keyspace))
+	}
 	if err := validateIdentifier(cfg.Table, "table"); err != nil {
 		panic(err)
 	}

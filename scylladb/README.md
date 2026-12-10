@@ -118,14 +118,15 @@ store := scylladb.New(scylladb.Config{
 ```go
 type Config struct {
     // Session is provided by the user to use an existing ScyllaDb session
-    // Session Will override Keyspace and all other authentication values if used
+    // Session overrides the connection and authentication values if used.
+    // Its keyspace is used unless Keyspace is set
     //
     // Optional. Default is nil
     Session *gocql.Session
 
     // Keyspace name
     //
-    // Optional. Default is "fiber"
+    // Optional. Default is the keyspace of Session if it has one, otherwise "fiber"
     Keyspace string
 
     // Hosts are an array of network addresses for establishing initial connections
@@ -196,6 +197,8 @@ var ConfigDefault = Config{
 
 ### Using an Existing ScyllaDB Session
 If your application already holds a `*gocql.Session`, you can build the storage on it instead of creating a second one. This is the same as setting `Config.Session`.
+
+Without `Config.Keyspace` the storage uses the keyspace the session is bound to (`cluster.Keyspace`), and `fiber` only when the session has none. Earlier versions used `fiber` regardless of the session: set `Keyspace: "fiber"` to keep reading entries stored by them. The storage does not quote the keyspace name, so `New` panics for one with upper-case letters; a session bound to such a keyspace needs `Keyspace` set to a lower-case one.
 
 The session stays yours to close: `Close` on a storage built this way leaves it open, so the rest of your application keeps working. The storage itself is closed: any operation on it afterwards returns `ErrClosed`.
 
