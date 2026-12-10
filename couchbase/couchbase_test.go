@@ -2,6 +2,7 @@ package couchbase
 
 import (
 	"context"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -364,6 +365,34 @@ func TestConfigDefault_PartialConfig_FillsOnlyMissing(t *testing.T) {
 	want.KVTimeout = time.Minute
 
 	require.Equal(t, want, configDefault(Config{Bucket: "custom", KVTimeout: time.Minute}))
+}
+
+func TestExpiry_Conversion(t *testing.T) {
+	tests := []struct {
+		name     string
+		exp      time.Duration
+		expected time.Duration
+	}{
+		{name: "no expiration", exp: 0, expected: 0},
+		{name: "negative", exp: -time.Second, expected: 0},
+		{name: "one nanosecond rounds up", exp: time.Nanosecond, expected: time.Second},
+		{name: "fractional rounds up", exp: 1999 * time.Millisecond, expected: 2 * time.Second},
+		{name: "whole seconds", exp: 90 * time.Second, expected: 90 * time.Second},
+		{name: "above gocb's relative limit", exp: 40 * 24 * time.Hour, expected: 40 * 24 * time.Hour},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.expected, expiry(tt.exp))
+		})
+	}
+
+	// gocb sends now+exp as a uint32, so a deadline past 2106 is clamped rather than wrapped into the past.
+	for _, exp := range []time.Duration{100 * 365 * 24 * time.Hour, math.MaxInt64} {
+		deadline := time.Now().Add(expiry(exp)).Unix()
+		require.LessOrEqual(t, deadline, int64(math.MaxUint32))
+		require.Greater(t, deadline, int64(math.MaxUint32)-2*int64(expirySlack/time.Second))
+	}
 }
 
 func TestNewFromConnection_DefaultBucket(t *testing.T) {

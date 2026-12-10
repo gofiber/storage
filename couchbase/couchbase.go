@@ -3,6 +3,7 @@ package couchbase
 import (
 	"context"
 	"errors"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -102,13 +103,35 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	}
 	if _, err := s.bucket.DefaultCollection().Upsert(key, val, &gocb.UpsertOptions{
 		Context:    ctx,
-		Expiry:     exp,
+		Expiry:     expiry(exp),
 		Transcoder: transcoder,
 	}); err != nil {
 		return err
 	}
 
 	return nil
+}
+
+// expirySlack keeps a clamped deadline inside the 32 bit field when gocb reads the clock again after expiry did.
+const expirySlack = time.Hour
+
+// expiry converts exp to a duration gocb sends as meant: none at or below zero, whole seconds rounded up,
+// and a deadline the protocol's 32 bit Unix stamp can hold.
+func expiry(exp time.Duration) time.Duration {
+	if exp <= 0 {
+		return 0
+	}
+
+	secs := int64(exp / time.Second)
+	if exp%time.Second != 0 {
+		// Round up, since gocb truncates and would end the entry up to a second early.
+		secs++
+	}
+
+	// gocb sends 30 days and more as uint32(now+exp), so a deadline past 2106 would wrap around into the past.
+	latest := math.MaxUint32 - time.Now().Add(expirySlack).Unix()
+
+	return time.Duration(min(secs, latest)) * time.Second
 }
 
 func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
