@@ -39,6 +39,8 @@ func (s *Storage) Keys() ([][]byte, error)
 
 **Note:** An expiration at or below zero means no expiration, and clears any expiration the key already had. In particular a negative one is not passed through to go-redis, which would read it as its `KeepTTL` sentinel.
 
+**Note:** With a cluster client (`IsClusterMode`, or two or more `Addrs` without `MasterName`), a `Database` other than 0 is selected on every connection, and `New` panics if the servers refuse it, as Redis Cluster does (with `SkipConnectionCheck` the operations return the refusal instead). Earlier versions ignored it and stored the entries in database 0: set `Database` back to 0 to keep reading them.
+
 ### Installation
 
 Redis is tested on the 2 last [Go versions](https://golang.org/dl/) with support for modules. So make sure to initialize one first if you didn't do that yet:
@@ -143,7 +145,8 @@ type Config struct {
 	// Optional. Default is ""
 	Password string
 
-	// Database to be selected after connecting to the server.
+	// Database to be selected after connecting to the server. A Redis Cluster
+	// only has database 0 and refuses any other.
 	//
 	// Optional. Default is 0
 	Database int

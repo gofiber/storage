@@ -27,7 +27,8 @@ type Config struct {
 	// Optional. Default is ""
 	Password string
 
-	// Database to be selected after connecting to the server.
+	// Database to be selected after connecting to the server. A Redis Cluster
+	// only has database 0 and refuses any other.
 	//
 	// Optional. Default is 0
 	Database int
