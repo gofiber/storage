@@ -18,7 +18,7 @@ type Config struct {
 
 	// Port where the DB is listening on
 	//
-	// Optional. Default is 1433
+	// Optional. Default is 1433, or the port SQL Server Browser reports when Instance is set
 	Port int
 
 	// Server username
@@ -123,7 +123,8 @@ func configDefault(config ...Config) Config {
 	if cfg.Host == "" {
 		cfg.Host = ConfigDefault.Host
 	}
-	if cfg.Port <= 0 {
+	// With a port in the DSN go-mssqldb never looks the instance up, so a named instance gets no default.
+	if cfg.Port <= 0 && cfg.Instance == "" {
 		cfg.Port = ConfigDefault.Port
 	}
 	if cfg.Database == "" {

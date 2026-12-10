@@ -76,9 +76,12 @@ func New(config ...Config) *Storage {
 		}
 		// unix socket host path
 		if strings.HasPrefix(cfg.Host, "/") {
-			dsn += fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
+			dsn += cfg.Host
 		} else {
-			dsn += fmt.Sprintf("%s:%d", url.QueryEscape(cfg.Host), cfg.Port)
+			dsn += url.QueryEscape(cfg.Host)
+		}
+		if cfg.Port > 0 {
+			dsn += fmt.Sprintf(":%d", cfg.Port)
 		}
 		if cfg.Instance != "" {
 			dsn += "/" + cfg.Instance

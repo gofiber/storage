@@ -556,6 +556,44 @@ func Test_MSSQL_NewFromConnection_InvalidTableName(t *testing.T) {
 	require.NoError(t, db.Ping())
 }
 
+// A port in the DSN overrides the instance name, so a named instance must not be given the default one.
+func Test_MSSQL_ConfigDefault_Instance(t *testing.T) {
+	cfg := configDefault(Config{Instance: "SQLEXPRESS"})
+	require.Zero(t, cfg.Port)
+
+	cfg = configDefault(Config{Instance: "SQLEXPRESS", Port: 1500})
+	require.Equal(t, 1500, cfg.Port)
+}
+
+// A named instance without a port is located through SQL Server Browser instead of being dialled on the default port.
+func Test_MSSQL_New_InstanceLookup(t *testing.T) {
+	browser, err := net.ListenPacket("udp", "127.0.0.1:1434")
+	if err != nil {
+		t.Skipf("cannot bind the SQL Server Browser port: %v", err)
+	}
+	t.Cleanup(func() { _ = browser.Close() })
+
+	port := closedPort(t)
+	go func() {
+		info := fmt.Sprintf("ServerName;HOST;InstanceName;SQLEXPRESS;IsClustered;No;Version;16.0.1000.6;tcp;%d;;", port)
+		reply := append([]byte{5, byte(len(info)), byte(len(info) >> 8)}, info...)
+		buf := make([]byte, 64)
+		for {
+			_, peer, err := browser.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = browser.WriteTo(reply, peer)
+		}
+	}()
+
+	// The instance's port is closed, so the dial error names the port the lookup returned.
+	err = panicError(t, func() { New(Config{Instance: "SQLEXPRESS"}) })
+	var dialErr *net.OpError
+	require.ErrorAs(t, err, &dialErr)
+	require.Equal(t, fmt.Sprintf("127.0.0.1:%d", port), dialErr.Addr.String())
+}
+
 func Test_MSSQL_New_UnreachableServer(t *testing.T) {
 	port := closedPort(t)
 

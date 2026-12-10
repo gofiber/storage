@@ -91,7 +91,7 @@ type Config struct {
 
 	// Port where the DB is listening on
 	//
-	// Optional. Default is 1433
+	// Optional. Default is 1433, or the port SQL Server Browser reports when Instance is set
 	Port int
 
 	// Server username
@@ -149,6 +149,8 @@ var ConfigDefault = Config{
 	SslMode:         "disable",
 }
 ```
+
+**Note:** With `Instance` set and `Port` left at zero, the instance's port is looked up through SQL Server Browser (UDP 1434 on `Host`). An explicit `Port` takes precedence over the instance name. Versions up to v2.2.5 always put a port (1433 by default) into the connection string, which made the driver ignore `Instance` and connect to the default instance; after an upgrade such a configuration connects to the named instance and does not find the entries stored on the default one. A named instance that itself listens on 1433 was reached that way before; it now depends on SQL Server Browser too, so where UDP 1434 is closed set `Port: 1433`, or `New` panics.
 
 ### Using an Existing MSSQL Connection
 If your application already holds a `*sql.DB`, you can build the storage on it instead of opening a second pool. The remaining config options (table name, GC interval, reset) still apply.
