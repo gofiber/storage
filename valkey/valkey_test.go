@@ -658,13 +658,22 @@ func Test_Valkey_Commands_Copy_Key(t *testing.T) {
 		buf := []byte("victim")
 		key := unsafe.String(&buf[0], len(buf))
 
-		require.NoError(t, testStore.Set(key, []byte("doe"), 0))
-		require.NoError(t, testStore.Set(key, []byte("doe"), time.Minute))
-		require.NoError(t, testStore.Delete(key))
-		_, _ = testStore.Get(key)
+		// A context that can end: when it does, the real client leaves the command queued.
+		ctx, cancel := context.WithCancel(context.Background())
+		require.NoError(t, testStore.SetWithContext(ctx, key, []byte("doe"), 0))
+		require.NoError(t, testStore.SetWithContext(ctx, key, []byte("doe"), time.Minute))
+		require.NoError(t, testStore.DeleteWithContext(ctx, key))
+		_, _ = testStore.GetWithContext(ctx, key)
+		cancel()
+		want := 4
+		if ttl > 0 {
+			// The cache keeps the key even when the context cannot end.
+			_, _ = testStore.Get(key)
+			want++
+		}
 		copy(buf, "attack")
 
-		require.Len(t, client.sent, 4, "CacheTTL %v", ttl)
+		require.Len(t, client.sent, want, "CacheTTL %v", ttl)
 		for _, cmd := range client.sent {
 			require.Equal(t, "victim", cmd[1], "CacheTTL %v: %v", ttl, cmd)
 		}
