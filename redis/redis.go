@@ -113,8 +113,9 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 	// without a word. Select it on every connection instead, as go-redis does for its sentinel-backed
 	// cluster client: the server then either has that database or refuses it.
 	if cfg.Database != 0 && cfg.MasterName == "" && (len(cfg.Addrs) > 1 || cfg.IsClusterMode) {
+		database := cfg.Database
 		opts.OnConnect = func(ctx context.Context, cn *redis.Conn) error {
-			return cn.Select(ctx, cfg.Database).Err()
+			return cn.Select(ctx, database).Err()
 		}
 	}
 
