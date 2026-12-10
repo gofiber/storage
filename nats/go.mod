@@ -1,6 +1,6 @@
 module github.com/gofiber/storage/nats
 
-go 1.26.0
+go 1.27.0
 
 require (
 	github.com/mdelapenya/tlscert v0.2.0
@@ -42,7 +42,7 @@ require (
 	github.com/moby/sys/user v0.5.1 // indirect
 	github.com/moby/sys/userns v0.2.1 // indirect
 	github.com/moby/term v0.5.2 // indirect
-	github.com/nats-io/nkeys v0.4.18 // indirect
+	github.com/nats-io/nkeys v0.5.0 // indirect
 	github.com/nats-io/nuid v1.0.1 // indirect
 	github.com/opencontainers/go-digest v1.0.0 // indirect
 	github.com/opencontainers/image-spec v1.1.1 // indirect
