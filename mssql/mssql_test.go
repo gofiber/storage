@@ -359,6 +359,35 @@ func Test_MSSQL_Key_Too_Long(t *testing.T) {
 	require.Nil(t, result)
 }
 
+// SQL Server pads the shorter of two binary values with zero bytes before comparing them, so a key ending in
+// NUL would address the entry of the same key without it: such a key is refused and reads as missing.
+func Test_MSSQL_Key_Trailing_NUL(t *testing.T) {
+	store := NewFromConnection(adminDB(t), Config{Table: "fiber_key_trailing_nul", Reset: true})
+	defer store.Close() //nolint:errcheck // best effort cleanup
+
+	require.NoError(t, store.Set("x", []byte("doe"), 0))
+
+	for _, key := range []string{"x\x00", "x\x00\x00", "\x00"} {
+		require.ErrorContains(t, store.Set(key, []byte("other"), 0), "ends with a NUL byte", "%q", key)
+
+		result, err := store.Get(key)
+		require.NoError(t, err)
+		require.Nil(t, result, "%q", key)
+
+		require.NoError(t, store.Delete(key))
+	}
+
+	result, err := store.Get("x")
+	require.NoError(t, err)
+	require.Equal(t, []byte("doe"), result)
+
+	// A NUL byte elsewhere is significant.
+	require.NoError(t, store.Set("x\x00y", []byte("inner"), 0))
+	result, err = store.Get("x\x00y")
+	require.NoError(t, err)
+	require.Equal(t, []byte("inner"), result)
+}
+
 // A table an earlier version created has a VARCHAR(64) key column; New turns it into VARBINARY(256) and keeps the entries.
 func Test_MSSQL_Key_Column_Migration(t *testing.T) {
 	admin := adminDB(t)

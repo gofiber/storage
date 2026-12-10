@@ -22,6 +22,12 @@ var ErrClosed = errors.New("mssql: storage is closed")
 // maxKeyLen is the width of the binary key column, which holds any key of the old VARCHAR(64) column.
 const maxKeyLen = 256
 
+// endsWithNUL reports a key that SQL Server cannot keep apart from the same key without its trailing NUL bytes:
+// it pads the shorter of two binary values with zero bytes before comparing them, in the primary key too.
+func endsWithNUL(key string) bool {
+	return strings.HasSuffix(key, "\x00")
+}
+
 // Storage interface that is implemented by storage providers
 type Storage struct {
 	db         *sql.DB
@@ -251,7 +257,8 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 	if s.isClosed() {
 		return nil, ErrClosed
 	}
-	if len(key) <= 0 {
+	// A key ending in NUL cannot be stored, and would match the entry of the key without it.
+	if len(key) <= 0 || endsWithNUL(key) {
 		return nil, nil
 	}
 
@@ -296,6 +303,9 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	if len(key) > maxKeyLen {
 		return fmt.Errorf("mssql: key too long: %d bytes, the limit is %d", len(key), maxKeyLen)
 	}
+	if endsWithNUL(key) {
+		return errors.New("mssql: key ends with a NUL byte, which SQL Server ignores when it compares keys")
+	}
 
 	var expSeconds int64
 	if exp > 0 {
@@ -321,7 +331,8 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 	if s.isClosed() {
 		return ErrClosed
 	}
-	if len(key) <= 0 {
+	// A key ending in NUL cannot be stored, and would match the entry of the key without it.
+	if len(key) <= 0 || endsWithNUL(key) {
 		return nil
 	}
 
