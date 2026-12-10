@@ -107,10 +107,23 @@ func expirationTTL(exp time.Duration) int {
 	return int(math.Ceil(max(exp, minExpirationTTL).Seconds()))
 }
 
-// withoutURL drops the request URL from a transport error: it names the key (often a session ID or token), the account and the namespace.
+// requestError replaces the text of a transport error and keeps the error itself in the chain.
+type requestError struct {
+	msg string
+	err error
+}
+
+func (e *requestError) Error() string { return e.msg }
+func (e *requestError) Unwrap() error { return e.err }
+
+// withoutURL drops the request URL from the text of a transport error: it names the key (often a session ID or
+// token), the account and the namespace. errors.Is and errors.As still see the original error, *url.Error included.
 func withoutURL(err error) error {
 	if urlErr, ok := errors.AsType[*url.Error](err); ok {
-		return fmt.Errorf("cloudflarekv: %s request failed: %w", urlErr.Op, withoutURL(urlErr.Err))
+		return &requestError{
+			msg: fmt.Sprintf("cloudflarekv: %s request failed: %v", urlErr.Op, withoutURL(urlErr.Err)),
+			err: err,
+		}
 	}
 	return err
 }

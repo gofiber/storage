@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -480,6 +481,9 @@ func Test_CloudflareKV_Error_OmitsURL(t *testing.T) {
 
 	for _, err := range errs {
 		require.ErrorIs(t, err, context.DeadlineExceeded)
+		// Callers tell a transport failure from an API error by the *url.Error, which only the text leaves out.
+		var urlErr *url.Error
+		require.ErrorAs(t, err, &urlErr)
 		for _, secret := range []string{"session:token", "acc-id", "ns-id"} {
 			require.NotContains(t, err.Error(), secret)
 		}
