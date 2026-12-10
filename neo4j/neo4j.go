@@ -175,8 +175,8 @@ func ensureUniqueKey(ctx context.Context, db neo4j.DriverWithContext, node strin
 	// two refusals are both removed as far as possible, and the second attempt then reports whatever is still
 	// in the way; any other failure, a missing privilege for one, is returned before anything is dropped.
 	// The index is looked up by label: its fixed name may belong to a storage with another Node.
-	var neoErr *neo4j.Neo4jError
-	if !errors.As(err, &neoErr) || (neoErr.Code != "Neo.ClientError.Schema.IndexAlreadyExists" &&
+	neoErr, ok := errors.AsType[*neo4j.Neo4jError](err)
+	if !ok || (neoErr.Code != "Neo.ClientError.Schema.IndexAlreadyExists" &&
 		neoErr.Code != "Neo.DatabaseError.Schema.ConstraintCreationFailed") {
 		return err
 	}
