@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"cloud.google.com/go/firestore/apiv1/firestorepb"
 	"github.com/stretchr/testify/require"
@@ -805,6 +806,35 @@ func Test_Firestore_Fake_Get_ExpiredDeleteFailureIsLogged(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return strings.Contains(out.String(), "failed to delete expired document stale-logged")
 	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// The expired-document delete runs after Get has returned, when Fiber may already have reused the key's memory.
+func Test_Firestore_Fake_Get_ExpiredDeleteCopiesKey(t *testing.T) {
+	fake, cfg := startFakeFirestore(t)
+	fake.putEntry(cfg.Collection, "first-key", []byte("doe"), time.Now().Add(-time.Minute))
+	fake.setCommitErr(status.Error(codes.PermissionDenied, "denied"))
+
+	out := captureLog(t)
+
+	store := New(cfg)
+	defer store.Close()
+
+	// The key is a view into a buffer that the next request overwrites, here with bytes that are not UTF-8.
+	buf := []byte("first-key")
+	val, err := store.Get(unsafe.String(unsafe.SliceData(buf), len(buf)))
+	require.NoError(t, err)
+	require.Nil(t, val)
+	copy(buf, "\xffther-key")
+
+	require.Eventually(t, func() bool {
+		return strings.Contains(out.String(), "failed to delete expired document")
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Contains(t, out.String(), "failed to delete expired document first-key")
+
+	// The delete was sent, and for the key that expired: the client refuses a document ID that is not UTF-8.
+	commits := fake.commitRequests()
+	require.Len(t, commits, 1)
+	require.Equal(t, docName(cfg.Collection, "first-key"), commits[0].GetWrites()[0].GetDelete())
 }
 
 func Test_Firestore_Fake_Get_ExpiredDeleteLosingToSetIsSilent(t *testing.T) {

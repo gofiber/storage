@@ -159,11 +159,16 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 	}
 
 	if !data.ExpiresAt.IsZero() && time.Now().After(data.ExpiresAt) {
+		// Copy the key: the delete outlives this call, and Fiber's pooled buffers may be reused once it returns.
+		// doc.Ref still holds the caller's string as its ID, so the delete gets a reference of its own.
+		key = strings.Clone(key)
+		ref := s.client.Collection(s.collection).Doc(documentID(key))
+		updateTime := doc.UpdateTime
 		go func() {
 			delCtx, cancel := context.WithTimeout(s.ctx, s.timeout)
 			defer cancel()
 			// Only the version read as expired: a Set that landed since must survive.
-			if _, err := doc.Ref.Delete(delCtx, firestore.LastUpdateTime(doc.UpdateTime)); err != nil {
+			if _, err := ref.Delete(delCtx, firestore.LastUpdateTime(updateTime)); err != nil {
 				if code := status.Code(err); code == codes.FailedPrecondition || code == codes.NotFound {
 					return
 				}
