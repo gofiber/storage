@@ -290,11 +290,7 @@ func (s *Storage) deleteObjects(ctx context.Context, names []string) (refused, e
 		})
 	}
 
-	// No names yield no batch: DeleteObjects rejects an empty Objects list.
-	if len(objects) == 0 {
-		return nil, nil
-	}
-
+	// Chunk yields no empty batch, which DeleteObjects would reject.
 	var failed []types.Error
 	for batch := range slices.Chunk(objects, maxDeleteBatch) {
 		out, err := s.svc.DeleteObjects(ctx, &s3.DeleteObjectsInput{
