@@ -888,9 +888,8 @@ func Test_Pebble_Collector_Hold_Stalls_Only_Set(t *testing.T) {
 	require.NoError(t, <-set)
 }
 
-func Test_Pebble_DeleteIfStillExpired_YieldsToReaders(t *testing.T) {
+func Test_Pebble_DeleteIfStillExpired_YieldsToWriters(t *testing.T) {
 	store := newTempStore(t, pebble.NoSync)
-	require.NoError(t, store.Set("reader", []byte("doe"), 0))
 
 	// Re-reading an entry decodes all of it, which takes about a millisecond at this size.
 	large, err := json.Marshal(CacheType{Data: make([]byte, 1<<20), Created: 1, Expires: 1})
@@ -916,14 +915,14 @@ func Test_Pebble_DeleteIfStillExpired_YieldsToReaders(t *testing.T) {
 		default:
 		}
 
+		// A Set takes the lock the collector holds while it deletes; a Get no longer does.
 		start := time.Now()
-		_, err := store.Get("reader")
-		require.NoError(t, err)
+		require.NoError(t, store.Set("writer", []byte("doe"), 0))
 		longest = max(longest, time.Since(start))
 	}
 	elapsed := time.Since(begin)
 
 	require.Equal(t, 1, countKeys(t, store.Conn()))
-	// Under one hold of the lock for the whole batch, a Get waits for as long as the batch takes.
-	require.Less(t, longest, elapsed/2, "a Get waited %s of the %s the batch took", longest, elapsed)
+	// Under one hold of the lock for the whole batch, a Set waits for as long as the batch takes.
+	require.Less(t, longest, elapsed/2, "a Set waited %s of the %s the batch took", longest, elapsed)
 }
