@@ -107,6 +107,20 @@ func TestSetAndGet_GetShouldReturn_SetValueWithoutError(t *testing.T) {
 	require.Equal(t, val, []byte("fiber_test_value"))
 }
 
+func TestSetAndGet_LongExpiration_IsStored(t *testing.T) {
+	testStore := newTestStore(t)
+	defer testStore.Close()
+
+	// gocb sends an expiration of 30 days or more as now plus it in 32 bits, which a deadline past 2106 overflows
+	// into the past, so the server would drop the entry at once.
+	err := testStore.Set("forever", []byte("fiber_test_value"), 100*365*24*time.Hour)
+	require.NoError(t, err)
+
+	val, err := testStore.Get("forever")
+	require.NoError(t, err)
+	require.Equal(t, []byte("fiber_test_value"), val)
+}
+
 func TestSetAndGet_GetShouldReturnNil_WhenTTLExpired(t *testing.T) {
 	testStore := newTestStore(t)
 	defer testStore.Close()
