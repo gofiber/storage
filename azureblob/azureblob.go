@@ -5,10 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 )
@@ -103,7 +107,7 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		if bloberror.HasCode(err, bloberror.BlobNotFound) {
 			return nil, nil
 		}
-		return nil, err
+		return nil, withoutURL("get", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -157,7 +161,7 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	}
 
 	_, err := s.client.UploadBuffer(ctx, s.container, key, val, opts)
-	return err
+	return withoutURL("set", err)
 }
 
 // Set sets key with value
@@ -178,7 +182,7 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 	if bloberror.HasCode(err, bloberror.BlobNotFound) {
 		return nil
 	}
-	return err
+	return withoutURL("delete", err)
 }
 
 // Delete deletes entry by key
@@ -198,14 +202,14 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 	for pager.More() {
 		resp, err := pager.NextPage(ctx)
 		if err != nil {
-			return err
+			return withoutURL("reset", err)
 		}
 
 		for _, v := range resp.Segment.BlobItems {
 			_, err = s.client.DeleteBlob(ctx, s.container, *v.Name, nil)
 			// A blob deleted since it was listed is already gone.
 			if err != nil && !bloberror.HasCode(err, bloberror.BlobNotFound) {
-				return err
+				return withoutURL("reset", err)
 			}
 		}
 	}
@@ -237,6 +241,37 @@ func (s *Storage) requestContext() (context.Context, context.CancelFunc) {
 		return context.WithTimeout(context.Background(), s.requestTimeout)
 	}
 	return context.Background(), func() {}
+}
+
+// requestError replaces the text of a client error and keeps the error itself in the chain.
+type requestError struct {
+	msg string
+	err error
+}
+
+func (e *requestError) Error() string { return e.msg }
+func (e *requestError) Unwrap() error { return e.err }
+
+// withoutURL keeps the request URL out of the text of an error returned by the client: the URL names the key
+// (often a session ID or token), the account and the container, and the text of a service error also quotes the
+// response body. errors.Is, errors.As and bloberror.HasCode still see the client's error, which has the full text.
+func withoutURL(op string, err error) error {
+	if respErr, ok := errors.AsType[*azcore.ResponseError](err); ok {
+		code := respErr.ErrorCode
+		if code == "" {
+			code = http.StatusText(respErr.StatusCode)
+		}
+		return &requestError{msg: fmt.Sprintf("azureblob: %s failed: %d %s", op, respErr.StatusCode, code), err: err}
+	}
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		cause := urlErr.Err.Error()
+		// a failed lookup names the host, which holds the account with the default endpoint
+		if dnsErr, ok := errors.AsType[*net.DNSError](urlErr.Err); ok {
+			cause = "lookup: " + dnsErr.Err
+		}
+		return &requestError{msg: fmt.Sprintf("azureblob: %s failed: %s", op, cause), err: err}
+	}
+	return err
 }
 
 // handleError is a helper to panic on error

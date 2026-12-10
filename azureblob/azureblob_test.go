@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -875,4 +876,78 @@ func Test_AzureBlob_Reset_DeletesAllListed(t *testing.T) {
 
 	require.NoError(t, store.Reset())
 	require.Equal(t, []string{"/" + fakeAccount + "/fake/john1", "/" + fakeAccount + "/fake/john2"}, deleted)
+}
+
+func Test_AzureBlob_Errors_OmitURL(t *testing.T) {
+	const key = "secret-session-id"
+
+	// The request URL names the account, the container and the key.
+	requireNoURL := func(t *testing.T, err error) {
+		t.Helper()
+
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), key)
+		require.NotContains(t, err.Error(), fakeAccount)
+		require.NotContains(t, err.Error(), "://")
+	}
+
+	t.Run("service error", func(t *testing.T) {
+		store := newFakeStore(t, func(w http.ResponseWriter, r *http.Request) {
+			// Like Azure's AuthenticationErrorDetail, the body quotes the resource.
+			w.Header().Set("x-ms-error-code", string(bloberror.AuthenticationFailed))
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?><Error><Code>AuthenticationFailed</Code><Message>%s</Message></Error>`, r.URL.Path)
+		})
+
+		_, getErr := store.Get(key)
+		for _, err := range []error{getErr, store.Set(key, []byte("doe"), 0), store.Delete(key), store.Reset()} {
+			requireNoURL(t, err)
+			require.ErrorContains(t, err, "403 AuthenticationFailed")
+			// The client's error is still there for callers that inspect it.
+			require.True(t, bloberror.HasCode(err, bloberror.AuthenticationFailed))
+		}
+	})
+
+	t.Run("service error without code", func(t *testing.T) {
+		store := newFakeStore(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+		})
+
+		_, err := store.Get(key)
+		requireNoURL(t, err)
+		require.EqualError(t, err, "azureblob: get failed: 502 Bad Gateway")
+	})
+
+	t.Run("transport error", func(t *testing.T) {
+		store := &Storage{client: newFakeClient(t, closedEndpoint(t)), container: "fake"}
+
+		_, getErr := store.Get(key)
+		for _, err := range []error{getErr, store.Set(key, []byte("doe"), 0), store.Delete(key), store.Reset()} {
+			requireNoURL(t, err)
+			require.ErrorContains(t, err, "connection refused")
+
+			var urlErr *url.Error
+			require.ErrorAs(t, err, &urlErr)
+		}
+	})
+
+	t.Run("lookup error", func(t *testing.T) {
+		// With the default endpoint the account is part of the host name.
+		host := fakeAccount + ".blob.core.windows.net"
+		dnsErr := &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+
+		err := withoutURL("get", &url.Error{
+			Op:  "Get",
+			URL: "https://" + host + "/fake/" + key,
+			Err: &net.OpError{Op: "dial", Net: "tcp", Err: dnsErr},
+		})
+		requireNoURL(t, err)
+		require.EqualError(t, err, "azureblob: get failed: lookup: no such host")
+		require.ErrorIs(t, err, dnsErr)
+	})
+
+	t.Run("other errors", func(t *testing.T) {
+		require.NoError(t, withoutURL("get", nil))
+		require.Same(t, io.ErrUnexpectedEOF, withoutURL("get", io.ErrUnexpectedEOF))
+	})
 }

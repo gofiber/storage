@@ -13,6 +13,8 @@ title: Azure Blob
 
 **Note:** Azure Blob Storage stores a backslash in a blob name as a forward slash, so a key such as `a\b` would share the entry of `a/b`. Keys that contain a backslash are therefore refused: `Set` returns `ErrInvalidKey`, and `Get` and `Delete` treat them as missing. An entry that an earlier version wrote under such a key is in the blob of the forward-slash key; remove it with `Delete` of that key or with `Reset`.
 
+**Note:** The text of an error returned by `Get`, `Set`, `Delete` and `Reset` holds the operation and the status and error code of the response, or the cause of a failed connection (`azureblob: get failed: 503 ServerBusy`), and leaves out the request URL, which names the account, the container and the key. The Azure SDK's error stays in the chain: `bloberror.HasCode` and `errors.Is` work as before, and `errors.As` with an `*azcore.ResponseError` gives the full response.
+
 ### Table of Contents
 
 - [Signatures](#signatures)
