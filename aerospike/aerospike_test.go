@@ -578,7 +578,7 @@ func Test_AeroSpikeDB_Operations_Wait_For_Close(t *testing.T) {
 	go func() { errs <- store.Reset() }()
 	time.Sleep(50 * time.Millisecond)
 	require.Empty(t, errs, "an operation reached the client during Close")
-	store.closed.Store(true)
+	store.closed = true
 	store.mu.Unlock()
 
 	for range cap(errs) {

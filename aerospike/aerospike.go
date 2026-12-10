@@ -10,7 +10,6 @@ import (
 	"math"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/aerospike/aerospike-client-go/v8"
@@ -26,8 +25,8 @@ type Storage struct {
 	// still running when its partition map is torn down.
 	mu sync.RWMutex
 
-	// closed is read under mu, so an operation either completes before the close or sees it.
-	closed    atomic.Bool
+	// closed is guarded by mu, so an operation either completes before the close or sees it.
+	closed    bool
 	client    *aerospike.Client
 	namespace string
 	setName   string
@@ -278,7 +277,7 @@ func (s *Storage) Get(key string) ([]byte, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if s.closed.Load() {
+	if s.closed {
 		return nil, ErrClosed
 	}
 	if len(key) == 0 {
@@ -319,7 +318,7 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if s.closed.Load() {
+	if s.closed {
 		return ErrClosed
 	}
 	// The storage interface documents an empty key or value as ignored without error.
@@ -368,7 +367,7 @@ func (s *Storage) Delete(key string) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if s.closed.Load() {
+	if s.closed {
 		return ErrClosed
 	}
 	if len(key) == 0 {
@@ -397,7 +396,7 @@ func (s *Storage) Reset() error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if s.closed.Load() {
+	if s.closed {
 		return ErrClosed
 	}
 	// The bookkeeping record is in its own set, untouched by this scan, so every record here is the caller's.
@@ -450,11 +449,11 @@ func (s *Storage) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// One CAS carries both facts the close needs: that the storage is now closed, and that
-	// this is the call that gets to tear the client down.
-	if s.closed.CompareAndSwap(false, true) && s.ownsClient {
+	// Only the first call tears the client down.
+	if !s.closed && s.ownsClient {
 		s.client.Close()
 	}
+	s.closed = true
 
 	return nil
 }
