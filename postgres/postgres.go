@@ -381,9 +381,12 @@ func (s *Storage) gc(ctx context.Context, t time.Time) {
 // splitTableName returns the schema and name of table; an unqualified table belongs to the connection's
 // current schema (the first existing schema of its search_path), where PostgreSQL itself creates it, not to "public".
 func splitTableName(ctx context.Context, db *pgxpool.Pool, table string) (string, string, error) {
-	if strings.Contains(table, ".") {
-		parts := strings.Split(table, ".")
-		return parts[0], parts[1], nil
+	if schema, name, ok := strings.Cut(table, "."); ok {
+		// A third part was dropped once, so the storage used another table than the one named; refuse it.
+		if schema == "" || name == "" || strings.Contains(name, ".") {
+			return "", "", fmt.Errorf("postgres: invalid table %q: name it as table or schema.table", table)
+		}
+		return schema, name, nil
 	}
 
 	var schema *string

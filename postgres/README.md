@@ -114,9 +114,10 @@ type Config struct {
 	// Optional. Default is "fiber"
 	Database string
 
-	// Table name, optionally qualified as schema.table. Without a schema the table
-	// lives in the current schema of the connection (the first existing schema of
-	// its search_path), not necessarily in public.
+	// Table name, optionally qualified as schema.table; a name with more dots is
+	// refused. Without a schema the table lives in the current schema of the
+	// connection (the first existing schema of its search_path), not necessarily
+	// in public.
 	//
 	// Optional. Default is "fiber_storage"
 	Table string

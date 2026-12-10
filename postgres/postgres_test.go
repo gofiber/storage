@@ -282,6 +282,21 @@ func Test_Should_Panic_On_Wrong_Schema(t *testing.T) {
 	})
 }
 
+func Test_Postgres_SplitTableName_Qualified(t *testing.T) {
+	// A qualified name is split without asking the server, which the nil pool could not answer.
+	schema, name, err := splitTableName(context.Background(), nil, "app.sessions")
+	require.NoError(t, err)
+	require.Equal(t, "app", schema)
+	require.Equal(t, "sessions", name)
+
+	// A name of more parts, or an empty one, is refused: a third part used to be dropped, so the storage used
+	// another table than the one named.
+	for _, table := range []string{"app.sessions.v2", "db.app.sessions", ".sessions", "app."} {
+		_, _, err := splitTableName(context.Background(), nil, table)
+		require.ErrorContains(t, err, "name it as table or schema.table", table)
+	}
+}
+
 func Test_Postgres_Set(t *testing.T) {
 	var (
 		key = "john"
