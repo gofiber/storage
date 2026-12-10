@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -64,6 +66,40 @@ func TestStorageDefaultBehavior(t *testing.T) {
 	_, err = store.Get("key3")
 	if err == nil {
 		t.Errorf("Get() error = %v, wantErr %v", err, "key expired")
+	}
+}
+
+func TestStorageGetExpiredConcurrently(t *testing.T) {
+	const keys = 1000
+
+	store := New()
+	for i := range keys {
+		err := store.Set(strconv.Itoa(i), []byte("value"), time.Millisecond)
+		if err != nil {
+			t.Fatalf("Set() error = %v, wantErr %v", err, nil)
+		}
+	}
+	time.Sleep(time.Millisecond * 10)
+
+	// Every Get finds an expired entry and removes it, so they must not
+	// run into each other.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range keys {
+				_, err := store.Get(strconv.Itoa(i))
+				if err == nil {
+					t.Errorf("Get() error = %v, wantErr %v", err, "key expired")
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := len(store.Conn()); got != 0 {
+		t.Errorf("Conn() holds %d entries, want 0", got)
 	}
 }
 

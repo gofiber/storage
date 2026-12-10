@@ -60,8 +60,9 @@ func (s *Storage) Get(key string) ([]byte, error) {
 		return s.custom.GetFunc(key)
 	}
 
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	// Write lock: an expired entry is removed from the map below.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	e, ok := s.data[key]
 	if !ok {
