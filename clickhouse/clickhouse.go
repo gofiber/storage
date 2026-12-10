@@ -24,8 +24,8 @@ type Storage struct {
 	session  driver.Conn
 	table    string
 	ownsConn bool
-	// Whether the table is a Distributed one, which Reset cannot truncate.
-	distributed bool
+	// resetQuery ends every entry: TRUNCATE, or tombstones on a Distributed table, where TRUNCATE would end none.
+	resetQuery string
 
 	stopGC context.CancelFunc
 	gcDone sync.WaitGroup
@@ -109,9 +109,13 @@ func newStorage(ctx context.Context, conn driver.Conn, ownsConn bool, engine Cli
 		closeOwned()
 		return nil, err
 	}
+	resetQuery := resetDataString
+	if distributed {
+		resetQuery = resetDistributedString
+	}
 
 	if configuration.Clean {
-		if err := conn.Exec(ctx, resetQuery(distributed), driver.Named("table", configuration.Table)); err != nil {
+		if err := conn.Exec(ctx, resetQuery, driver.Named("table", configuration.Table)); err != nil {
 			closeOwned()
 			return nil, err
 		}
@@ -124,11 +128,11 @@ func newStorage(ctx context.Context, conn driver.Conn, ownsConn bool, engine Cli
 
 	gcCtx, stopGC := context.WithCancel(context.Background())
 	store := &Storage{
-		session:     conn,
-		table:       configuration.Table,
-		ownsConn:    ownsConn,
-		distributed: distributed,
-		stopGC:      stopGC,
+		session:    conn,
+		table:      configuration.Table,
+		ownsConn:   ownsConn,
+		resetQuery: resetQuery,
+		stopGC:     stopGC,
 	}
 
 	gcInterval := configuration.GCInterval
@@ -247,7 +251,7 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 	if s.isClosed() {
 		return ErrClosed
 	}
-	return s.session.Exec(ctx, resetQuery(s.distributed), driver.Named("table", s.table))
+	return s.session.Exec(ctx, s.resetQuery, driver.Named("table", s.table))
 }
 
 func (s *Storage) Reset() error {
@@ -266,14 +270,6 @@ func isDistributed(ctx context.Context, conn driver.Conn, table string, engine C
 		actual = string(engine)
 	}
 	return strings.HasPrefix(actual, "Distributed"), nil
-}
-
-// resetQuery returns the statement that ends every entry: TRUNCATE, or tombstones where it would end none.
-func resetQuery(distributed bool) string {
-	if distributed {
-		return resetDistributedString
-	}
-	return resetDataString
 }
 
 // isClosed reports whether Close ran; a borrowed connection stays open, so the latch is the only signal.
