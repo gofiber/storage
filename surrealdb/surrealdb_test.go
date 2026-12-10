@@ -208,6 +208,42 @@ func Test_Surrealdb_Reset_EmptyTable(t *testing.T) {
 	require.NoError(t, testStore.Reset())
 }
 
+func Test_Surrealdb_InvalidUTF8Key(t *testing.T) {
+	// No client: such a key is answered before anything is sent.
+	store := &Storage{}
+
+	for _, key := range []string{"john-\xff", "john-\xc3", "\xed\xa0\x80"} {
+		val, err := store.Get(key)
+		require.NoError(t, err)
+		require.Nil(t, val)
+
+		require.ErrorIs(t, store.Set(key, []byte("doe"), 0), ErrInvalidKey)
+		require.NoError(t, store.Delete(key))
+	}
+}
+
+func Test_Surrealdb_InvalidUTF8Key_IsAMiss(t *testing.T) {
+	testStore := newTestStore(t)
+	defer testStore.Close()
+
+	require.NoError(t, testStore.Set("john-\u00e9", []byte("doe"), 0))
+
+	// The server cannot parse a record ID that is not UTF-8 and answers without the request's ID, so a query
+	// would wait out its context.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	val, err := testStore.GetWithContext(ctx, "john-\xff")
+	require.NoError(t, err)
+	require.Nil(t, val)
+	require.ErrorIs(t, testStore.SetWithContext(ctx, "john-\xff", []byte("doe"), 0), ErrInvalidKey)
+	require.NoError(t, testStore.DeleteWithContext(ctx, "john-\xff"))
+
+	// A valid key that differs only in that byte is untouched.
+	val, err = testStore.Get("john-\u00e9")
+	require.NoError(t, err)
+	require.Equal(t, []byte("doe"), val)
+}
+
 func Test_Surrealdb_GetExpired(t *testing.T) {
 	testStore := newTestStore(t)
 	defer testStore.Close()

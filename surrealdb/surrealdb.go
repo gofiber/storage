@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/surrealdb/surrealdb.go"
 	"github.com/surrealdb/surrealdb.go/pkg/models"
@@ -16,6 +17,9 @@ import (
 
 // ErrClosed is returned by every operation attempted after Close.
 var ErrClosed = errors.New("surrealdb: storage is closed")
+
+// ErrInvalidKey is returned by Set for a key a record ID cannot hold.
+var ErrInvalidKey = errors.New("surrealdb: key must be valid UTF-8")
 
 // Storage interface that is implemented by storage providers
 type Storage struct {
@@ -119,6 +123,10 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 	if len(key) == 0 {
 		return nil, nil
 	}
+	// Nothing can be stored under such a key, so it is a miss.
+	if !isValidKey(key) {
+		return nil, nil
+	}
 
 	recordID := models.NewRecordID(s.table, key)
 	m, err := surrealdb.Select[model](ctx, s.db, recordID)
@@ -155,6 +163,9 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	if len(key) == 0 || len(val) == 0 {
 		return nil
 	}
+	if !isValidKey(key) {
+		return ErrInvalidKey
+	}
 
 	var expiresAt int64
 	if exp > 0 {
@@ -184,7 +195,8 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 	if s.isClosed() {
 		return ErrClosed
 	}
-	if len(key) == 0 {
+	// Nothing can be stored under an invalid key, so there is nothing to delete.
+	if len(key) == 0 || !isValidKey(key) {
 		return nil
 	}
 
@@ -292,6 +304,12 @@ func (s *Storage) List() ([]byte, error) {
 	}
 
 	return json.Marshal(data)
+}
+
+// isValidKey reports whether a record ID can hold key. The client sends it as CBOR text without checking that it is
+// UTF-8, and the server answers a request it cannot parse without its ID, so the call would wait out its context.
+func isValidKey(key string) bool {
+	return utf8.ValidString(key)
 }
 
 func isTableNotFoundError(err error, table string) bool {

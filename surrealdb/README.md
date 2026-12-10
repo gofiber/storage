@@ -36,6 +36,8 @@ func (s *Storage) List() ([]byte, error) {
 
 **Note:** The context methods pass the context through to the SurrealDB client, so a cancelled context or an expired deadline aborts the query.
 
+**Note:** Keys are stored as record IDs, which hold valid UTF-8 only. SurrealDB cannot store any other key, so `Get` and `Delete` treat such a key as missing and `Set` returns `ErrInvalidKey`, without a query; the client would send it as is and wait for an answer the server never matches to the request. Hash keys that may carry arbitrary bytes, such as ones built from untrusted input, before passing them in.
+
 **Note:** Expirations are stored with a one-second granularity and rounded up, so an entry is never dropped before its expiration but may outlive it by up to a second.
 
 **Note:** `New` and `NewWithContext` sign in before they select the namespace and database. On SurrealDB v3, selecting them creates them only for a user who may define them; a user with the `VIEWER` role needs them to exist already.
