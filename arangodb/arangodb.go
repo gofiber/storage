@@ -16,9 +16,17 @@ import (
 // ErrClosed is returned after Close, which ArangoDB cannot enforce since it has no connection to tear down.
 var ErrClosed = errors.New("arangodb: storage is closed")
 
+// ErrInvalidKey is returned by Set for the key names Get and Delete cannot address.
+var ErrInvalidKey = errors.New(`arangodb: key must not be "." or ".."`)
+
 // isDocumentNotFound matches 1202 only: any 404 would also swallow a dropped collection, leaving the storage a silent miss forever.
 func isDocumentNotFound(err error) bool {
 	return driver.IsArangoErrorWithErrorNum(err, driver.ErrArangoDocumentNotFound)
+}
+
+// isValidKey rejects the names the driver cannot address; as a URL segment, "." and ".." would resolve to the collection or the document API itself.
+func isValidKey(key string) bool {
+	return key != "" && key != "." && key != ".."
 }
 
 // Storage interface that is implemented by storage providers
@@ -177,7 +185,7 @@ func newStorage(ctx context.Context, client driver.Client, conn driver.Connectio
 
 // GetWithContext value by key with given context
 func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error) {
-	if len(key) <= 0 {
+	if !isValidKey(key) {
 		return nil, nil
 	}
 
@@ -213,6 +221,9 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	if len(key) <= 0 || len(val) <= 0 {
 		return nil
 	}
+	if !isValidKey(key) {
+		return ErrInvalidKey
+	}
 
 	if s.closed.Load() {
 		return ErrClosed
@@ -242,7 +253,7 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 // DeleteWithContext value by key with given context
 func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 	// Ain't Nobody Got Time For That
-	if len(key) <= 0 {
+	if !isValidKey(key) {
 		return nil
 	}
 

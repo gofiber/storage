@@ -552,6 +552,30 @@ func Test_ArangoDB_Init_Failures(t *testing.T) {
 	}
 }
 
+func Test_ArangoDB_InvalidKeys(t *testing.T) {
+	stub := &stubArango{}
+	store := NewFromConnection(stubClient{stubArango: stub}, Config{GCInterval: time.Hour})
+	defer store.Close()
+
+	// Every stubbed operation fails, so a nil error shows the key never reached the driver.
+	for _, key := range []string{"", ".", ".."} {
+		val, err := store.Get(key)
+		require.NoError(t, err)
+		require.Nil(t, val)
+		require.NoError(t, store.Delete(key))
+	}
+	require.NoError(t, store.Set("", []byte("doe"), 0))
+	require.ErrorIs(t, store.Set(".", []byte("doe"), 0), ErrInvalidKey)
+	require.ErrorIs(t, store.Set("..", []byte("doe"), 0), ErrInvalidKey)
+	require.Zero(t, stub.queries.Load())
+
+	// Dots inside a longer key stay one path segment and are passed on.
+	_, err := store.Get("john..")
+	require.ErrorIs(t, err, errBoom)
+	require.ErrorIs(t, store.Delete("..john"), errBoom)
+	require.ErrorIs(t, store.Set("john..", []byte("doe"), 0), errBoom)
+}
+
 func Test_ArangoDB_New_Unreachable(t *testing.T) {
 	// Grab a free port, then close the listener so nothing answers on it.
 	l, err := net.Listen("tcp", "127.0.0.1:0")
