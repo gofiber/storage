@@ -3,6 +3,8 @@ package s3
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/xml"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -55,6 +57,90 @@ func Test_S3_DeleteMany(t *testing.T) {
 	result, err = testStore.Get("john3")
 	require.NoError(t, err)
 	require.Equal(t, val, result)
+}
+
+// S3 refuses a DeleteObjects request that names more than 1000 objects, so DeleteMany sends them in batches. Only
+// the requests matter here, so a stand-in for S3 is enough.
+func Test_S3_DeleteMany_Batches(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		batches []int
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || !r.URL.Query().Has("delete") {
+			w.WriteHeader(http.StatusNotImplemented)
+			return
+		}
+		var body struct {
+			Objects []struct {
+				Key string
+			} `xml:"Object"`
+		}
+		if err := xml.NewDecoder(r.Body).Decode(&body); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+
+		mu.Lock()
+		batches = append(batches, len(body.Objects))
+		mu.Unlock()
+
+		if len(body.Objects) > 1000 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>MalformedXML</Code>`+
+				`<Message>The XML you provided was not well-formed or did not validate against our published schema</Message></Error>`)
+			return
+		}
+		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>`+
+			`<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"></DeleteResult>`)
+	}))
+	defer srv.Close()
+
+	testStore := New(Config{
+		Bucket:   bucket,
+		Endpoint: srv.URL,
+		Region:   "us-east-1",
+		Credentials: Credentials{
+			AccessKey:       minioUser,
+			SecretAccessKey: minioPass,
+		},
+		MaxAttempts: 1,
+	})
+	defer testStore.Close()
+
+	keys := make([]string, 2500)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("key%04d", i)
+	}
+	require.NoError(t, testStore.DeleteMany(keys...))
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []int{1000, 1000, 500}, batches)
+}
+
+// The same against the server, which refuses more than 1000 objects in one request too: keys in either batch go.
+func Test_S3_DeleteMany_Batches_Server(t *testing.T) {
+	testStore := newTestStore(t)
+	defer testStore.Close()
+
+	keys := make([]string, 1001)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("many%04d", i)
+	}
+	stored := []string{keys[0], keys[999], keys[1000]}
+	for _, key := range stored {
+		require.NoError(t, testStore.Set(key, []byte("doe"), 0))
+	}
+
+	require.NoError(t, testStore.DeleteMany(keys...))
+
+	for _, key := range stored {
+		result, err := testStore.Get(key)
+		require.NoError(t, err)
+		require.Zero(t, len(result), "key %q", key)
+	}
 }
 
 func Test_S3_DeleteMany_KeyOutsideXML(t *testing.T) {

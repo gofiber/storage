@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -267,10 +268,13 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// deleteObjects deletes the named objects in one DeleteObjects batch, except those its XML body cannot name:
-// the SDK would write U+FFFD in place of their characters and so delete a different object, or none. These are
-// deleted one by one, where the name travels in the URL as it does for Get and Set. refused reports the objects
-// the batch kept, err a request that failed.
+// maxDeleteBatch is the most objects S3 accepts in one DeleteObjects request.
+const maxDeleteBatch = 1000
+
+// deleteObjects deletes the named objects in DeleteObjects batches of up to maxDeleteBatch, except those its XML
+// body cannot name: the SDK would write U+FFFD in place of their characters and so delete a different object, or
+// none. These are deleted one by one, where the name travels in the URL as it does for Get and Set. refused reports
+// the objects the batches kept, err a request that failed.
 func (s *Storage) deleteObjects(ctx context.Context, names []string) (refused, err error) {
 	var objects []types.ObjectIdentifier
 	for _, name := range names {
@@ -291,17 +295,21 @@ func (s *Storage) deleteObjects(ctx context.Context, names []string) (refused, e
 		return nil, nil
 	}
 
-	out, err := s.svc.DeleteObjects(ctx, &s3.DeleteObjectsInput{
-		Bucket: &s.bucket,
-		Delete: &types.Delete{
-			Objects: objects,
-		},
-	})
-	if err != nil {
-		return nil, err
+	var failed []types.Error
+	for batch := range slices.Chunk(objects, maxDeleteBatch) {
+		out, err := s.svc.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: &s.bucket,
+			Delete: &types.Delete{
+				Objects: batch,
+			},
+		})
+		if err != nil {
+			return nil, err
+		}
+		failed = append(failed, out.Errors...)
 	}
 
-	return deleteObjectsError(out.Errors), nil
+	return deleteObjectsError(failed), nil
 }
 
 // deleteObject deletes the object of the given name.
