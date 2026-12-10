@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"cloud.google.com/go/firestore/apiv1/firestorepb"
 	"github.com/stretchr/testify/require"
@@ -1083,4 +1084,52 @@ func Test_Firestore_LoadCredentialsFromFile_InvalidJSON(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorContains(t, err, "invalid JSON in credentials file")
 	require.Empty(t, got)
+}
+
+func Test_Firestore_Fake_KeysStayInCollection(t *testing.T) {
+	fake, cfg := startFakeFirestore(t)
+
+	store := New(cfg)
+	defer store.Close()
+
+	seen := make(map[string]string)
+	// roundTrip stores, reads and deletes key and returns the ID of the document all three used.
+	roundTrip := func(key string) string {
+		require.NoError(t, store.Set(key, []byte("doe"), 0))
+		commits := fake.commitRequests()
+		name := commits[len(commits)-1].GetWrites()[0].GetUpdate().GetName()
+		id := strings.TrimPrefix(name, docName(cfg.Collection, ""))
+		require.NotContains(t, id, "/", "%q is stored outside the collection", key)
+		require.NotContains(t, seen, id, "%q and %q share a document", key, seen[id])
+		seen[id] = key
+		// The k field keeps the key, unless the key cannot be a string field.
+		k := commits[len(commits)-1].GetWrites()[0].GetUpdate().GetFields()["k"].GetStringValue()
+		if utf8.ValidString(key) {
+			require.Equal(t, key, k)
+		} else {
+			require.Equal(t, id, k)
+		}
+
+		fake.putEntry(cfg.Collection, id, []byte(key), time.Now().Add(time.Hour))
+		val, err := store.Get(key)
+		require.NoError(t, err)
+		require.Equal(t, []byte(key), val)
+
+		require.NoError(t, store.Delete(key))
+		commits = fake.commitRequests()
+		require.Equal(t, name, commits[len(commits)-1].GetWrites()[0].GetDelete())
+		return id
+	}
+
+	// A key Firestore accepts as a document ID stays as it is, so existing entries are still found.
+	for _, key := range []string{"john", "a.b", "...", "__x", "x__", "___", "_fiber", strings.Repeat("k", 1500)} {
+		require.Equal(t, key, roundTrip(key))
+	}
+
+	for _, key := range []string{
+		"a/b/c", "a/b", "/a", "a/", "a//b", "/", ".", "..", "____", "__x__", "\xff", strings.Repeat("k", 1501),
+	} {
+		// The derived ID is a key a client can send too, and must not name the same document.
+		roundTrip(roundTrip(key))
+	}
 }

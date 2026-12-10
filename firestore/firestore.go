@@ -9,13 +9,17 @@ package firestore
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"cloud.google.com/go/firestore"
 	"google.golang.org/api/iterator"
@@ -46,6 +50,28 @@ type document struct {
 	Key       string    `firestore:"k"`
 	Value     []byte    `firestore:"v"`
 	ExpiresAt time.Time `firestore:"exp_at,omitempty"`
+}
+
+const (
+	// maxDocumentIDBytes is the longest document ID Firestore accepts.
+	maxDocumentIDBytes = 1500
+	// hashedIDPrefix marks a document ID derived from a key that cannot be one itself.
+	hashedIDPrefix = "_fiber_sha256_"
+)
+
+// documentID returns the ID of the document that holds key. CollectionRef.Doc joins its argument
+// onto the collection path, so a key with a slash would name a document in a subcollection, which
+// Reset does not list, and Firestore refuses ".", "..", "__x__", more than 1500 bytes and invalid
+// UTF-8. Such a key is stored under a hash of it instead. A key that starts with the hash's prefix
+// is hashed too, so that no key can name the document of another.
+func documentID(key string) string {
+	reserved := len(key) >= 4 && strings.HasPrefix(key, "__") && strings.HasSuffix(key, "__")
+	if len(key) <= maxDocumentIDBytes && utf8.ValidString(key) && !strings.Contains(key, "/") &&
+		key != "." && key != ".." && !reserved && !strings.HasPrefix(key, hashedIDPrefix) {
+		return key
+	}
+	sum := sha256.Sum256([]byte(key))
+	return hashedIDPrefix + hex.EncodeToString(sum[:])
 }
 
 // New creates a new Firestore storage instance using context.Background() for initialization.
@@ -119,7 +145,7 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		defer cancel()
 	}
 
-	doc, err := s.client.Collection(s.collection).Doc(key).Get(ctx)
+	doc, err := s.client.Collection(s.collection).Doc(documentID(key)).Get(ctx)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			return nil, nil
@@ -174,16 +200,21 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 		defer cancel()
 	}
 
+	id := documentID(key)
 	doc := document{
 		Key:   key,
 		Value: val,
+	}
+	if !utf8.ValidString(key) {
+		// A string field must be valid UTF-8.
+		doc.Key = id
 	}
 
 	if exp > 0 {
 		doc.ExpiresAt = time.Now().Add(exp)
 	}
 
-	_, err := s.client.Collection(s.collection).Doc(key).Set(ctx, doc)
+	_, err := s.client.Collection(s.collection).Doc(id).Set(ctx, doc)
 	return err
 }
 
@@ -209,7 +240,7 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 		defer cancel()
 	}
 
-	_, err := s.client.Collection(s.collection).Doc(key).Delete(ctx)
+	_, err := s.client.Collection(s.collection).Doc(documentID(key)).Delete(ctx)
 	if err != nil && status.Code(err) == codes.NotFound {
 		return nil
 	}

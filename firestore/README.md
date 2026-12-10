@@ -13,6 +13,8 @@ A Firestore storage driver using [cloud.google.com/go/firestore](https://pkg.go.
 
 **Note:** An expired entry is never returned, but the driver deletes its document only when that key is read again. To have Firestore remove the others, enable a [TTL policy](https://cloud.google.com/firestore/docs/ttl) on the `exp_at` field of the collection, e.g. `gcloud firestore fields ttls update exp_at --collection-group=fiber_storage --enable-ttl` (add `--database=<id>` for a named database). Entries stored without an expiration have no `exp_at` field and are kept.
 
+**Note:** A key is used as the document ID when Firestore accepts it as one. A key that contains `/`, is `.` or `..`, has the form `__x__`, is longer than 1500 bytes, is not valid UTF-8 or starts with `_fiber_sha256_` is stored under `_fiber_sha256_` followed by the hex SHA-256 of the key, so every entry is a document of the configured collection and `Reset` removes it. Earlier versions used a key with slashes as a path below the collection: a key such as `a/b/c` was written to a subcollection, and one such as `a/b` failed. Entries in those subcollections are no longer read, `Reset` does not remove them, and they have to be deleted by hand.
+
 ### Table of Contents
 
 - [Signatures](#signatures)
