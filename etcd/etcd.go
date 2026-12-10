@@ -102,8 +102,8 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 
 	resp, err := s.db.Put(ctx, key, string(val), clientv3.WithLease(lease.ID), clientv3.WithPrevKV())
 	if err != nil {
-		// Nothing is attached to the lease, so revoke it even after ctx ended rather than leave it on the server.
-		s.revoke(context.WithoutCancel(ctx), lease.ID)
+		// Revoked even after ctx ended rather than left on the server, unless the Put took effect after all.
+		s.revokeUnlessHeld(context.WithoutCancel(ctx), key, lease.ID)
 		return err
 	}
 
@@ -120,6 +120,20 @@ const revokeTimeout = 5 * time.Second
 
 // revoke drops a lease left without a key, best effort. Leases granted here hold one key; a lease another
 // writer attached to more keys deletes those keys too.
+// revokeUnlessHeld revokes the lease of a Put that returned an error, unless key is on it: a Put can take effect and
+// still report an error, when its deadline passes after the commit for one, and revoking the lease would then
+// delete the entry. If that cannot be told, the lease is left to expire with its TTL.
+func (s *Storage) revokeUnlessHeld(ctx context.Context, key string, id clientv3.LeaseID) {
+	ctx, cancel := context.WithTimeout(ctx, revokeTimeout)
+	defer cancel()
+
+	resp, err := s.db.Get(ctx, key)
+	if err != nil || (len(resp.Kvs) > 0 && clientv3.LeaseID(resp.Kvs[0].Lease) == id) {
+		return
+	}
+	_, _ = s.db.Revoke(ctx, id)
+}
+
 func (s *Storage) revoke(ctx context.Context, id clientv3.LeaseID) {
 	if id == clientv3.NoLease {
 		return
