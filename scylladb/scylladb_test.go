@@ -372,8 +372,12 @@ func Test_ScyllaDB_Rejects_Unsafe_Identifiers(t *testing.T) {
 	require.NoError(t, validateIdentifier("fiber_storage", "table"))
 	require.NoError(t, validateIdentifier("fiber", "keyspace"))
 	require.NoError(t, validateIdentifier("table1", "table"))
-	require.NoError(t, validateIdentifier("F1", "keyspace"))
+	require.NoError(t, validateIdentifier("f1", "keyspace"))
 	require.Error(t, validateIdentifier("", "keyspace"))
+
+	// Unquoted, CQL folds both names to lower case, so the schema check would read another name.
+	require.ErrorContains(t, validateIdentifier("F1", "keyspace"), "must be lower case")
+	require.ErrorContains(t, validateIdentifier("Fiber_Storage", "table"), "must be lower case")
 }
 
 func Test_Scylla_NewFromConnection(t *testing.T) {

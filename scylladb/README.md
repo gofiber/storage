@@ -200,7 +200,7 @@ var ConfigDefault = Config{
 ### Using an Existing ScyllaDB Session
 If your application already holds a `*gocql.Session`, you can build the storage on it instead of creating a second one. This is the same as setting `Config.Session`.
 
-Without `Config.Keyspace` the storage uses the keyspace the session is bound to (`cluster.Keyspace`), and `fiber` only when the session has none. Earlier versions used `fiber` regardless of the session: set `Keyspace: "fiber"` to keep reading entries stored by them. The storage does not quote the keyspace name, so `New` panics for one with upper-case letters; a session bound to such a keyspace needs `Keyspace` set to a lower-case one.
+Without `Config.Keyspace` the storage uses the keyspace the session is bound to (`cluster.Keyspace`), and `fiber` only when the session has none. Earlier versions used `fiber` regardless of the session: set `Keyspace: "fiber"` to keep reading entries stored by them. The storage does not quote the keyspace and table names, so `New` panics for one with upper-case letters; a session bound to such a keyspace needs `Keyspace` set to a lower-case one.
 
 `Config.Consistency` applies to the reads and writes the storage sends on the session (`Get`, `Set`, `Delete` and `Reset`), whatever level the session was opened with. Without it they run at the session's own level. Earlier versions ignored `Consistency` here: remove it to keep the session's level.
 

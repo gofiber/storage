@@ -76,6 +76,11 @@ func validateIdentifier(name, identifierType string) error {
 			return fmt.Errorf("scylladb: invalid %s name %q: can only contain letters, numbers, and underscores", identifierType, name)
 		}
 	}
+	// The names are not quoted, so CQL folds them to lower case: a name with upper-case letters would be created
+	// as another name than the one the schema check reads, such as a keyspace a session was bound to.
+	if name != strings.ToLower(name) {
+		return fmt.Errorf("scylladb: invalid %s name %q: must be lower case", identifierType, name)
+	}
 
 	return nil
 }
@@ -112,11 +117,6 @@ func New(config ...Config) *Storage {
 	// Both names are interpolated into every statement below, so check them before any are built.
 	if err := validateIdentifier(cfg.Keyspace, "keyspace"); err != nil {
 		panic(err)
-	}
-	// The names are not quoted, so CQL folds them to lower case: a keyspace with upper-case letters, such as
-	// one a session was bound to, would be created as another keyspace than the one the schema check reads.
-	if cfg.Keyspace != strings.ToLower(cfg.Keyspace) {
-		panic(fmt.Errorf("scylladb: invalid keyspace name %q: must be lower case", cfg.Keyspace))
 	}
 	if err := validateIdentifier(cfg.Table, "table"); err != nil {
 		panic(err)
