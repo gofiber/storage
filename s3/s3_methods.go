@@ -70,6 +70,9 @@ func (s *Storage) DeleteMany(keys ...string) error {
 //   - types.ChecksumAlgorithmSha1 (`SHA1`)
 //   - types.ChecksumAlgorithmSha256 (`SHA256`)
 //
+// The checksum is that of the whole value. S3 only verifies such a checksum on a single PutObject, so a value
+// with a checksum is sent in one request whatever its size, and not as a multipart upload as Set does above 5 MiB.
+//
 // For more information, see [PutObjectInput](https://pkg.go.dev/github.com/aws/aws-sdk-go-v2/service/s3#PutObjectInput).
 func (s *Storage) SetWithChecksum(key string, val []byte, checksum map[types.ChecksumAlgorithm][]byte) error {
 	if len(key) <= 0 {
@@ -102,6 +105,13 @@ func (s *Storage) SetWithChecksum(key string, val []byte, checksum map[types.Che
 
 	ctx, cancel := s.requestContext()
 	defer cancel()
+
+	// Above its part size the uploader switches to a multipart upload and passes the checksum on to
+	// CompleteMultipartUpload, where S3 expects a checksum of the part checksums and refuses this one.
+	if len(checksum) > 0 {
+		_, err := s.svc.PutObject(ctx, &poi)
+		return err
+	}
 
 	//nolint:staticcheck // Kept for compatibility; transfermanager migration is a breaking refactor.
 	_, err := s.uploader.Upload(ctx, &poi)

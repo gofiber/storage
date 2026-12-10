@@ -109,6 +109,8 @@ checksum  = map[types.ChecksumAlgorithm][]byte{
 err := store.SetWithChecksum(key, val, checksum)
 ```
 
+The checksum is that of the whole value, which S3 only verifies on a single `PutObject`. A value with a checksum is therefore sent in one request whatever its size (S3 accepts up to 5 GB), while `Set` switches to a multipart upload above 5 MiB.
+
 ### Config
 ```go
 // Config defines the config for storage.
