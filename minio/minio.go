@@ -46,17 +46,44 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 	// Set MaxRetry
 	minio.MaxRetry = cfg.MaxRetry
 
+	transport, err := newTransport(cfg.Secure)
+	if err != nil {
+		panic(err)
+	}
+
 	// Minio instance
 	minioClient, err := minio.New(cfg.Endpoint, &minio.Options{
-		Creds:  credentials.NewStaticV4(cfg.Credentials.AccessKeyID, cfg.Credentials.SecretAccessKey, cfg.Token),
-		Secure: cfg.Secure,
-		Region: cfg.Region,
+		Creds:     credentials.NewStaticV4(cfg.Credentials.AccessKeyID, cfg.Credentials.SecretAccessKey, cfg.Token),
+		Secure:    cfg.Secure,
+		Region:    cfg.Region,
+		Transport: transport,
 	})
 	if err != nil {
 		panic(err)
 	}
 
 	return newStorage(ctx, minioClient, cfg)
+}
+
+// maxConns is the most connections a storage opens to the server, as many as the AWS SDK opens to a host by default.
+const maxConns = 2048
+
+// newTransport returns minio-go's default transport with an idle pool as large as the connections it may open. The
+// library keeps 16 idle connections to a host and opens as many as there are calls: all calls of a storage go to one
+// host, so every burst of concurrent calls would close all but 16 of the connections it opened and the next burst
+// dial them again, each closed connection holding its local port in TIME_WAIT until none is left to dial from. Here
+// at most maxConns are opened, further calls wait for a free one, and idle ones still close after the idle timeout.
+func newTransport(secure bool) (*http.Transport, error) {
+	tr, err := minio.DefaultTransport(secure)
+	if err != nil {
+		return nil, err
+	}
+
+	tr.MaxConnsPerHost = maxConns
+	tr.MaxIdleConnsPerHost = maxConns
+	tr.MaxIdleConns = max(tr.MaxIdleConns, maxConns)
+
+	return tr, nil
 }
 
 // NewFromConnection creates a minio storage on an existing client, using context.Background()
