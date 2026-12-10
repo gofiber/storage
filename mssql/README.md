@@ -33,7 +33,7 @@ func (s *Storage) Conn() *sql.DB
 ```
 **Note:** Expirations are stored with a one-second granularity and rounded up, so an entry is never dropped before its expiration but may outlive it by up to a second.
 
-**Note:** A storage that creates its own pool opens at most 100 connections to the server and reuses each for up to a second; a call that finds all of them busy waits for one, or for its context to end. For other limits, pass your own `*sql.DB` to `NewFromConnection`.
+**Note:** A storage that creates its own pool opens at most 100 connections to the server and reuses each for up to three minutes; a call that finds all of them busy waits for one, or for its context to end. For other limits, pass your own `*sql.DB` to `NewFromConnection`.
 
 **Migration:** Earlier versions looked for the index on the expiration column by its name, `e`, in the whole database, so only the first table created in a database got it and the garbage collection of every other table scanned the whole table on each run. `New` and `NewFromConnection` now run `CREATE INDEX e ON <table> (e)` on a table that lacks the index, which keeps the stored entries but blocks writes to the table while the index is built. On a large table, run the statement yourself before upgrading.
 

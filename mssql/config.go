@@ -71,11 +71,12 @@ type Config struct {
 }
 
 // The pool New opens is set up with these: at most maxOpenConns connections, of which maxIdleConns are kept idle,
-// each reused for at most connMaxLifetime. One passed to NewFromConnection is left as it is.
+// each reused for at most connMaxLifetime, short of the five minutes after which some middleboxes drop idle
+// connections, rather than redialled every second under load. One passed to NewFromConnection is left as it is.
 const (
 	maxOpenConns    = 100
 	maxIdleConns    = 100
-	connMaxLifetime = time.Second
+	connMaxLifetime = 3 * time.Minute
 )
 
 // ConfigDefault is the default config
