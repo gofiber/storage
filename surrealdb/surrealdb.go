@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,6 +45,14 @@ type model struct {
 
 // closeTimeout bounds the cleanup close performed when initialization fails.
 const closeTimeout = 10 * time.Second
+
+const (
+	// conflictAttempts bounds how often a write that keeps losing to concurrent transactions is sent.
+	conflictAttempts = 10
+	// conflictBackoff bounds the wait after the first conflict; the bound doubles up to conflictMaxBackoff.
+	conflictBackoff    = 5 * time.Millisecond
+	conflictMaxBackoff = 500 * time.Millisecond
+)
 
 // New creates a new SurrealDB storage instance using context.Background() for initialization.
 func New(config ...Config) *Storage {
@@ -177,12 +186,14 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 		}
 	}
 
-	_, err := surrealdb.Upsert[model](ctx, s.db, models.NewRecordID(s.table, key), &model{
-		Key:  key,
-		Body: val,
-		Exp:  expiresAt,
+	return s.retryConflict(ctx, func() error {
+		_, err := surrealdb.Upsert[model](ctx, s.db, models.NewRecordID(s.table, key), &model{
+			Key:  key,
+			Body: val,
+			Exp:  expiresAt,
+		})
+		return err
 	})
-	return err
 }
 
 // Set sets a value by key with optional expiration
@@ -200,8 +211,10 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 		return nil
 	}
 
-	_, err := surrealdb.Delete[model](ctx, s.db, models.NewRecordID(s.table, key))
-	return err
+	return s.retryConflict(ctx, func() error {
+		_, err := surrealdb.Delete[model](ctx, s.db, models.NewRecordID(s.table, key))
+		return err
+	})
 }
 
 // Delete removes a key from storage
@@ -214,13 +227,17 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 	if s.isClosed() {
 		return ErrClosed
 	}
-	// A statement rather than the delete method, which answers with every record it removed: the whole table, values included.
-	_, err := surrealdb.Query[any](
-		ctx,
-		s.db,
-		"DELETE type::table($table) RETURN NONE",
-		map[string]any{"table": s.table},
-	)
+	err := s.retryConflict(ctx, func() error {
+		// A statement rather than the delete method, which answers with every record it removed: the whole table,
+		// values included.
+		_, err := surrealdb.Query[any](
+			ctx,
+			s.db,
+			"DELETE type::table($table) RETURN NONE",
+			map[string]any{"table": s.table},
+		)
+		return err
+	})
 	// SurrealDB 3 reports a table no write has created yet as missing, and there is nothing in it to clear.
 	if isTableNotFoundError(err, s.table) {
 		return nil
@@ -323,6 +340,43 @@ func isTableNotFoundError(err error, table string) bool {
 	}
 
 	return table == "" || strings.Contains(msg, strings.ToLower(table))
+}
+
+// retryConflict sends write again while SurrealDB refuses its commit because of a concurrent transaction. A refused
+// transaction had no effect, and the driver's writes do not depend on what they replace. A write is not sent again
+// once the storage is closed, as a borrowed connection would still carry it.
+func (s *Storage) retryConflict(ctx context.Context, write func() error) error {
+	backoff := conflictBackoff
+	for attempt := 1; ; attempt++ {
+		err := write()
+		if attempt == conflictAttempts || !isConflictError(err) {
+			return err
+		}
+
+		// A random wait, so that the writers that collided do not collide again.
+		timer := time.NewTimer(rand.N(backoff))
+		backoff = min(2*backoff, conflictMaxBackoff)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			// The refusal is what the caller has to know: the write was not stored.
+			timer.Stop()
+			return err
+		}
+		if s.isClosed() {
+			return ErrClosed
+		}
+	}
+}
+
+// isConflictError reports whether the server refused a commit that can be retried.
+// SurrealDB 3 says so in a structured error, SurrealDB 2 in the message alone.
+func isConflictError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	return surrealdb.IsTransactionConflict(err) || strings.Contains(err.Error(), "This transaction can be retried")
 }
 
 // gc runs periodic cleanup of expired keys

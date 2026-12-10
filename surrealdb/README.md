@@ -38,6 +38,8 @@ func (s *Storage) List() ([]byte, error) {
 
 **Note:** Keys are stored as record IDs, which hold valid UTF-8 only. SurrealDB cannot store any other key, so `Get` and `Delete` treat such a key as missing and `Set` returns `ErrInvalidKey`, without a query; the client would send it as is and wait for an answer the server never matches to the request. Hash keys that may carry arbitrary bytes, such as ones built from untrusted input, before passing them in.
 
+**Note:** SurrealDB refuses a write whose transaction lost to a concurrent one on the same record, with an error that asks for a retry. `Set`, `Delete` and `Reset` send such a write again, up to 10 times with a short random wait in between (under two seconds in total), and return the error only if it is still refused, the context ends or the storage is closed meanwhile.
+
 **Note:** Expirations are stored with a one-second granularity and rounded up, so an entry is never dropped before its expiration but may outlive it by up to a second.
 
 **Note:** `New` and `NewWithContext` sign in before they select the namespace and database. On SurrealDB v3, selecting them creates them only for a user who may define them; a user with the `VIEWER` role needs them to exist already.

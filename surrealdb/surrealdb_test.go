@@ -5,17 +5,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
+	"math"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/surrealdb/surrealdb.go/pkg/connection"
 	"github.com/surrealdb/surrealdb.go/pkg/models"
+	"github.com/surrealdb/surrealdb.go/surrealcbor"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/surrealdb"
 
@@ -446,6 +452,180 @@ func Test_Surrealdb_IsTableNotFoundError(t *testing.T) {
 	require.True(t, isTableNotFoundError(errors.New("The table 'FIBER_Storage' does not exist"), "fiber_storage"))
 	// An empty table name matches any missing table.
 	require.True(t, isTableNotFoundError(errors.New("The table 'other' does not exist"), ""))
+}
+
+func Test_Surrealdb_RetryConflict(t *testing.T) {
+	conflict := &surrealdbclient.ServerError{
+		Kind:    surrealdbclient.KindQuery,
+		Message: "transaction conflict",
+		Details: map[string]any{"kind": "TransactionConflict"},
+	}
+	require.True(t, isConflictError(conflict))
+	require.True(t, isConflictError(errors.New("read or write conflict. This transaction can be retried")))
+	require.False(t, isConflictError(nil))
+	require.False(t, isConflictError(ErrClosed))
+
+	store := &Storage{}
+
+	// A conflict is retried until the write goes through.
+	calls := 0
+	require.NoError(t, store.retryConflict(context.Background(), func() error {
+		if calls++; calls < 3 {
+			return conflict
+		}
+		return nil
+	}))
+	require.Equal(t, 3, calls)
+
+	// Any other error is returned at once.
+	calls = 0
+	require.ErrorIs(t, store.retryConflict(context.Background(), func() error { calls++; return ErrClosed }), ErrClosed)
+	require.Equal(t, 1, calls)
+
+	// A write that never gets through gives up with the server's error.
+	calls = 0
+	err := store.retryConflict(context.Background(), func() error { calls++; return conflict })
+	require.True(t, surrealdbclient.IsTransactionConflict(err))
+	require.Equal(t, conflictAttempts, calls)
+
+	// So does one whose context ends.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	calls = 0
+	err = store.retryConflict(ctx, func() error { calls++; return conflict })
+	require.True(t, surrealdbclient.IsTransactionConflict(err))
+	require.Equal(t, 1, calls)
+
+	// A write is not sent again once the storage is closed: a borrowed connection would still carry it.
+	calls = 0
+	err = store.retryConflict(context.Background(), func() error {
+		calls++
+		store.closed.Store(true)
+		return conflict
+	})
+	require.ErrorIs(t, err, ErrClosed)
+	require.Equal(t, 1, calls)
+}
+
+// Runs without the container: an HTTP endpoint answers the driver's writes the way SurrealDB refuses a
+// commit that lost to a concurrent transaction.
+func Test_Surrealdb_WritesRetryTransactionConflict(t *testing.T) {
+	refusals := map[string]map[string]any{
+		// SurrealDB 2 names the conflict in the message alone.
+		"message": {
+			"code":    -32000,
+			"message": "There was a problem with the database: Failed to commit transaction due to a read or write conflict. This transaction can be retried",
+		},
+		// SurrealDB 3 adds the kind that surrealdb.IsTransactionConflict reads.
+		"kind": {
+			"code":    -32000,
+			"message": "transaction conflict",
+			"kind":    "Query",
+			"details": map[string]any{"kind": "TransactionConflict"},
+		},
+	}
+
+	for name, refusal := range refusals {
+		t.Run(name, func(t *testing.T) {
+			// The next `refused` writes are refused, the ones after them go through.
+			var refused, requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// Anything else is the client's health check.
+				if r.URL.Path != "/rpc" {
+					return
+				}
+				var req struct {
+					Method string `json:"method"`
+				}
+				msg, err := io.ReadAll(r.Body)
+				if err != nil || surrealcbor.Unmarshal(msg, &req) != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				requests.Add(1)
+
+				// A query is answered with the result of each statement, and a statement that lost to a concurrent
+				// transaction fails there, with the message alone, as SurrealDB 3 does.
+				reply := map[string]any{"result": nil}
+				if req.Method == "query" {
+					reply = map[string]any{"result": []any{map[string]any{"status": "OK", "time": "1ms", "result": []any{}}}}
+				}
+				if refused.Add(-1) >= 0 {
+					reply = map[string]any{"error": refusal}
+					if req.Method == "query" {
+						reply = map[string]any{"result": []any{map[string]any{
+							"status": "ERR",
+							"time":   "1ms",
+							"result": "There was a problem with the key-value store: Transaction conflict: Write conflict, " +
+								"retry the transaction. This transaction can be retried",
+						}}}
+					}
+				}
+				body, err := surrealcbor.Marshal(reply)
+				if err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/cbor")
+				_, _ = w.Write(body)
+			}))
+			defer server.Close()
+
+			db, err := surrealdbclient.FromEndpointURLString(context.Background(), server.URL)
+			require.NoError(t, err)
+			store := NewFromConnection(db, Config{GCInterval: time.Hour})
+			defer store.Close()
+
+			writes := map[string]func() error{
+				"Set":    func() error { return store.Set("key", []byte("value"), time.Minute) },
+				"Delete": func() error { return store.Delete("key") },
+				"Reset":  store.Reset,
+			}
+			for op, write := range writes {
+				refused.Store(2)
+				requests.Store(0)
+				require.NoError(t, write(), op)
+				require.EqualValues(t, 3, requests.Load(), op)
+			}
+
+			// A write that keeps losing is given up with the server's error.
+			refused.Store(math.MaxInt32)
+			requests.Store(0)
+			err = store.Set("key", []byte("value"), time.Minute)
+			require.True(t, isConflictError(err))
+			require.EqualValues(t, conflictAttempts, requests.Load())
+		})
+	}
+}
+
+func Test_Surrealdb_ConcurrentWritesOfOneKey(t *testing.T) {
+	testStore := newTestStore(t)
+	defer testStore.Close()
+
+	require.NoError(t, testStore.Set("key", []byte("value"), 0))
+
+	const writers, writes = 8, 50
+	errs := make(chan error, writers*writes)
+	var wg sync.WaitGroup
+	for i := range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range writes {
+				if (i+j)%5 == 0 {
+					errs <- testStore.Delete("key")
+				} else {
+					errs <- testStore.Set("key", []byte("value"), 0)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		require.NoError(t, err)
+	}
 }
 
 // panicError runs fn, which must panic with an error, and returns that error.
