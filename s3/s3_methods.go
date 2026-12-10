@@ -52,14 +52,17 @@ func (s *Storage) DeleteMany(keys ...string) error {
 	ctx, cancel := s.requestContext()
 	defer cancel()
 
-	_, err := s.svc.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+	out, err := s.svc.DeleteObjects(ctx, &s3.DeleteObjectsInput{
 		Bucket: &s.bucket,
 		Delete: &types.Delete{
 			Objects: objects,
 		},
 	})
+	if err != nil {
+		return err
+	}
 
-	return err
+	return deleteObjectsError(out.Errors)
 }
 
 // SetWithChecksum sets key with value and checksum.

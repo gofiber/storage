@@ -230,6 +230,7 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 		Bucket: &s.bucket,
 	})
 
+	var errs []error
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
@@ -248,7 +249,7 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 			continue
 		}
 
-		_, err = s.svc.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+		out, err := s.svc.DeleteObjects(ctx, &s3.DeleteObjectsInput{
 			Bucket: &s.bucket,
 			Delete: &types.Delete{
 				Objects: objects,
@@ -257,9 +258,25 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+
+		// A refused key does not end the reset: the remaining pages are still deleted, as in the minio driver.
+		if err := deleteObjectsError(out.Errors); err != nil {
+			errs = append(errs, err)
+		}
 	}
 
-	return nil
+	return errors.Join(errs...)
+}
+
+// deleteObjectsError turns the per-key failures of a DeleteObjects response into an error. S3 answers a
+// batch with 200 and lists the keys it did not delete, so a nil request error does not mean they are gone.
+// The keys are left out of the message, as they may be secrets such as session IDs.
+func deleteObjectsError(failed []types.Error) error {
+	if len(failed) == 0 {
+		return nil
+	}
+
+	return fmt.Errorf("s3: %d objects were not deleted, first error: %s", len(failed), aws.ToString(failed[0].Code))
 }
 
 // Reset resets all entries, including unexpired ones

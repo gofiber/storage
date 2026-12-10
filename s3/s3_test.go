@@ -435,3 +435,52 @@ func Test_S3_Set_Multipart_Timeout_Aborts(t *testing.T) {
 	defer mu.Unlock()
 	require.Equal(t, []string{uploadID, uploadID}, aborted)
 }
+
+// S3 answers a batch delete with 200 and lists the objects it kept; Reset and DeleteMany must report them.
+func Test_S3_DeleteObjects_PartialFailure(t *testing.T) {
+	// An in-process stand-in for S3, as a real one does not refuse a delete on request: it lists two pages
+	// of one object each, and refuses the first batch delete it receives.
+	var batches atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		switch {
+		case r.Method == http.MethodGet && query.Get("continuation-token") == "":
+			_, _ = io.WriteString(w, "<ListBucketResult><IsTruncated>true</IsTruncated>"+
+				"<NextContinuationToken>next</NextContinuationToken><Contents><Key>john1</Key></Contents></ListBucketResult>")
+		case r.Method == http.MethodGet:
+			_, _ = io.WriteString(w, "<ListBucketResult><Contents><Key>john2</Key></Contents></ListBucketResult>")
+		case batches.Add(1) == 1:
+			_, _ = io.WriteString(w, "<DeleteResult><Error><Key>john1</Key><Code>SlowDown</Code></Error></DeleteResult>")
+		default:
+			_, _ = io.WriteString(w, "<DeleteResult><Deleted><Key>john2</Key></Deleted></DeleteResult>")
+		}
+	}))
+	defer srv.Close()
+
+	testStore := New(Config{
+		Bucket:   bucket,
+		Endpoint: srv.URL,
+		Region:   "us-east-1",
+		Credentials: Credentials{
+			AccessKey:       minioUser,
+			SecretAccessKey: minioPass,
+		},
+		MaxAttempts:    1,
+		RequestTimeout: 3 * time.Second,
+	})
+	defer testStore.Close()
+
+	err := testStore.Reset()
+	require.ErrorContains(t, err, "SlowDown")
+	require.NotContains(t, err.Error(), "john1")
+	require.EqualValues(t, 2, batches.Load(), "Reset must go on to the second page")
+
+	// Nothing is refused any more.
+	require.NoError(t, testStore.Reset())
+
+	batches.Store(0)
+	err = testStore.DeleteMany("john1")
+	require.ErrorContains(t, err, "SlowDown")
+	require.NotContains(t, err.Error(), "john1")
+	require.NoError(t, testStore.DeleteMany("john2"))
+}
