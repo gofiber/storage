@@ -9,6 +9,7 @@ import (
 	"log"
 	"math"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -20,6 +21,12 @@ var ErrClosed = errors.New("aerospike: storage is closed")
 
 // Storage interface that is implemented by storage drivers
 type Storage struct {
+	// mu is held shared by every operation and exclusively by Close, so the client is never
+	// closed under a command in flight: the Aerospike client panics in a command that is
+	// still running when its partition map is torn down.
+	mu sync.RWMutex
+
+	// closed is read under mu, so an operation either completes before the close or sees it.
 	closed    atomic.Bool
 	client    *aerospike.Client
 	namespace string
@@ -268,6 +275,9 @@ func (s *Storage) GetSchemaInfo() *SchemaInfo {
 
 // Get value by key
 func (s *Storage) Get(key string) ([]byte, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	if s.closed.Load() {
 		return nil, ErrClosed
 	}
@@ -306,6 +316,9 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 
 // Set key with value
 func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	if s.closed.Load() {
 		return ErrClosed
 	}
@@ -352,6 +365,9 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 
 // Delete key
 func (s *Storage) Delete(key string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	if s.closed.Load() {
 		return ErrClosed
 	}
@@ -378,6 +394,9 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 
 // Reset all keys
 func (s *Storage) Reset() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	if s.closed.Load() {
 		return ErrClosed
 	}
@@ -426,7 +445,11 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 }
 
 // Close the storage, and the client unless it came from NewFromConnection. Safe to call more than once; the client is closed on the first call only.
+// It waits for operations in flight, which the client must not be closed under.
 func (s *Storage) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	// One CAS carries both facts the close needs: that the storage is now closed, and that
 	// this is the call that gets to tear the client down.
 	if s.closed.CompareAndSwap(false, true) && s.ownsClient {
