@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -718,6 +719,63 @@ func Test_Neo4jStore_New_ReplacesPlainIndex(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []byte("doe"), val)
 	}
+}
+
+// Of the copies an earlier version left for one key, the live one stays, and of several live ones, the one that
+// expires last; the order the copies were created in does not decide.
+func Test_Neo4jStore_New_Dedupe_Keeps_Live_Copy(t *testing.T) {
+	ctx := context.Background()
+	driver := newTestDriver(t)
+	node := fmt.Sprintf("dedupe_store_%d", time.Now().UnixNano())
+
+	_, err := neo4jdriver.ExecuteQuery(ctx, driver,
+		fmt.Sprintf("CREATE INDEX FOR (n:%s) ON (n.k)", node), nil, neo4jdriver.EagerResultTransformer)
+	require.NoError(t, err)
+	past, soon := time.Now().Add(-time.Hour).Unix(), time.Now().Add(time.Hour).Unix()
+	for _, entry := range []struct {
+		key, val string
+		exp      int64
+	}{
+		{"john", "expired", past}, {"john", "live", 0},
+		{"jane", "soon", soon}, {"jane", "never", 0}, {"jane", "gone", past},
+	} {
+		_, err = neo4jdriver.ExecuteQuery(ctx, driver,
+			fmt.Sprintf("CREATE (:%s { k: $key, v: $val, e: $exp }) FINISH", node),
+			map[string]any{"key": entry.key, "val": []byte(entry.val), "exp": entry.exp}, neo4jdriver.EagerResultTransformer)
+		require.NoError(t, err)
+	}
+
+	store := NewFromConnection(driver, Config{Node: node})
+	defer store.Close()
+
+	for key, want := range map[string]string{"john": "live", "jane": "never"} {
+		val, err := store.Get(key)
+		require.NoError(t, err)
+		require.Equal(t, []byte(want), val, key)
+	}
+}
+
+// A Node given quoted, for a label that ends in a backtick, still finds the plain index an earlier version made.
+func Test_Neo4jStore_New_ReplacesPlainIndex_QuotedLabel(t *testing.T) {
+	ctx := context.Background()
+	driver := newTestDriver(t)
+	label := fmt.Sprintf("legacy_tick_%d`", time.Now().UnixNano())
+	node := "`" + strings.ReplaceAll(label, "`", "``") + "`"
+
+	_, err := neo4jdriver.ExecuteQuery(ctx, driver,
+		fmt.Sprintf("CREATE INDEX FOR (n:%s) ON (n.k)", node), nil, neo4jdriver.EagerResultTransformer)
+	require.NoError(t, err)
+
+	store := NewFromConnection(driver, Config{Node: node})
+	defer store.Close()
+
+	constraints, err := neo4jdriver.ExecuteQuery(ctx, driver,
+		"SHOW CONSTRAINTS YIELD labelsOrTypes, properties WHERE labelsOrTypes = [$label] AND properties = ['k'] RETURN count(*) AS c",
+		map[string]any{"label": label}, neo4jdriver.EagerResultTransformer)
+	require.NoError(t, err)
+	c, _, err := neo4jdriver.GetRecordValue[int64](constraints.Records[0], "c")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, c)
 }
 
 // Each Node gets a constraint of its own: a fixed name would leave every label after the first unindexed.

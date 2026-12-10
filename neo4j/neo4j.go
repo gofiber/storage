@@ -161,6 +161,15 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 	return store
 }
 
+// plainLabel returns the label that node names in Cypher: without the backticks that may enclose it, and with
+// the backticks doubled inside them made single again.
+func plainLabel(node string) string {
+	if len(node) >= 2 && node[0] == '`' && node[len(node)-1] == '`' {
+		return strings.ReplaceAll(node[1:len(node)-1], "``", "`")
+	}
+	return node
+}
+
 // ensureUniqueKey creates the uniqueness constraint on the key of the node label.
 func ensureUniqueKey(ctx context.Context, db neo4j.DriverWithContext, node string) error {
 	// Unnamed: a fixed name would make IF NOT EXISTS skip the constraint of a storage with another Node.
@@ -180,7 +189,7 @@ func ensureUniqueKey(ctx context.Context, db neo4j.DriverWithContext, node strin
 		neoErr.Code != "Neo.DatabaseError.Schema.ConstraintCreationFailed") {
 		return err
 	}
-	label := strings.ReplaceAll(strings.Trim(node, "`"), "``", "`")
+	label := plainLabel(node)
 	if res, err := neo4j.ExecuteQuery(ctx, db,
 		"SHOW RANGE INDEXES YIELD name, entityType, labelsOrTypes, properties, owningConstraint "+
 			"WHERE entityType = 'NODE' AND labelsOrTypes = [$label] AND properties = ['k'] AND owningConstraint IS NULL "+
@@ -192,9 +201,17 @@ func ensureUniqueKey(ctx context.Context, db neo4j.DriverWithContext, node strin
 			_, _ = neo4j.ExecuteQuery(ctx, db, drop, nil, neo4j.EagerResultTransformer)
 		}
 	}
-	dedupe := fmt.Sprintf("MATCH (n:%s) WHERE n.k IS NOT NULL WITH n.k AS k, collect(n) AS copies "+
-		"UNWIND tail(copies) AS copy DELETE copy FINISH", node)
-	_, _ = neo4j.ExecuteQuery(ctx, db, dedupe, nil, neo4j.EagerResultTransformer)
+	// Of a key's copies the first one in this order stays: one without an expiration, then the live one that
+	// expires last, and an expired one only when no copy is live. The others are counted, and logged.
+	dedupe := fmt.Sprintf("MATCH (n:%s) WHERE n.k IS NOT NULL "+
+		"WITH n ORDER BY CASE WHEN n.e = 0 THEN 0 WHEN n.e > $now THEN 1 ELSE 2 END, n.e DESC "+
+		"WITH n.k AS k, collect(n) AS copies UNWIND tail(copies) AS copy DELETE copy RETURN count(copy) AS removed", node)
+	if res, err := neo4j.ExecuteQuery(ctx, db, dedupe, map[string]any{"now": time.Now().Unix()},
+		neo4j.EagerResultTransformer); err == nil && len(res.Records) > 0 {
+		if removed, _, _ := neo4j.GetRecordValue[int64](res.Records[0], "removed"); removed > 0 {
+			log.Printf("neo4j: removed %d duplicate copies of keys of label %q to create the uniqueness constraint", removed, label)
+		}
+	}
 
 	_, err = neo4j.ExecuteQuery(ctx, db, create, nil, neo4j.EagerResultTransformer)
 	return err
