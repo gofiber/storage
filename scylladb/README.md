@@ -36,6 +36,8 @@ func (s *Storage) Close() error
 func (s *Storage) Conn() *gocql.Session
 ```
 
+**Note:** Keys are stored in a `text` partition key, which holds valid UTF-8 of at most 65535 bytes. ScyllaDB cannot store any other key, so `Get` and `Delete` treat such a key as missing and `Set` returns `ErrInvalidKey`. Hash keys that may carry arbitrary bytes, such as ones built from untrusted input, before passing them in.
+
 ### Installation
 
 ScyllaDb is tested on the 2 last [Go versions](https://golang.org/dl/) with support for modules. So make sure to initialize one first if you didn't do that yet:

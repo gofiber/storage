@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -750,6 +751,60 @@ func Test_ScyllaDB_Closed_Storage_Returns_ErrClosed(t *testing.T) {
 	// The borrowed session is still usable and the row is untouched.
 	var value []byte
 	require.NoError(t, store.Conn().Query(store.selectQuery, "john").Scan(&value))
+	require.Equal(t, []byte("doe"), value)
+}
+
+// A key the text column cannot hold is a miss for Get and Delete and an error for Set, all decided
+// before the session is touched, so a storage without one is enough here.
+func Test_ScyllaDB_Invalid_Keys(t *testing.T) {
+	require.True(t, isValidKey("sess-\u00e9"))
+	require.True(t, isValidKey(strings.Repeat("k", maxKeyLen)))
+
+	store := &Storage{}
+	ctx := context.Background()
+
+	keys := []struct {
+		name string
+		key  string
+	}{
+		{"not utf8", "sess-\xff"},
+		{"truncated rune", "sess-\xc3"},
+		{"too long", strings.Repeat("k", maxKeyLen+1)},
+	}
+
+	for _, tc := range keys {
+		t.Run(tc.name, func(t *testing.T) {
+			val, err := store.GetWithContext(ctx, tc.key)
+			require.NoError(t, err)
+			require.Nil(t, val)
+
+			require.ErrorIs(t, store.SetWithContext(ctx, tc.key, []byte("value"), time.Hour), ErrInvalidKey)
+			require.NoError(t, store.DeleteWithContext(ctx, tc.key))
+		})
+	}
+
+	// Set ignores an empty key, so Get and Delete answer it without asking the server either.
+	val, err := store.Get("")
+	require.NoError(t, err)
+	require.Nil(t, val)
+	require.NoError(t, store.Set("", []byte("value"), 0))
+	require.NoError(t, store.Delete(""))
+}
+
+// The server refuses a key the text column cannot hold, a lookup included, so the storage must answer it itself.
+func Test_ScyllaDB_Invalid_Key_Is_A_Miss(t *testing.T) {
+	store := newSharedStore(t, "invalid_key_table")
+	defer store.Close()
+
+	value, err := store.Get("sess-\xff")
+	require.NoError(t, err)
+	require.Nil(t, value)
+	require.NoError(t, store.Delete("sess-\xff"))
+
+	// A valid non-ASCII key is unaffected.
+	require.NoError(t, store.Set("sess-\u00e9", []byte("doe"), 0))
+	value, err = store.Get("sess-\u00e9")
+	require.NoError(t, err)
 	require.Equal(t, []byte("doe"), value)
 }
 

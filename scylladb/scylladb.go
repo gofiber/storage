@@ -8,12 +8,19 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/gocql/gocql"
 )
 
 // ErrClosed is returned by every operation attempted after Close; a borrowed session stays open, so the latch is the only signal.
 var ErrClosed = errors.New("scylladb: storage is closed")
+
+// ErrInvalidKey is returned by Set for a key the text key column cannot store.
+var ErrInvalidKey = errors.New("scylladb: key must be valid UTF-8 and at most 65535 bytes long")
+
+// maxKeyLen is the most a partition key can hold: its length is stored in 16 bits.
+const maxKeyLen = 65535
 
 // Storage interface that is implemented by storage providers
 type Storage struct {
@@ -45,6 +52,11 @@ var (
 	deleteQuery         = `DELETE FROM %s.%s WHERE key = ?`
 	resetQuery          = `TRUNCATE %s.%s`
 )
+
+// isValidKey reports whether the text key column can hold key; ScyllaDB answers any other with an error, a lookup included.
+func isValidKey(key string) bool {
+	return key != "" && len(key) <= maxKeyLen && utf8.ValidString(key)
+}
 
 // validateIdentifier checks name is safe to interpolate: CQL cannot bind a keyspace or table as a placeholder.
 func validateIdentifier(name, identifierType string) error {
@@ -236,6 +248,10 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 	if s.closed.Load() {
 		return nil, ErrClosed
 	}
+	// A key the column cannot hold was never stored, so it is a miss rather than the server's error.
+	if !isValidKey(key) {
+		return nil, nil
+	}
 	var value []byte
 	if err := s.query(ctx, s.selectQuery, key).Scan(&value); err != nil {
 		if errors.Is(err, gocql.ErrNotFound) {
@@ -263,6 +279,10 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, value []byte, 
 	if len(key) == 0 || len(value) == 0 {
 		return nil
 	}
+	// Refused here is only what ScyllaDB refuses for the text column: bytes that are not UTF-8, or too many.
+	if !isValidKey(key) {
+		return ErrInvalidKey
+	}
 
 	var expiration int
 	if expire > 0 {
@@ -285,6 +305,9 @@ func (s *Storage) Set(key string, value []byte, expire time.Duration) error {
 func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 	if s.closed.Load() {
 		return ErrClosed
+	}
+	if !isValidKey(key) {
+		return nil
 	}
 	return s.query(ctx, s.deleteQuery, key).Exec()
 }
