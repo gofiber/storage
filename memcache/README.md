@@ -32,7 +32,7 @@ func (s *Storage) Close() error
 func (s *Storage) Conn() *mc.Client
 ```
 
-**Note:** Memcache has no native context support, so the context methods run the operation to completion. They do honour a context that is already cancelled or past its deadline, returning the context error without touching the storage.
+**Note:** Memcache has no native context support, so the context methods run the operation to completion. They do honour a context that is already cancelled or past its deadline, or that ends while the call waits for a free connection, returning the context error without touching the storage.
 
 ### Installation
 Memory is tested on the 2 last [Go versions](https://golang.org/dl/) with support for modules. So make sure to initialize one first if you didn't do that yet:
@@ -74,6 +74,15 @@ type Config struct {
 	//
 	// Optional. Default is false
 	Reset bool
+
+	// The maximum number of idle connections that will be maintained per address.
+	//
+	// The storage runs at most this many operations at a time and lets further
+	// calls wait for a free connection, instead of opening one per call and
+	// closing it again afterwards.
+	//
+	// Optional. Default is 100
+	MaxIdleConns int
 }
 ```
 
@@ -81,6 +90,7 @@ type Config struct {
 ```go
 var ConfigDefault = Config{
 	Servers:      "127.0.0.1:11211",
+	MaxIdleConns: 100,
 }
 ```
 
@@ -88,6 +98,8 @@ var ConfigDefault = Config{
 If your application already holds a `*memcache.Client`, you can build the storage on it instead of creating a second one. Only `Reset` is read from the config; connection settings stay with your client.
 
 The client stays yours to manage: `Close` on a storage built this way is a no-op, so the rest of your application keeps working.
+
+gomemcache dials a connection whenever none is idle and closes every connection that does not fit back into its idle pool, which keeps 2 connections per server unless told otherwise. Set the client's `MaxIdleConns` to the number of parallel requests you want to serve: each connection closed after a call holds its local port in `TIME_WAIT` for a minute, so a pool far smaller than the traffic can run out of ports. A storage built with `New` sets this itself from `Config.MaxIdleConns` and runs at most that many operations at a time, letting further calls wait for a free connection.
 
 > **Warning:** `Reset` runs `DeleteAll` against the memcached instance, deleting every item on it, not just this storage's entries.
 
@@ -99,6 +111,7 @@ import (
 
 func main() {
     client := mc.New("127.0.0.1:11211")
+    client.MaxIdleConns = 100
 
     store := memcache.NewFromConnection(client)
     defer store.Close()

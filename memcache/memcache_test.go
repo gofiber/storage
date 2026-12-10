@@ -1,14 +1,19 @@
 package memcache
 
 import (
+	"bufio"
 	"context"
 	"math"
+	"net"
 	"os"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	mc "github.com/bradfitz/gomemcache/memcache"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
@@ -367,16 +372,21 @@ func Test_Memcache_ConfigDefault(t *testing.T) {
 	require.Equal(t, ConfigDefault, cfg)
 	require.Equal(t, "127.0.0.1:11211", cfg.Servers)
 	require.Equal(t, 100*time.Millisecond, cfg.timeout)
-	require.Equal(t, 2, cfg.maxIdleConns)
+	require.Equal(t, 100, cfg.MaxIdleConns)
 
 	// An empty server list falls back to the default, other fields are kept.
 	cfg = configDefault(Config{Reset: true})
 	require.Equal(t, ConfigDefault.Servers, cfg.Servers)
 	require.True(t, cfg.Reset)
+	require.Equal(t, ConfigDefault.MaxIdleConns, cfg.MaxIdleConns)
 
 	// An explicit server list is kept.
 	cfg = configDefault(Config{Servers: "example:11212"})
 	require.Equal(t, "example:11212", cfg.Servers)
+
+	// An explicit idle connection limit is kept.
+	cfg = configDefault(Config{MaxIdleConns: 8})
+	require.Equal(t, 8, cfg.MaxIdleConns)
 }
 
 func Test_Memcache_New_Unreachable(t *testing.T) {
@@ -433,4 +443,98 @@ func Test_Memcache_Unreachable_Errors(t *testing.T) {
 	require.ErrorIs(t, testStore.DeleteWithContext(ctx, "john"), syscall.ECONNREFUSED)
 	require.ErrorIs(t, testStore.Reset(), syscall.ECONNREFUSED)
 	require.ErrorIs(t, testStore.ResetWithContext(ctx), syscall.ECONNREFUSED)
+}
+
+// countingServer is a loopback listener that answers every get with a miss after a short delay and
+// counts the connections it accepts, so connection reuse can be checked without a container.
+func countingServer(t testing.TB) (addr string, accepted *atomic.Int64) {
+	t.Helper()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	accepted = new(atomic.Int64)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			go func() {
+				defer conn.Close() //nolint:errcheck // best effort cleanup
+				lines := bufio.NewScanner(conn)
+				for lines.Scan() {
+					reply := "END\r\n"
+					if lines.Text() == "version" {
+						reply = "VERSION 1.6.0\r\n"
+					} else {
+						// Long enough for the callers to overlap.
+						time.Sleep(time.Millisecond)
+					}
+					if _, err := conn.Write([]byte(reply)); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+
+	return ln.Addr().String(), accepted
+}
+
+func Test_Memcache_Concurrency_ReusesConnections(t *testing.T) {
+	const (
+		maxIdleConns = 4
+		callers      = 64
+		callsEach    = 20
+	)
+
+	addr, accepted := countingServer(t)
+	testStore := New(Config{Servers: addr, MaxIdleConns: maxIdleConns})
+
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Go(func() {
+			for range callsEach {
+				result, err := testStore.Get("john")
+				assert.NoError(t, err)
+				assert.Nil(t, result)
+			}
+		})
+	}
+	wg.Wait()
+
+	// Far more callers than idle connections: none may be dialed only to be closed again.
+	require.LessOrEqual(t, accepted.Load(), int64(maxIdleConns))
+}
+
+// A borrowed client's pool is its owner's to size, so its operations are not bounded.
+func Test_Memcache_NewFromConnection_Unbounded(t *testing.T) {
+	testStore := NewFromConnection(unreachableClient(t))
+	require.Nil(t, testStore.slots)
+}
+
+func Test_Memcache_WithContext_DoneWhileWaiting(t *testing.T) {
+	// One operation at a time, as New sets up for a client with one idle connection.
+	testStore := newStorage(unreachableClient(t), Config{}, 1)
+
+	// Another operation is in flight and holds the only slot.
+	require.NoError(t, testStore.acquireSlot(context.Background()))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	// The context error is returned, not the connection error of an operation that ran anyway.
+	_, err := testStore.GetWithContext(ctx, "john")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorIs(t, testStore.SetWithContext(ctx, "john", []byte("doe"), 0), context.DeadlineExceeded)
+	require.ErrorIs(t, testStore.DeleteWithContext(ctx, "john"), context.DeadlineExceeded)
+	require.ErrorIs(t, testStore.ResetWithContext(ctx), context.DeadlineExceeded)
+
+	// Once the slot is free again the operation runs and reports its own error.
+	testStore.releaseSlot()
+	_, err = testStore.GetWithContext(context.Background(), "john")
+	require.ErrorIs(t, err, syscall.ECONNREFUSED)
 }
