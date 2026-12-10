@@ -604,3 +604,42 @@ func Test_Neo4jStore_GC_RemovesExpired(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte("doe"), val)
 }
+
+func Test_Neo4jStore_GC_KeepsConcurrentlyRefreshed(t *testing.T) {
+	ctx := context.Background()
+	driver := newTestDriver(t)
+	store := NewFromConnection(driver, Config{
+		Node:       "gc_race_store",
+		Reset:      true,
+		GCInterval: time.Hour,
+	})
+	defer store.Close()
+
+	_, err := neo4jdriver.ExecuteQuery(ctx, driver,
+		"CREATE (:gc_race_store { k: 'refreshed', v: $val, e: 1 }) FINISH",
+		map[string]any{"val": []byte("old")}, neo4jdriver.EagerResultTransformer)
+	require.NoError(t, err)
+
+	// A refresh of the expired entry that still holds the node's lock when the sweep reaches it.
+	session := driver.NewSession(ctx, neo4jdriver.SessionConfig{})
+	defer func() { require.NoError(t, session.Close(ctx)) }()
+	tx, err := session.BeginTransaction(ctx)
+	require.NoError(t, err)
+	res, err := tx.Run(ctx, store.cypherMerge, map[string]any{"key": "refreshed", "val": []byte("new"), "exp": int64(0)})
+	require.NoError(t, err)
+	_, err = res.Consume(ctx)
+	require.NoError(t, err)
+
+	swept := make(chan struct{})
+	go func() {
+		defer close(swept)
+		store.gc(ctx, time.Now())
+	}()
+	time.Sleep(time.Second)
+	require.NoError(t, tx.Commit(ctx))
+	<-swept
+
+	val, err := store.Get("refreshed")
+	require.NoError(t, err)
+	require.Equal(t, []byte("new"), val)
+}

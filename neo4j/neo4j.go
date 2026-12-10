@@ -147,7 +147,11 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 		cypherMerge:  fmt.Sprintf("MERGE (n:%s{ k: $key }) SET n.v = $val, n.e = $exp FINISH", cfg.Node),
 		cypherDelete: fmt.Sprintf("MATCH (n:%s{ k: $key }) DELETE n FINISH", cfg.Node),
 		cypherReset:  fmt.Sprintf("MATCH (n:%s) DELETE n FINISH", cfg.Node),
-		cypherGC:     fmt.Sprintf("MATCH (n:%s) WHERE n.e <= $exp AND n.e <> 0 DELETE n FINISH", cfg.Node),
+		// Reads take no lock, so a Set can refresh a matched node while the sweep waits for its lock: the
+		// write to _LOCK_ takes that lock first, and the deadline is then read again before the delete.
+		cypherGC: fmt.Sprintf("MATCH (n:%s) WHERE n.e <= $exp AND n.e <> 0 "+
+			"SET n._LOCK_ = true REMOVE n._LOCK_ "+
+			"WITH n WHERE properties(n).e <= $exp AND properties(n).e <> 0 DELETE n FINISH", cfg.Node),
 	}
 
 	go store.gcTicker()
