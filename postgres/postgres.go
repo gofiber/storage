@@ -23,6 +23,13 @@ var ErrClosed = errors.New("postgres: storage is closed")
 // database cannot take as text in its encoding (in a UTF8 database, anything that is not valid UTF-8).
 var ErrInvalidKey = errors.New("postgres: key cannot be stored as text in this database")
 
+// hasNUL reports a key with a NUL byte, which a text column holds in no encoding. Such a key is caught before it
+// is sent: with the simple protocol, which a borrowed pool may use, the key is written into the query text, and a
+// NUL byte there cuts the message short, which the server refuses as a protocol violation.
+func hasNUL(key string) bool {
+	return strings.IndexByte(key, 0) >= 0
+}
+
 // isInvalidKey reports the server's refusal to take the key as text, invalid_byte_sequence (22021) or
 // untranslatable_character (22P05). Which keys a database refuses depends on its encoding, so the server decides;
 // the key is the only text parameter of the statements that use this.
@@ -236,7 +243,7 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 	if s.closed.Load() {
 		return nil, ErrClosed
 	}
-	if len(key) <= 0 {
+	if len(key) <= 0 || hasNUL(key) {
 		return nil, nil
 	}
 	row := s.db.QueryRow(ctx, s.sqlSelect, key)
@@ -275,6 +282,9 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	if len(key) <= 0 || len(val) <= 0 {
 		return nil
 	}
+	if hasNUL(key) {
+		return ErrInvalidKey
+	}
 	var expSeconds int64
 	if exp > 0 {
 		// Round the one-second deadline up: truncating expires early, and a sub-second expiration would be stored as past.
@@ -302,7 +312,7 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 		return ErrClosed
 	}
 	// Ain't Nobody Got Time For That
-	if len(key) <= 0 {
+	if len(key) <= 0 || hasNUL(key) {
 		return nil
 	}
 	_, err := s.db.Exec(ctx, s.sqlDelete, key)

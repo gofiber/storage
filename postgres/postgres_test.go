@@ -1045,6 +1045,34 @@ func Test_Postgres_SharedContainer(t *testing.T) {
 		require.Equal(t, []byte("doe"), val)
 	})
 
+	// A borrowed pool may use the simple protocol, which writes the key into the query text: a NUL byte there
+	// would cut the message short. Such a key never reaches the server.
+	t.Run("Key_NUL_SimpleProtocol", func(t *testing.T) {
+		poolCfg, err := pgxpool.ParseConfig(base.ConnectionURI)
+		require.NoError(t, err)
+		poolCfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+		pool, err := pgxpool.NewWithConfig(context.Background(), poolCfg)
+		require.NoError(t, err)
+		defer pool.Close()
+
+		store := NewFromConnection(pool, Config{Table: "fiber_nul_simple", Reset: true})
+		defer store.Close()
+
+		for _, key := range []string{"sess\x00ion", "\x00"} {
+			val, err := store.Get(key)
+			require.NoError(t, err, "%q", key)
+			require.Nil(t, val)
+
+			require.ErrorIs(t, store.Set(key, []byte("doe"), 0), ErrInvalidKey, "%q", key)
+			require.NoError(t, store.Delete(key), "%q", key)
+		}
+
+		require.NoError(t, store.Set("john", []byte("doe"), 0))
+		val, err := store.Get("john")
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), val)
+	})
+
 	// An unqualified table belongs to the connection's current schema, so storages
 	// that differ only in search_path must not end up on one shared public table.
 	t.Run("Table_FollowsSearchPath", func(t *testing.T) {
