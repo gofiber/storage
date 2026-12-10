@@ -315,7 +315,9 @@ func Test_CloudflareKV_InvalidKeys(t *testing.T) {
 
 	store, recorder := newRESTStore(t, http.StatusOK, `{"success":true,"errors":[],"messages":[],"result":null}`)
 
-	for _, key := range []string{"", ".", ".."} {
+	longest := strings.Repeat("k", maxKeyLength)
+	tooLong := longest + "k"
+	for _, key := range []string{"", ".", "..", tooLong} {
 		val, err := store.Get(key)
 		require.NoError(t, err)
 		require.Nil(t, val)
@@ -325,10 +327,15 @@ func Test_CloudflareKV_InvalidKeys(t *testing.T) {
 	require.NoError(t, store.Set("john", nil, 0))
 	require.ErrorIs(t, store.Set(".", []byte("doe"), 0), ErrInvalidKey)
 	require.ErrorIs(t, store.Set("..", []byte("doe"), 0), ErrInvalidKey)
+	require.ErrorIs(t, store.Set(tooLong, []byte("doe"), 0), ErrInvalidKey)
 	require.Empty(t, recorder.seen())
 
 	require.NoError(t, store.Delete("john.."))
-	require.Equal(t, []restRequest{{http.MethodDelete, "/accounts/acc/storage/kv/namespaces/ns/values/john..", ""}}, recorder.seen())
+	require.NoError(t, store.Delete(longest))
+	require.Equal(t, []restRequest{
+		{http.MethodDelete, "/accounts/acc/storage/kv/namespaces/ns/values/john..", ""},
+		{http.MethodDelete, "/accounts/acc/storage/kv/namespaces/ns/values/" + longest, ""},
+	}, recorder.seen())
 }
 
 func Test_CloudflareKV_Get_NotExist(t *testing.T) {

@@ -15,7 +15,10 @@ import (
 )
 
 // ErrInvalidKey is returned by Set for the key names Workers KV cannot store.
-var ErrInvalidKey = errors.New(`cloudflarekv: key must not be "." or ".."`)
+var ErrInvalidKey = errors.New(`cloudflarekv: key must not be ".", ".." or longer than 512 bytes`)
+
+// maxKeyLength is the longest key, in bytes, that Workers KV accepts.
+const maxKeyLength = 512
 
 // minExpirationTTL is the shortest expiration_ttl Workers KV accepts.
 const minExpirationTTL = 60 * time.Second
@@ -93,9 +96,10 @@ func newStorage(api APIInterface, cfg Config) *Storage {
 	return storage
 }
 
-// isValidKey rejects the names Workers KV cannot store; as a URL segment, "." and ".." would address the namespace itself.
+// isValidKey rejects the names Workers KV cannot store; as a URL segment, "." and ".." would address the namespace itself,
+// and a key over maxKeyLength is refused with an error that is not the 404 of a missing key.
 func isValidKey(key string) bool {
-	return key != "" && key != "." && key != ".."
+	return key != "" && key != "." && key != ".." && len(key) <= maxKeyLength
 }
 
 // expirationTTL rounds exp up to whole seconds and to the service minimum, so an entry never expires early.
