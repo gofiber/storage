@@ -42,6 +42,8 @@ func (s *Storage) List() ([]byte, error) {
 
 **Note:** SurrealDB refuses a write whose transaction lost to a concurrent one on the same record, with an error that asks for a retry. `Set`, `Delete` and `Reset` send such a write again, up to 10 times with a short random wait in between (under two seconds in total), and return the error only if it is still refused, the context ends or the storage is closed meanwhile.
 
+**Note:** Every `GCInterval` the storage deletes the entries that have expired, at most 100 in one statement, each checked for expiry again so that one refreshed meanwhile stays. SurrealDB refuses a statement as a whole when an entry it deletes is written meanwhile, so such a write costs only its batch, which is split and sent again. A sweep deletes at most 100,000 entries; the rest wait for the next one.
+
 **Note:** Expirations are stored with a one-second granularity and rounded up, so an entry is never dropped before its expiration but may outlive it by up to a second.
 
 **Note:** `New` and `NewWithContext` sign in before they select the namespace and database. On SurrealDB v3, selecting them creates them only for a user who may define them; a user with the `VIEWER` role needs them to exist already.

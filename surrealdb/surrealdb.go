@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,6 +55,16 @@ const (
 	// conflictBackoff bounds the wait after the first conflict; the bound doubles up to conflictMaxBackoff.
 	conflictBackoff    = 5 * time.Millisecond
 	conflictMaxBackoff = 500 * time.Millisecond
+)
+
+const (
+	// gcPageSize bounds how many expired records the collector reads at a time.
+	gcPageSize = 1000
+	// gcBatchSize bounds how many expired records one statement of the collector deletes, so that a write to one of
+	// them, which makes SurrealDB refuse the statement, costs that batch alone.
+	gcBatchSize = 100
+	// gcMaxPages bounds how many pages one sweep deletes; what is left waits for the next one.
+	gcMaxPages = 100
 )
 
 // maxReconnectDelay caps the client's backoff between attempts to restore a lost connection.
@@ -476,22 +487,87 @@ func (s *Storage) gc() {
 	}
 }
 
-// cleanupExpired deletes expired keys server-side: select-then-delete costs a round trip per key and could drop a refreshed record.
+// cleanupExpired deletes the records expired when the sweep starts. SurrealDB refuses a statement as a whole when a
+// record it deletes is written meanwhile, so one statement over the table let a client that keeps refreshing its own
+// expired keys stop the collection for everyone. The records are read a page at a time and deleted in batches, each a
+// statement of its own that checks the expiry again, so a refreshed record is spared, and a refused batch is halved.
 func (s *Storage) cleanupExpired(ctx context.Context) {
+	now := time.Now().Unix()
+	for range gcMaxPages {
+		ids, err := s.expiredIDs(ctx, now)
+		if err != nil {
+			s.logCleanupError(err)
+			return
+		}
+		deleted := 0
+		for batch := range slices.Chunk(ids, gcBatchSize) {
+			n, err := s.deleteExpired(ctx, batch, now)
+			if err != nil {
+				s.logCleanupError(err)
+				return
+			}
+			deleted += n
+		}
+		// A short page was the last; one of which nothing could be deleted would only be read again.
+		if len(ids) < gcPageSize || deleted == 0 {
+			return
+		}
+	}
+}
+
+// expiredIDs reads the IDs of up to gcPageSize records expired by now.
+func (s *Storage) expiredIDs(ctx context.Context, now int64) ([]models.RecordID, error) {
 	ctx, cancel := withCallTimeout(ctx)
 	defer cancel()
 
 	// The table is bound through type::table, not spliced: a name needing escaping silently stopped cleanup.
-	if _, err := surrealdb.Query[any](
+	res, err := surrealdb.Query[[]models.RecordID](
 		ctx,
 		s.db,
-		"DELETE type::table($table) WHERE exp != 0 AND exp <= $now",
-		map[string]any{"table": s.table, "now": time.Now().Unix()},
-	); err != nil {
-		// Close cancels ctx to abandon a sweep, so this is an ordinary shutdown rather than a cleanup failure.
-		if errors.Is(err, context.Canceled) {
-			return
-		}
-		log.Printf("surrealdb: expiry cleanup failed: %v", err)
+		"SELECT VALUE id FROM type::table($table) WHERE exp != 0 AND exp <= $now LIMIT $limit",
+		map[string]any{"table": s.table, "now": now, "limit": gcPageSize},
+	)
+	if err != nil || res == nil || len(*res) == 0 {
+		return nil, err
 	}
+	return (*res)[0].Result, nil
+}
+
+// deleteExpired deletes the records of ids still expired by now, and returns how many it asked to delete in statements
+// that went through. SurrealDB refuses a batch when one of its records is written meanwhile; each half is then sent on
+// its own, down to that record, which the write has made live again or removed.
+func (s *Storage) deleteExpired(ctx context.Context, ids []models.RecordID, now int64) (int, error) {
+	callCtx, cancel := withCallTimeout(ctx)
+	_, err := surrealdb.Query[any](
+		callCtx,
+		s.db,
+		"DELETE $ids WHERE exp != 0 AND exp <= $now RETURN NONE",
+		map[string]any{"ids": ids, "now": now},
+	)
+	cancel()
+	switch {
+	case err == nil:
+		return len(ids), nil
+	case !isConflictError(err):
+		return 0, err
+	case len(ids) == 1:
+		return 0, nil
+	}
+
+	half := len(ids) / 2
+	first, err := s.deleteExpired(ctx, ids[:half], now)
+	if err != nil {
+		return first, err
+	}
+	second, err := s.deleteExpired(ctx, ids[half:], now)
+	return first + second, err
+}
+
+// logCleanupError logs a failed sweep. Close cancels the sweep's context to abandon it, an ordinary shutdown, and
+// SurrealDB 3 reports a table no write has created yet as missing, which leaves nothing to sweep.
+func (s *Storage) logCleanupError(err error) {
+	if errors.Is(err, context.Canceled) || isTableNotFoundError(err, s.table) {
+		return
+	}
+	log.Printf("surrealdb: expiry cleanup failed: %v", err)
 }

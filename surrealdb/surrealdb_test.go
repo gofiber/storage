@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -913,6 +914,68 @@ func Test_Surrealdb_CleanupExpired(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, rec, key)
 	}
+}
+
+func Test_Surrealdb_CleanupExpired_WhileExpiredRecordsAreWritten(t *testing.T) {
+	cfg := newTestConfig(t)
+	// The collector's own sweeps must stay out of the test.
+	cfg.GCInterval = time.Hour
+	testStore := New(cfg)
+	defer testStore.Close()
+
+	ctx := context.Background()
+	writeExpired := func(key string) error {
+		_, err := surrealdbclient.Upsert[model](ctx, testStore.Conn(), models.NewRecordID(testStore.table, key), &model{Key: key, Body: []byte(key), Exp: 1})
+		return err
+	}
+	for i := range 2000 {
+		require.NoError(t, writeExpired(fmt.Sprintf("idle%04d", i)))
+	}
+	for i := range 300 {
+		require.NoError(t, writeExpired(fmt.Sprintf("hot%04d", i)))
+	}
+
+	// SurrealDB refuses a statement as a whole when a record it deletes is written meanwhile, and these writers keep
+	// writing records the sweep deletes.
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Go(func() {
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				_ = writeExpired(fmt.Sprintf("hot%04d", (w*75+i)%300)) //nolint:errcheck // only the contention matters
+			}
+		})
+	}
+	testStore.cleanupExpired(ctx)
+	close(stop)
+	wg.Wait()
+
+	// Nothing wrote these, so the writes to the others must not keep them.
+	records, err := surrealdbclient.Select[[]model, models.Table](ctx, testStore.Conn(), models.Table(testStore.table))
+	require.NoError(t, err)
+	idle := 0
+	for _, record := range *records {
+		if strings.HasPrefix(record.Key, "idle") {
+			idle++
+		}
+	}
+	require.Zero(t, idle, "expired records left behind")
+}
+
+func Test_Surrealdb_CleanupExpired_MissingTable(t *testing.T) {
+	testStore := newTestStore(t)
+	defer testStore.Close()
+
+	logged := captureLog(t)
+
+	// Nothing was ever written, so the table does not exist yet and there is nothing to sweep.
+	testStore.cleanupExpired(context.Background())
+	require.Empty(t, logged.String())
 }
 
 func Test_Surrealdb_CleanupExpired_Errors(t *testing.T) {
