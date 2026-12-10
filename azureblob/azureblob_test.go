@@ -207,6 +207,24 @@ func Test_AzureBlob_Override(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func Test_AzureBlob_BackslashKey_KeepsForwardSlashEntry(t *testing.T) {
+	testStore := newTestStore(t)
+	defer testStore.Close()
+
+	require.NoError(t, testStore.Set("docs/intro", []byte("page"), 0))
+
+	// The service names the blob of a backslash key with a forward slash, so the write must not happen.
+	require.ErrorIs(t, testStore.Set(`docs\intro`, []byte("other"), 0), ErrInvalidKey)
+	result, err := testStore.Get(`docs\intro`)
+	require.NoError(t, err)
+	require.Nil(t, result)
+	require.NoError(t, testStore.Delete(`docs\intro`))
+
+	result, err = testStore.Get("docs/intro")
+	require.NoError(t, err)
+	require.Equal(t, []byte("page"), result)
+}
+
 func Test_AzureBlob_Get_NotExist(t *testing.T) {
 	testStore := newTestStore(t)
 	defer testStore.Close()
@@ -691,6 +709,38 @@ func Test_AzureBlob_EmptyKey(t *testing.T) {
 
 	// Empty keys are short-circuited before any request is sent.
 	require.Zero(t, requests.Load())
+}
+
+func Test_AzureBlob_BackslashKey(t *testing.T) {
+	var requests atomic.Int32
+
+	store := newFakeStore(t, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusCreated)
+	})
+
+	// The service stores a backslash as a forward slash, so each of these would share the blob of another key.
+	ctx := context.Background()
+	for _, key := range []string{`docs\intro`, `\docs/intro`, `docs/intro\`, `\`} {
+		val, err := store.Get(key)
+		require.NoError(t, err)
+		require.Nil(t, val)
+		require.ErrorIs(t, store.Set(key, []byte("doe"), 0), ErrInvalidKey)
+		require.NoError(t, store.Delete(key))
+
+		val, err = store.GetWithContext(ctx, key)
+		require.NoError(t, err)
+		require.Nil(t, val)
+		require.ErrorIs(t, store.SetWithContext(ctx, key, []byte("doe"), 0), ErrInvalidKey)
+		require.NoError(t, store.DeleteWithContext(ctx, key))
+	}
+
+	// Such keys are refused before any request is sent.
+	require.Zero(t, requests.Load())
+
+	// The forward-slash key is still stored.
+	require.NoError(t, store.Set("docs/intro", []byte("doe"), 0))
+	require.EqualValues(t, 1, requests.Load())
 }
 
 func Test_AzureBlob_RequestContext(t *testing.T) {

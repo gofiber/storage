@@ -2,6 +2,7 @@ package azureblob
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -21,6 +22,9 @@ type Storage struct {
 
 // expMetadataKey is the blob metadata (x-ms-meta-exp) that holds an entry's deadline in Unix seconds.
 const expMetadataKey = "exp"
+
+// ErrInvalidKey is returned by Set for a key that contains a backslash, which Azure Blob Storage cannot keep in a blob name.
+var ErrInvalidKey = errors.New("azureblob: key must not contain a backslash")
 
 // New creates a new storage using context.Background() for initialization.
 func New(config ...Config) *Storage {
@@ -83,9 +87,14 @@ func newStorage(ctx context.Context, client *azblob.Client, cfg Config) *Storage
 	return storage
 }
 
+// isValidKey rejects a backslash; the service stores it as a forward slash, so `a\b` would name the blob of the key "a/b".
+func isValidKey(key string) bool {
+	return key != "" && !strings.Contains(key, `\`)
+}
+
 // GetWithContext gets value by key
 func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error) {
-	if len(key) <= 0 {
+	if !isValidKey(key) {
 		return nil, nil
 	}
 
@@ -129,6 +138,9 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	if len(key) <= 0 {
 		return nil
 	}
+	if !isValidKey(key) {
+		return ErrInvalidKey
+	}
 
 	var opts *azblob.UploadBufferOptions
 	if exp > 0 {
@@ -158,7 +170,7 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 
 // DeleteWithContext deletes entry by key
 func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
-	if len(key) <= 0 {
+	if !isValidKey(key) {
 		return nil
 	}
 
