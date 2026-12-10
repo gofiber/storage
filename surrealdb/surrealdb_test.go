@@ -20,7 +20,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fxamacker/cbor/v2"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 	"github.com/surrealdb/surrealdb.go/pkg/connection"
@@ -1071,7 +1070,7 @@ func (o *outageServer) serve(w http.ResponseWriter, r *http.Request) {
 			Method string `cbor:"method"`
 			Params []any  `cbor:"params"`
 		}
-		if err := cbor.Unmarshal(msg, &req); err != nil {
+		if err := surrealcbor.Unmarshal(msg, &req); err != nil {
 			return
 		}
 		// A token for signin; null, which is also "no such record", for everything else.
@@ -1089,7 +1088,7 @@ func (o *outageServer) serve(w http.ResponseWriter, r *http.Request) {
 		case o.expireTokens && !authenticated && req.Method != "use":
 			reply = map[string]any{"id": req.ID, "error": map[string]any{"code": -32000, "message": "IAM error: Not enough permissions"}}
 		}
-		resp, err := cbor.Marshal(reply)
+		resp, err := surrealcbor.Marshal(reply)
 		if err != nil {
 			return
 		}

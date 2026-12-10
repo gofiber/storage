@@ -115,27 +115,23 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 		Password: cfg.Password,
 	}
 
-	token, err := db.SignIn(ctx, authData)
-	if err != nil {
-		closeOwned()
-		panic(err)
-	}
-
-	if err = db.Authenticate(ctx, token); err != nil {
-		closeOwned()
-		panic(err)
-	}
-
-	if err = db.Use(ctx, cfg.Namespace, cfg.Database); err != nil {
+	namespace, database := cfg.Namespace, cfg.Database
+	if err := signIn(ctx, db, authData, namespace, database); err != nil {
 		closeOwned()
 		panic(err)
 	}
 
 	// On a new connection the client restores the session with the token of this sign-in, and leaves it signed
 	// out once that token has expired, so every later call would be refused; it reports what it could not restore.
+	// The sign-in is repeated then, and calls made before it completes are refused.
 	stopStatus := db.OnStatus(func(ev surrealdb.StatusEvent) {
-		if ev.Status == surrealdb.StatusConnected && ev.Err != nil {
-			signInAgain(db, authData, cfg.Namespace, cfg.Database)
+		if ev.Status != surrealdb.StatusConnected || ev.Err == nil {
+			return
+		}
+		ctx, cancel := withCallTimeout(context.Background())
+		defer cancel()
+		if err := signIn(ctx, db, authData, namespace, database); err != nil && !errors.Is(err, surrealdb.ErrClientClosed) {
+			log.Printf("surrealdb: signing in again after a reconnect failed: %v", err)
 		}
 	})
 
@@ -144,22 +140,16 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 	return storage
 }
 
-// signInAgain repeats the sign-in of NewWithContext on a connection the client could not restore the session on.
-// Calls made in between are refused.
-func signInAgain(db *surrealdb.DB, authData *surrealdb.Auth, namespace, database string) {
-	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
-	defer cancel()
-
+// signIn signs in on db and selects the namespace and database.
+func signIn(ctx context.Context, db *surrealdb.DB, authData *surrealdb.Auth, namespace, database string) error {
 	token, err := db.SignIn(ctx, authData)
-	if err == nil {
-		err = db.Authenticate(ctx, token)
+	if err != nil {
+		return err
 	}
-	if err == nil {
-		err = db.Use(ctx, namespace, database)
+	if err := db.Authenticate(ctx, token); err != nil {
+		return err
 	}
-	if err != nil && !errors.Is(err, surrealdb.ErrClientClosed) {
-		log.Printf("surrealdb: signing in again after a reconnect failed: %v", err)
-	}
+	return db.Use(ctx, namespace, database)
 }
 
 // NewFromConnection creates a SurrealDB storage on an existing client, which stays the caller's to close.
