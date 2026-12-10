@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -307,6 +308,105 @@ func Test_MSSQL_Non_UTF8(t *testing.T) {
 	result, err := testStore.Get("0xF6")
 	require.NoError(t, err)
 	require.Equal(t, val, result)
+}
+
+// Keys are compared byte for byte: bytes that are not valid UTF-8, letter case and trailing spaces all count.
+func Test_MSSQL_Key_Bytes(t *testing.T) {
+	store := NewFromConnection(adminDB(t), Config{Table: "fiber_key_bytes", Reset: true})
+	defer store.Close() //nolint:errcheck // best effort cleanup
+
+	pairs := [][2]string{
+		{"john\xe8", "john\xe9"},
+		{"john", "John"},
+		{"john", "john "},
+		{"caf\u00e9", "caf\u00e8"},
+	}
+	for _, pair := range pairs {
+		require.NoError(t, store.Reset())
+		require.NoError(t, store.Set(pair[0], []byte("doe"), 0))
+
+		result, err := store.Get(pair[0])
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), result, "%q", pair[0])
+
+		result, err = store.Get(pair[1])
+		require.NoError(t, err)
+		require.Nil(t, result, "%q must not find the entry of %q", pair[1], pair[0])
+
+		// Deleting the other key leaves the entry, and a Set of it stores a second one.
+		require.NoError(t, store.Delete(pair[1]))
+		require.NoError(t, store.Set(pair[1], []byte("other"), 0))
+		result, err = store.Get(pair[0])
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), result, "%q", pair[0])
+	}
+}
+
+// The key column holds maxKeyLen bytes, so a longer key is refused instead of being cut off by the server.
+func Test_MSSQL_Key_Too_Long(t *testing.T) {
+	store := NewFromConnection(adminDB(t), Config{Table: "fiber_key_length", Reset: true})
+	defer store.Close() //nolint:errcheck // best effort cleanup
+
+	longest := strings.Repeat("k", maxKeyLen)
+	require.NoError(t, store.Set(longest, []byte("doe"), 0))
+	result, err := store.Get(longest)
+	require.NoError(t, err)
+	require.Equal(t, []byte("doe"), result)
+
+	require.ErrorContains(t, store.Set(longest+"k", []byte("doe"), 0), "key too long")
+	result, err = store.Get(longest + "k")
+	require.NoError(t, err)
+	require.Nil(t, result)
+}
+
+// A table an earlier version created has a VARCHAR(64) key column; New turns it into VARBINARY(256) and keeps the entries.
+func Test_MSSQL_Key_Column_Migration(t *testing.T) {
+	admin := adminDB(t)
+	createTable(t, admin, "fiber_old_keys", `k VARCHAR(64) PRIMARY KEY NOT NULL DEFAULT '',
+		v VARBINARY(MAX) NOT NULL,
+		e BIGINT NOT NULL DEFAULT '0'`)
+	_, err := admin.Exec(`INSERT INTO fiber_old_keys (k, v, e) VALUES ('session:abc', 0x646f65, 0)`)
+	require.NoError(t, err)
+
+	// Opened twice: the second start finds the column migrated.
+	for range 2 {
+		store := NewFromConnection(admin, Config{Table: "fiber_old_keys"})
+
+		result, err := store.Get("session:abc")
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), result)
+
+		require.NoError(t, store.Set("Session:ABC", []byte("other"), 0))
+		result, err = store.Get("session:abc")
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), result)
+		require.NoError(t, store.Close())
+
+		var (
+			typ    string
+			length int
+		)
+		require.NoError(t, admin.QueryRow(`SELECT TYPE_NAME(system_type_id), max_length FROM sys.columns
+			WHERE object_id = OBJECT_ID('fiber_old_keys') AND name = 'k'`).Scan(&typ, &length))
+		require.Equal(t, "varbinary", typ)
+		require.Equal(t, maxKeyLen, length)
+
+		var primaryKeys int
+		require.NoError(t, admin.QueryRow(`SELECT COUNT(*) FROM sys.key_constraints
+			WHERE parent_object_id = OBJECT_ID('fiber_old_keys') AND type = 'PK'`).Scan(&primaryKeys))
+		require.Equal(t, 1, primaryKeys)
+	}
+}
+
+// A key column widened by hand beyond maxKeyLen bytes would be cut off by the conversion, so New refuses it.
+func Test_MSSQL_Key_Column_Migration_TooWide(t *testing.T) {
+	admin := adminDB(t)
+	createTable(t, admin, "fiber_wide_keys", `k VARCHAR(300) PRIMARY KEY NOT NULL,
+		v VARBINARY(MAX) NOT NULL,
+		e BIGINT NOT NULL DEFAULT '0'`)
+
+	err := panicError(t, func() { NewFromConnection(admin, Config{Table: "fiber_wide_keys"}) })
+	require.ErrorContains(t, err, "more than 256")
 }
 
 func Test_SslRequiredMode(t *testing.T) {
@@ -770,7 +870,8 @@ func Test_MSSQL_Get_Expired_Row(t *testing.T) {
 	defer store.Close() //nolint:errcheck // best effort cleanup
 
 	// A row whose deadline already passed is still in the table (no sweep ran) but reads as absent.
-	_, err := store.Conn().Exec(`INSERT INTO fiber_expired_row (k, v, e) VALUES ('old', 0x01, @p1)`, time.Now().Add(-time.Minute).Unix())
+	// Keys are bytes in the table, as the driver binds them.
+	_, err := store.Conn().Exec(`INSERT INTO fiber_expired_row (k, v, e) VALUES (@p1, 0x01, @p2)`, []byte("old"), time.Now().Add(-time.Minute).Unix())
 	require.NoError(t, err)
 
 	val, err := store.Get("old")
@@ -778,7 +879,7 @@ func Test_MSSQL_Get_Expired_Row(t *testing.T) {
 	require.Nil(t, val)
 
 	var n int
-	require.NoError(t, store.Conn().QueryRow(`SELECT COUNT(*) FROM fiber_expired_row WHERE k = 'old'`).Scan(&n))
+	require.NoError(t, store.Conn().QueryRow(`SELECT COUNT(*) FROM fiber_expired_row WHERE k = @p1`, []byte("old")).Scan(&n))
 	require.Equal(t, 1, n)
 }
 
@@ -791,13 +892,14 @@ func Test_MSSQL_GC_Ticker(t *testing.T) {
 	defer store.Close() //nolint:errcheck // best effort cleanup
 
 	// The deadline of this row has passed already, so the first sweep has something to collect.
-	_, err := store.Conn().Exec(`INSERT INTO fiber_gc_ticker (k, v, e) VALUES ('expired', 0x01, @p1)`, time.Now().Add(-time.Minute).Unix())
+	// Keys are bytes in the table, as the driver binds them.
+	_, err := store.Conn().Exec(`INSERT INTO fiber_gc_ticker (k, v, e) VALUES (@p1, 0x01, @p2)`, []byte("expired"), time.Now().Add(-time.Minute).Unix())
 	require.NoError(t, err)
 	require.NoError(t, store.Set("forever", []byte("doe"), 0))
 
 	count := func(key string) (int, error) {
 		var n int
-		err := store.Conn().QueryRow(`SELECT COUNT(*) FROM fiber_gc_ticker WHERE k = @p1`, key).Scan(&n)
+		err := store.Conn().QueryRow(`SELECT COUNT(*) FROM fiber_gc_ticker WHERE k = @p1`, []byte(key)).Scan(&n)
 		return n, err
 	}
 
