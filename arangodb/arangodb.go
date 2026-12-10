@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -172,7 +173,9 @@ func newStorage(ctx context.Context, client driver.Client, conn driver.Connectio
 		stopped:        make(chan struct{}),
 		collectionName: collection.Name(),
 		// doc.exp == 0 never expires and must be excluded, or the sweep deletes every such key.
-		aqlRemoveGC: "FOR doc IN @@collection\n  FILTER doc.exp != 0 AND doc.exp <= @exp \n REMOVE { _key: doc._key } IN @@collection",
+		// ignoreErrors skips a document another writer holds, such as a key Set again while the sweep runs: the lock
+		// timeout or conflict on that one document used to fail the whole sweep, leaving every expired entry stored.
+		aqlRemoveGC: "FOR doc IN @@collection\n  FILTER doc.exp != 0 AND doc.exp <= @exp \n REMOVE { _key: doc._key } IN @@collection OPTIONS { ignoreErrors: true }",
 		// One atomic statement: check-then-create left two concurrent writers racing into a conflict.
 		aqlUpsert: "UPSERT { _key: @key }\n INSERT { _key: @key, val: @val, exp: @exp }\n UPDATE { val: @val, exp: @exp }\n IN @@collection",
 	}
@@ -331,7 +334,10 @@ func (s *Storage) gc() {
 		case <-s.done:
 			return
 		case t := <-ticker.C:
-			_ = s.exec(ctx, s.aqlRemoveGC, map[string]any{"exp": t.Unix()})
+			// Retried next tick, but logged so a sweep that keeps failing is noticed.
+			if err := s.exec(ctx, s.aqlRemoveGC, map[string]any{"exp": t.Unix()}); err != nil && ctx.Err() == nil {
+				log.Printf("arangodb: deleting expired keys from collection %q: %v", s.collectionName, err)
+			}
 		}
 	}
 }

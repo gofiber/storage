@@ -1,8 +1,10 @@
 package arangodb
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"net"
 	"net/url"
 	"os"
@@ -755,6 +757,34 @@ func Test_ArangoDB_Storage_Behavior(t *testing.T) {
 		}
 	})
 
+	t.Run("gc skips a key being rewritten and removes the rest", func(t *testing.T) {
+		s := NewFromConnection(owner.Conn(), Config{Collection: "gc_conflict_coll", GCInterval: time.Hour})
+		defer s.Close()
+		ctx := context.Background()
+
+		for _, key := range []string{"renewed", "short"} {
+			_, err := s.collection.CreateDocument(ctx, &model{Key: key, Val: "v", Exp: time.Now().Unix() - 10})
+			require.NoError(t, err)
+		}
+
+		// A Set of the expired key in a transaction that is still open: the sweep cannot lock that
+		// document and fails on it, as it does for a Set that lands while it runs.
+		tid, err := s.db.BeginTransaction(ctx, driver.TransactionCollections{Write: []string{s.collectionName}}, nil)
+		require.NoError(t, err)
+		require.NoError(t, s.SetWithContext(driver.WithTransactionID(ctx, tid), "renewed", []byte("v"), time.Hour))
+
+		// The collector's statement, run by hand so that it is known to overlap the transaction.
+		require.NoError(t, s.exec(ctx, s.aqlRemoveGC, map[string]any{"exp": time.Now().Unix()}))
+		require.NoError(t, s.db.CommitTransaction(ctx, tid, nil))
+
+		_, err = s.collection.ReadDocument(ctx, "short", &model{})
+		require.True(t, isDocumentNotFound(err), "a conflict on one key must not keep the sweep from removing the others")
+
+		val, err := s.Get("renewed")
+		require.NoError(t, err)
+		require.Equal(t, []byte("v"), val)
+	})
+
 	t.Run("get hides expired document before it is swept", func(t *testing.T) {
 		s := NewFromConnection(owner.Conn(), Config{Collection: "expired_coll", GCInterval: time.Hour})
 		defer s.Close()
@@ -834,4 +864,20 @@ func Test_ArangoDB_Unreachable_Operations(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close did not return")
 	}
+}
+
+func Test_ArangoDB_GC_Failure_Logged(t *testing.T) {
+	var logged bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logged)
+	defer log.SetOutput(prev)
+
+	// Every sweep of this store fails, and the collector must say so rather than drop the error.
+	stub := &stubArango{}
+	s := NewFromConnection(stubClient{stubArango: stub}, Config{GCInterval: 10 * time.Millisecond})
+	require.Eventually(t, func() bool { return stub.queries.Load() > 1 }, 15*time.Second, 10*time.Millisecond)
+	// Close waits for the collector, so nothing writes to the buffer any more.
+	require.NoError(t, s.Close())
+
+	require.Contains(t, logged.String(), `arangodb: deleting expired keys from collection "fiber_storage": boom`)
 }
