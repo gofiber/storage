@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
@@ -208,12 +210,7 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 		return nil
 	}
 
-	_, err := s.svc.DeleteObject(ctx, &s3.DeleteObjectInput{
-		Bucket: &s.bucket,
-		Key:    aws.String(key),
-	})
-
-	return err
+	return s.deleteObject(ctx, key)
 }
 
 // Delete deletes entry by key
@@ -228,6 +225,9 @@ func (s *Storage) Delete(key string) error {
 func (s *Storage) ResetWithContext(ctx context.Context) error {
 	paginator := s3.NewListObjectsV2Paginator(s.svc, &s3.ListObjectsV2Input{
 		Bucket: &s.bucket,
+		// The listing is XML, which cannot carry every key (a control character, for one), so ask for
+		// percent-encoded keys: a single such key would otherwise fail the decoding of its whole page.
+		EncodingType: types.EncodingTypeUrl,
 	})
 
 	var errs []error
@@ -237,35 +237,91 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 			return err
 		}
 
-		var objects []types.ObjectIdentifier
+		names := make([]string, 0, len(page.Contents))
 		for _, object := range page.Contents {
-			objects = append(objects, types.ObjectIdentifier{
-				Key: object.Key,
-			})
+			name := aws.ToString(object.Key)
+			// the reply names the encoding it used; a service that ignores the request sends plain keys
+			if page.EncodingType == types.EncodingTypeUrl {
+				if name, err = url.QueryUnescape(name); err != nil {
+					return err
+				}
+			}
+			names = append(names, name)
 		}
 
-		// An empty page yields no batch: DeleteObjects rejects an empty Objects list.
-		if len(objects) == 0 {
-			continue
-		}
-
-		out, err := s.svc.DeleteObjects(ctx, &s3.DeleteObjectsInput{
-			Bucket: &s.bucket,
-			Delete: &types.Delete{
-				Objects: objects,
-			},
-		})
+		refused, err := s.deleteObjects(ctx, names)
 		if err != nil {
 			return err
 		}
-
 		// A refused key does not end the reset: the remaining pages are still deleted, as in the minio driver.
-		if err := deleteObjectsError(out.Errors); err != nil {
-			errs = append(errs, err)
+		if refused != nil {
+			errs = append(errs, refused)
 		}
 	}
 
 	return errors.Join(errs...)
+}
+
+// deleteObjects deletes the named objects in one DeleteObjects batch, except those its XML body cannot name:
+// the SDK would write U+FFFD in place of their characters and so delete a different object, or none. These are
+// deleted one by one, where the name travels in the URL as it does for Get and Set. refused reports the objects
+// the batch kept, err a request that failed.
+func (s *Storage) deleteObjects(ctx context.Context, names []string) (refused, err error) {
+	var objects []types.ObjectIdentifier
+	for _, name := range names {
+		if !xmlSafe(name) {
+			if err := s.deleteObject(ctx, name); err != nil {
+				return nil, err
+			}
+			continue
+		}
+
+		objects = append(objects, types.ObjectIdentifier{
+			Key: aws.String(name),
+		})
+	}
+
+	// No names yield no batch: DeleteObjects rejects an empty Objects list.
+	if len(objects) == 0 {
+		return nil, nil
+	}
+
+	out, err := s.svc.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+		Bucket: &s.bucket,
+		Delete: &types.Delete{
+			Objects: objects,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return deleteObjectsError(out.Errors), nil
+}
+
+// deleteObject deletes the object of the given name.
+func (s *Storage) deleteObject(ctx context.Context, name string) error {
+	_, err := s.svc.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: &s.bucket,
+		Key:    aws.String(name),
+	})
+
+	return err
+}
+
+// xmlSafe reports whether name is valid UTF-8 and holds only characters that XML 1.0 allows.
+func xmlSafe(name string) bool {
+	if !utf8.ValidString(name) {
+		return false
+	}
+
+	for _, r := range name {
+		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0xFFFE || r == 0xFFFF {
+			return false
+		}
+	}
+
+	return true
 }
 
 // deleteObjectsError turns the per-key failures of a DeleteObjects response into an error. S3 answers a

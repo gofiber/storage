@@ -228,6 +228,52 @@ func Test_S3_ResetWithContext(t *testing.T) {
 	require.Equal(t, val, result)
 }
 
+func Test_S3_Reset_KeyOutsideXML(t *testing.T) {
+	var (
+		val  = []byte("doe")
+		keys = []string{"john1", "john\x01", "john doe+100%/\u00e9"}
+	)
+
+	testStore := newFakeStore(t)
+	defer testStore.Close()
+
+	for _, key := range keys {
+		require.NoError(t, testStore.Set(key, val, 0))
+	}
+
+	err := testStore.Reset()
+	require.NoError(t, err)
+
+	for _, key := range keys {
+		result, err := testStore.Get(key)
+		require.NoError(t, err)
+		require.Zero(t, len(result), "key %q", key)
+	}
+}
+
+// The same against the server, which lists such keys only percent-encoded.
+func Test_S3_Reset_KeyOutsideXML_Server(t *testing.T) {
+	var (
+		val  = []byte("doe")
+		keys = []string{"john1", "john\x01", "john doe+100%/\u00e9", "a+b"}
+	)
+
+	testStore := newTestStore(t)
+	defer testStore.Close()
+
+	for _, key := range keys {
+		require.NoError(t, testStore.Set(key, val, 0))
+	}
+
+	require.NoError(t, testStore.Reset())
+
+	for _, key := range keys {
+		result, err := testStore.Get(key)
+		require.NoError(t, err)
+		require.Zero(t, len(result), "key %q", key)
+	}
+}
+
 func Test_S3_Close(t *testing.T) {
 	testStore := newTestStore(t)
 	require.NoError(t, testStore.Close())

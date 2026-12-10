@@ -57,6 +57,37 @@ func Test_S3_DeleteMany(t *testing.T) {
 	require.Equal(t, val, result)
 }
 
+func Test_S3_DeleteMany_KeyOutsideXML(t *testing.T) {
+	val := []byte("doe")
+
+	testStore := newFakeStore(t)
+	defer testStore.Close()
+
+	// the SDK's XML encoder writes U+FFFD for a character outside XML 1.0
+	for _, key := range []string{"john1", "john\x01", "john\ufffd", "john3"} {
+		require.NoError(t, testStore.Set(key, val, 0))
+	}
+
+	err := testStore.DeleteMany("john1", "john\x01")
+	require.NoError(t, err)
+
+	result, err := testStore.Get("john1")
+	require.NoError(t, err)
+	require.Zero(t, len(result))
+
+	result, err = testStore.Get("john\x01")
+	require.NoError(t, err)
+	require.Zero(t, len(result))
+
+	result, err = testStore.Get("john\ufffd")
+	require.NoError(t, err)
+	require.Equal(t, val, result)
+
+	result, err = testStore.Get("john3")
+	require.NoError(t, err)
+	require.Equal(t, val, result)
+}
+
 func Test_S3_SetWithChecksum(t *testing.T) {
 	var (
 		key = "set-with-checksum"

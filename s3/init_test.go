@@ -2,7 +2,15 @@ package s3
 
 import (
 	"context"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -69,4 +77,90 @@ func newTestStore(t testing.TB) *Storage {
 	// Do not delete test bucket, as the container is disposed after each test.
 
 	return testStore
+}
+
+// newFakeStore returns a store on an in-memory stand-in for S3, for keys that XML 1.0 cannot carry.
+// Like S3, it lists such a key as a character reference, which no XML parser accepts, unless the
+// request asks for encoding-type=url.
+func newFakeStore(t testing.TB) *Storage {
+	var (
+		mu      sync.Mutex
+		objects = map[string][]byte{}
+	)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		_, key, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+
+		switch {
+		case key == "" && r.Method == http.MethodGet:
+			// ListObjectsV2
+			encode, encodingType := fakeXMLKey, ""
+			if r.URL.Query().Get("encoding-type") == "url" {
+				encode, encodingType = url.QueryEscape, "<EncodingType>url</EncodingType>"
+			}
+			_, _ = io.WriteString(w, "<ListBucketResult>"+encodingType)
+			for k := range objects {
+				_, _ = io.WriteString(w, "<Contents><Key>"+encode(k)+"</Key></Contents>")
+			}
+			_, _ = io.WriteString(w, "</ListBucketResult>")
+		case key == "" && r.Method == http.MethodPost:
+			// DeleteObjects
+			var req struct {
+				Keys []string `xml:"Object>Key"`
+			}
+			if err := xml.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			for _, k := range req.Keys {
+				delete(objects, k)
+			}
+			_, _ = io.WriteString(w, "<DeleteResult></DeleteResult>")
+		case r.Method == http.MethodPut:
+			objects[key], _ = io.ReadAll(r.Body)
+		case r.Method == http.MethodGet:
+			val, ok := objects[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, "<Error><Code>NoSuchKey</Code></Error>")
+				return
+			}
+			_, _ = w.Write(val)
+		case r.Method == http.MethodDelete:
+			delete(objects, key)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotImplemented)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	return New(
+		Config{
+			Bucket:   bucket,
+			Endpoint: server.URL,
+			Region:   "us-east-1",
+			Credentials: Credentials{
+				AccessKey:       minioUser,
+				SecretAccessKey: minioPass,
+			},
+			RequestTimeout: 3 * time.Second,
+		},
+	)
+}
+
+// fakeXMLKey writes key as an unencoded listing does.
+func fakeXMLKey(key string) string {
+	var sb strings.Builder
+	for _, r := range key {
+		if r < 0x20 {
+			fmt.Fprintf(&sb, "&#x%X;", r)
+			continue
+		}
+		_ = xml.EscapeText(&sb, []byte(string(r)))
+	}
+	return sb.String()
 }

@@ -42,27 +42,15 @@ func (s *Storage) DeleteMany(keys ...string) error {
 		return nil
 	}
 
-	var objects []types.ObjectIdentifier
-	for _, k := range keys {
-		objects = append(objects, types.ObjectIdentifier{
-			Key: aws.String(k),
-		})
-	}
-
 	ctx, cancel := s.requestContext()
 	defer cancel()
 
-	out, err := s.svc.DeleteObjects(ctx, &s3.DeleteObjectsInput{
-		Bucket: &s.bucket,
-		Delete: &types.Delete{
-			Objects: objects,
-		},
-	})
+	refused, err := s.deleteObjects(ctx, keys)
 	if err != nil {
 		return err
 	}
 
-	return deleteObjectsError(out.Errors)
+	return refused
 }
 
 // SetWithChecksum sets key with value and checksum.
