@@ -21,6 +21,9 @@ var ErrValueUnreadable = errors.New("badger: value could not be read from the va
 // getAttempts bounds the lookups of a Get whose value-log file a rewrite removes before it is read.
 const getAttempts = 3
 
+// maxFlattenWindow caps how long Flatten runs alongside the storage's own writes before they wait for it.
+const maxFlattenWindow = 10 * time.Second
+
 // discardLogger drops Badger's messages. Badger calls its logger without a nil check when a value-log read
 // fails, so New opens no database with a nil one.
 type discardLogger struct{}
@@ -50,12 +53,15 @@ type Storage struct {
 	stopOnce   sync.Once
 	closed     atomic.Bool
 
+	// flattenWindow is how long Flatten runs alongside the storage's own writes: GCInterval, at most maxFlattenWindow.
+	flattenWindow time.Duration
+
 	vlogThreshold int64
 	vlogFileSize  int64
 	// vlogWritten counts the bytes of values Badger kept in the value log since the collector last flushed.
 	vlogWritten atomic.Int64
-	// flushing is held exclusively while Badger refuses writes, in a flush or Reset's DropAll, so the storage's own
-	// writes wait.
+	// flushing is held exclusively while Badger refuses writes, in a flush or Reset's DropAll, and while a Flatten
+	// that new tables would keep from ending finishes, so the storage's own writes wait.
 	flushing sync.RWMutex
 	// inUse is held by each Get, Set and Delete from before its closed check, and exclusively by Close, as Badger
 	// panics when closed under a running transaction, and by Reset, as DropAll is not safe under reads either. It
@@ -109,6 +115,8 @@ func newStorage(db *badger.DB, ownsDB bool, cfg Config) *Storage {
 		gcInterval: cfg.GCInterval,
 		done:       make(chan struct{}),
 		stopped:    make(chan struct{}),
+
+		flattenWindow: min(cfg.GCInterval, maxFlattenWindow),
 
 		vlogThreshold: db.Opts().ValueThreshold,
 		vlogFileSize:  db.Opts().ValueLogFileSize,
@@ -295,7 +303,8 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 }
 
 // Close the database once unless it came from NewFromConnection, waiting for the collector: RunValueLogGC and Flatten take no context, so a running step completes first.
-// A Get, Set or Delete already running completes as well; one that starts later returns ErrClosed.
+// A Get, Set or Delete already running completes as well; one that starts later returns ErrClosed. A Flatten that
+// is running holds the storage's writes back meanwhile, as new tables on level 0 would keep it from ending.
 // Safe to call more than once; a failed close is reported once.
 func (s *Storage) Close() error {
 	s.stopOnce.Do(func() {
@@ -375,11 +384,28 @@ func (s *Storage) collect() {
 	_ = s.runValueLogGC()
 }
 
-// flatten runs Flatten, which returns once a single level holds data, whichever level that is.
+// flatten runs Flatten, which returns once a single level holds data, whichever level that is. While writes
+// arrive it may never get there, as every memtable they fill puts a table on level 0 again and Flatten starts
+// over from the uppermost level, so after flattenWindow, or once Close waits, the storage's own writes wait for it.
 func (s *Storage) flatten() error {
 	s.collecting.Lock()
 	defer s.collecting.Unlock()
-	return s.db.Flatten(1)
+
+	result := make(chan error, 1)
+	go func() { result <- s.db.Flatten(1) }()
+
+	window := time.NewTimer(s.flattenWindow)
+	defer window.Stop()
+	select {
+	case err := <-result:
+		return err
+	case <-window.C:
+	case <-s.done:
+	}
+	// Taken after collecting, as Reset does; the writes already running finish first.
+	s.flushing.Lock()
+	defer s.flushing.Unlock()
+	return <-result
 }
 
 // stranded reports whether data is left on a level between level 0 and an empty last level.

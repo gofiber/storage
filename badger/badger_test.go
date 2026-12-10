@@ -632,6 +632,109 @@ func Test_Badger_Garbage_Collector_Keeps_Deletions_When_The_Last_Level_Empties(t
 	require.Nil(t, result, "a deleted key came back")
 }
 
+// newFlattenUnderWrites returns a storage with several MiB on its last level and four writers that fill a memtable
+// every few milliseconds, each putting a table on level 0 again, and a function that stops them.
+func newFlattenUnderWrites(t *testing.T) (*Storage, func()) {
+	t.Helper()
+
+	dir := t.TempDir()
+	store := New(Config{
+		Database: dir,
+		BadgerOptions: testOptions(dir).WithValueThreshold(1 << 10).WithValueLogFileSize(1 << 20).
+			WithMemTableSize(256 << 10).WithBaseTableSize(64 << 10).WithBaseLevelSize(256 << 10),
+		GCInterval: time.Hour,
+	})
+	t.Cleanup(func() { _ = store.Close() }) //nolint:errcheck // best effort cleanup
+
+	// Moving level 0 down into this takes longer than the writers take to fill a memtable.
+	val := make([]byte, 512)
+	for i := range 8 << 11 {
+		_, _ = rand.Read(val) // incompressible
+		require.NoError(t, store.Set(fmt.Sprintf("old%05d", i), val, time.Hour))
+	}
+	store.vlogWritten.Store(store.vlogFileSize)
+	store.collect()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Go(func() {
+			val := make([]byte, 512)
+			_, _ = rand.Read(val)
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err := store.Set(fmt.Sprintf("new%d-%09d", w, i), val, time.Minute); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	var once sync.Once
+	stopWriters := func() {
+		once.Do(func() {
+			close(stop)
+			wg.Wait()
+		})
+	}
+	t.Cleanup(stopWriters)
+
+	return store, stopWriters
+}
+
+func Test_Badger_Garbage_Collector_Flatten_Ends_Under_Writes(t *testing.T) {
+	store, stopWriters := newFlattenUnderWrites(t)
+	store.flattenWindow = 200 * time.Millisecond
+
+	// Flatten moves the uppermost level down first and returns once a single level holds data, which never
+	// happens while each memtable the writers fill puts a table on level 0.
+	store.vlogWritten.Store(store.vlogFileSize)
+	collected := make(chan struct{})
+	go func() {
+		store.collect()
+		close(collected)
+	}()
+
+	select {
+	case <-collected:
+	case <-time.After(10 * time.Second):
+		stopWriters()
+		<-collected
+		t.Fatal("Flatten ran on for as long as writes arrived")
+	}
+}
+
+func Test_Badger_Garbage_Collector_Flatten_Ends_When_Close_Waits(t *testing.T) {
+	store, stopWriters := newFlattenUnderWrites(t)
+	require.Equal(t, maxFlattenWindow, store.flattenWindow)
+
+	store.vlogWritten.Store(store.vlogFileSize)
+	collected := make(chan struct{})
+	go func() {
+		store.collect()
+		close(collected)
+	}()
+	time.Sleep(300 * time.Millisecond)
+
+	// What Close does before anything else: it stops the collector and waits for it, while writes still arrive.
+	store.stopOnce.Do(func() {
+		close(store.done)
+		<-store.stopped
+	})
+
+	select {
+	case <-collected:
+	case <-time.After(maxFlattenWindow / 2):
+		stopWriters()
+		<-collected
+		t.Fatal("Close waited out the window while Flatten ran under writes")
+	}
+}
+
 func Test_Badger_Garbage_Collector_Does_Not_Flush_A_Fresh_Store(t *testing.T) {
 	dir := t.TempDir()
 
