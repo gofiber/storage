@@ -9,6 +9,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -737,6 +738,45 @@ func Test_Closed_Storage(t *testing.T) {
 	require.ErrorIs(t, store.ResetWithContext(ctx), ErrClosed)
 }
 
+// A key the text column cannot hold is a miss for Get and Delete and an error for Set, all decided
+// before the session is touched, so a storage without one is enough here.
+func Test_Invalid_Keys(t *testing.T) {
+	t.Parallel()
+
+	require.True(t, isValidKey("sess-\u00e9"))
+	require.True(t, isValidKey(strings.Repeat("k", maxKeyLen)))
+
+	store := &Storage{}
+	ctx := context.Background()
+
+	keys := []struct {
+		name string
+		key  string
+	}{
+		{"not utf8", "sess-\xff"},
+		{"truncated rune", "sess-\xc3"},
+		{"too long", strings.Repeat("k", maxKeyLen+1)},
+	}
+
+	for _, tc := range keys {
+		t.Run(tc.name, func(t *testing.T) {
+			val, err := store.GetWithContext(ctx, tc.key)
+			require.NoError(t, err)
+			require.Nil(t, val)
+
+			require.ErrorIs(t, store.SetWithContext(ctx, tc.key, []byte("value"), time.Hour), ErrInvalidKey)
+			require.NoError(t, store.DeleteWithContext(ctx, tc.key))
+		})
+	}
+
+	// Set ignores an empty key, so Get and Delete answer it without asking the server either.
+	val, err := store.Get("")
+	require.NoError(t, err)
+	require.Nil(t, val)
+	require.NoError(t, store.Set("", []byte("value"), 0))
+	require.NoError(t, store.Delete(""))
+}
+
 // Test_Cassandra_Lifecycle covers construction, reset, expiry and failure paths against one shared
 // container, because starting Cassandra is slow. Each subtest owns its table so they stay independent.
 func Test_Cassandra_Lifecycle(t *testing.T) {
@@ -768,6 +808,22 @@ func Test_Cassandra_Lifecycle(t *testing.T) {
 		t.Cleanup(session.Close)
 		return session
 	}
+
+	t.Run("a key the text column cannot hold is a miss", func(t *testing.T) {
+		store := newStore(t, Config{Keyspace: base.keyspace, Table: "life_invalid_key"})
+
+		// Cassandra refuses such a value for the key column, a lookup included, so the server must not see it.
+		val, err := store.Get("sess-\xff")
+		require.NoError(t, err)
+		require.Nil(t, val)
+		require.NoError(t, store.Delete("sess-\xff"))
+
+		// A valid non-ASCII key is unaffected.
+		require.NoError(t, store.Set("sess-\u00e9", []byte("v"), 0))
+		val, err = store.Get("sess-\u00e9")
+		require.NoError(t, err)
+		require.Equal(t, []byte("v"), val)
+	})
 
 	t.Run("New routes statements with the configured PoolConfig", func(t *testing.T) {
 		policy := &countingHostPolicy{HostSelectionPolicy: gocql.RoundRobinHostPolicy()}

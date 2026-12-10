@@ -33,6 +33,8 @@ func (s *Storage) Conn() *gocql.Session
 
 **Note:** `Config.Expiration` is deprecated and no longer applied. The storage interface documents an expiration of zero as no expiration, and substituting a default here meant `Set(key, value, 0)` quietly stored an entry that expired. Pass the expiration you want to `Set`.
 
+**Note:** Keys are stored in a `text` partition key, which holds valid UTF-8 of at most 65535 bytes. Cassandra cannot store any other key, so `Get` and `Delete` treat such a key as missing and `Set` returns `ErrInvalidKey`. Hash keys that may carry arbitrary bytes, such as ones built from untrusted input, before passing them in.
+
 ### Installation
 
 Cassandra is supported on the latest two versions of Go:
