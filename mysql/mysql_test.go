@@ -113,6 +113,14 @@ func Test_MYSQL_New(t *testing.T) {
 	defer newConfigStore.Close()
 }
 
+func Test_MYSQL_New_LimitsItsPool(t *testing.T) {
+	testStore := newTestStore(t)
+	defer testStore.Close()
+
+	// The Config is the caller's, which cannot set the pool, so New limits the pool it opens itself.
+	require.Equal(t, maxOpenConns, testStore.db.Stats().MaxOpenConnections)
+}
+
 func Test_MYSQL_GC(t *testing.T) {
 	testVal := []byte("doe")
 
@@ -542,11 +550,6 @@ func Test_MYSQL_ConfigDefault(t *testing.T) {
 	require.Equal(t, ConfigDefault.Database, cfg.Database)
 	require.Equal(t, ConfigDefault.Table, cfg.Table)
 	require.Equal(t, ConfigDefault.GCInterval, cfg.GCInterval)
-
-	// A Config built outside the package cannot set the pool limits, so they fall back too.
-	require.Equal(t, ConfigDefault.maxOpenConns, cfg.maxOpenConns)
-	require.Equal(t, ConfigDefault.maxIdleConns, cfg.maxIdleConns)
-	require.Equal(t, ConfigDefault.connMaxLifetime, cfg.connMaxLifetime)
 
 	cfg = configDefault(Config{Host: "h", Port: 1, Database: "d", Table: "t", GCInterval: time.Minute})
 	require.Equal(t, "h", cfg.Host)

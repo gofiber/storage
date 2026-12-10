@@ -57,29 +57,25 @@ type Config struct {
 	//
 	// Optional. Default is 10 * time.Second
 	GCInterval time.Duration
-
-	////////////////////////////////////
-	// Adaptor related config options //
-	////////////////////////////////////
-
-	maxIdleConns    int
-	maxOpenConns    int
-	connMaxLifetime time.Duration
 }
+
+// The pool New opens is set up with these; one passed through Config.Db or NewFromConnection is left as it is.
+const (
+	maxOpenConns    = 100
+	maxIdleConns    = 100
+	connMaxLifetime = time.Second
+)
 
 // ConfigDefault is the default config
 var ConfigDefault = Config{
-	Db:              nil,
-	ConnectionURI:   "",
-	Host:            "127.0.0.1",
-	Port:            3306,
-	Database:        "fiber",
-	Table:           "fiber_storage",
-	Reset:           false,
-	GCInterval:      10 * time.Second,
-	maxOpenConns:    100,
-	maxIdleConns:    100,
-	connMaxLifetime: 1 * time.Second,
+	Db:            nil,
+	ConnectionURI: "",
+	Host:          "127.0.0.1",
+	Port:          3306,
+	Database:      "fiber",
+	Table:         "fiber_storage",
+	Reset:         false,
+	GCInterval:    10 * time.Second,
 }
 
 func (c Config) dsn() string {
@@ -114,16 +110,6 @@ func configDefault(config ...Config) Config {
 	}
 	if cfg.GCInterval <= 0 {
 		cfg.GCInterval = ConfigDefault.GCInterval
-	}
-	// The pool settings are unexported, so a Config built by the caller never carries them.
-	if cfg.maxOpenConns <= 0 {
-		cfg.maxOpenConns = ConfigDefault.maxOpenConns
-	}
-	if cfg.maxIdleConns <= 0 {
-		cfg.maxIdleConns = ConfigDefault.maxIdleConns
-	}
-	if cfg.connMaxLifetime <= 0 {
-		cfg.connMaxLifetime = ConfigDefault.connMaxLifetime
 	}
 	return cfg
 }

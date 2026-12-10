@@ -68,45 +68,26 @@ type Config struct {
 	// Maximum wait for connection, in seconds. Zero or
 	// n < 0 means wait indefinitely.
 	timeout time.Duration
-
-	// The maximum number of connections in the idle connection pool.
-	//
-	// If MaxOpenConns is greater than 0 but less than the new MaxIdleConns,
-	// then the new MaxIdleConns will be reduced to match the MaxOpenConns limit.
-	//
-	// Default is 100
-	maxIdleConns int
-
-	// The maximum number of open connections to the database.
-	//
-	// If MaxIdleConns is greater than 0 and the new MaxOpenConns is less than
-	// MaxIdleConns, then MaxIdleConns will be reduced to match the new
-	// MaxOpenConns limit.
-	//
-	// Default is 100
-	maxOpenConns int
-
-	// The maximum amount of time a connection may be reused.
-	//
-	// Expired connections may be closed lazily before reuse.
-	//
-	// Default is 1 * time.Second
-	connMaxLifetime time.Duration
 }
+
+// The pool New opens is set up with these: at most maxOpenConns connections, of which maxIdleConns are kept idle,
+// each reused for at most connMaxLifetime. One passed to NewFromConnection is left as it is.
+const (
+	maxOpenConns    = 100
+	maxIdleConns    = 100
+	connMaxLifetime = time.Second
+)
 
 // ConfigDefault is the default config
 var ConfigDefault = Config{
-	ConnectionURI:   "",
-	Host:            "127.0.0.1",
-	Port:            1433,
-	Database:        "fiber",
-	Table:           "fiber_storage",
-	SslMode:         "disable",
-	Reset:           false,
-	GCInterval:      10 * time.Second,
-	maxOpenConns:    100,
-	maxIdleConns:    100,
-	connMaxLifetime: 1 * time.Second,
+	ConnectionURI: "",
+	Host:          "127.0.0.1",
+	Port:          1433,
+	Database:      "fiber",
+	Table:         "fiber_storage",
+	SslMode:       "disable",
+	Reset:         false,
+	GCInterval:    10 * time.Second,
 }
 
 // Helper function to set default values
@@ -138,16 +119,6 @@ func configDefault(config ...Config) Config {
 	}
 	if cfg.GCInterval <= 0 {
 		cfg.GCInterval = ConfigDefault.GCInterval
-	}
-	// The pool settings are unexported, so a Config built by the caller never carries them.
-	if cfg.maxOpenConns <= 0 {
-		cfg.maxOpenConns = ConfigDefault.maxOpenConns
-	}
-	if cfg.maxIdleConns <= 0 {
-		cfg.maxIdleConns = ConfigDefault.maxIdleConns
-	}
-	if cfg.connMaxLifetime <= 0 {
-		cfg.connMaxLifetime = ConfigDefault.connMaxLifetime
 	}
 	return cfg
 }
