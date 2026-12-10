@@ -40,6 +40,8 @@ func (s *Storage) Conn() *pgxpool.Pool
 
 **Note:** Expirations are stored with a one-second granularity and rounded up, so an entry is never dropped before its expiration but may outlive it by up to a second.
 
+**Note:** A `Table` without a schema is created and used in the current schema of the connection, the first existing schema of its `search_path` (`public` in a default installation), resolved once when the storage is created. Releases v3.4.0 to v3.7.5 always used `public`: if your connection's current schema differs, set `Table: "public.fiber_storage"` to keep using that table, or move it with `ALTER TABLE public.fiber_storage SET SCHEMA <schema>`. A role that may not create tables in its current schema now fails at start-up (SQLSTATE 42501) where it used the table in `public`; set `Table: "public.fiber_storage"` for it.
+
 ### Installation
 Postgres is tested on the 2 last [Go versions](https://golang.org/dl/) with support for modules. So make sure to initialize one first if you didn't do that yet:
 ```bash
@@ -110,7 +112,9 @@ type Config struct {
 	// Optional. Default is "fiber"
 	Database string
 
-	// Table name
+	// Table name, optionally qualified as schema.table. Without a schema the table
+	// lives in the current schema of the connection (the first existing schema of
+	// its search_path), not necessarily in public.
 	//
 	// Optional. Default is "fiber_storage"
 	Table string

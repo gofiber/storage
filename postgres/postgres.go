@@ -39,6 +39,7 @@ var (
 	checkSchemaMsg = "The `%s` row has an incorrect data type. " +
 		"It should be %s but is instead %s. This will cause encoding-related panics if the DB is not migrated (see https://github.com/gofiber/storage/blob/main/MIGRATE.md)."
 	dropQuery             = `DROP TABLE IF EXISTS %s;`
+	currentSchemaQuery    = `SELECT current_schema();`
 	checkTableExistsQuery = `SELECT COUNT(table_name)
 		FROM information_schema.tables
 		WHERE table_schema = $1
@@ -131,12 +132,11 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 		panic(err)
 	}
 
-	// Parse out schema in config, if provided
-	schema := "public"
-	tableName := cfg.Table
-	if strings.Contains(cfg.Table, ".") {
-		schema = strings.Split(cfg.Table, ".")[0]
-		tableName = strings.Split(cfg.Table, ".")[1]
+	// Parse out schema in config, if provided; otherwise the table follows the connection's search_path
+	schema, tableName, err := splitTableName(ctx, db, cfg.Table)
+	if err != nil {
+		closeOwned()
+		panic(err)
 	}
 	fullTableName := pgx.Identifier([]string{schema, tableName}).Sanitize()
 	indexName := pgx.Identifier([]string{buildIndexName(schema, tableName)}).Sanitize()
@@ -358,12 +358,29 @@ func (s *Storage) gc(ctx context.Context, t time.Time) {
 	_, _ = s.db.Exec(ctx, s.sqlGC, t.Unix())
 }
 
+// splitTableName returns the schema and name of table; an unqualified table belongs to the connection's
+// current schema (the first existing schema of its search_path), where PostgreSQL itself creates it, not to "public".
+func splitTableName(ctx context.Context, db *pgxpool.Pool, table string) (string, string, error) {
+	if strings.Contains(table, ".") {
+		parts := strings.Split(table, ".")
+		return parts[0], parts[1], nil
+	}
+
+	var schema *string
+	if err := db.QueryRow(ctx, currentSchemaQuery).Scan(&schema); err != nil {
+		return "", "", err
+	}
+	if schema == nil {
+		return "", "", fmt.Errorf("postgres: no schema of the connection's search_path exists to hold table %s; create it or set Config.Table to schema.table", table)
+	}
+
+	return *schema, table, nil
+}
+
 func (s *Storage) checkSchema(ctx context.Context, fullTableName string) {
-	schema := "public"
-	tableName := fullTableName
-	if strings.Contains(fullTableName, ".") {
-		schema = strings.Split(fullTableName, ".")[0]
-		tableName = strings.Split(fullTableName, ".")[1]
+	schema, tableName, err := splitTableName(ctx, s.db, fullTableName)
+	if err != nil {
+		panic(err)
 	}
 
 	rows, err := s.db.Query(ctx, checkSchemaQuery, schema, tableName)
