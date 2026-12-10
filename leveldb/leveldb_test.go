@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/comparer"
 	"github.com/syndtr/goleveldb/leveldb/opt"
+	"github.com/syndtr/goleveldb/leveldb/util"
 )
 
 func removeAllFiles(dir string) error {
@@ -1371,4 +1373,50 @@ func Test_Close_WaitsForOperationsInFlight(t *testing.T) {
 			require.ErrorIs(t, err, ErrClosed)
 		})
 	}
+}
+
+func Test_deleteIfStillExpired_YieldsToWriters(t *testing.T) {
+	// Long keys make a table's index outgrow this block cache, so LevelDB loads the index again for
+	// every point read and each re-read of a candidate takes about a millisecond.
+	store := New(Config{Path: t.TempDir(), GCInterval: time.Hour, CacheSize: 1})
+	defer func() {
+		require.NoError(t, store.Close())
+	}()
+
+	batch := new(leveldb.Batch)
+	candidates := make([][]byte, collectBatchSize)
+	padding := strings.Repeat("k", 3000)
+	expired := encode([]byte("v"), time.Now().Add(-time.Minute).UnixNano())
+	for i := range candidates {
+		candidates[i] = []byte(fmt.Sprintf("%06d%s", i, padding))
+		batch.Put(candidates[i], expired)
+	}
+	require.NoError(t, store.Conn().Write(batch, nil))
+	// Out of the memtable and into a table.
+	require.NoError(t, store.Conn().CompactRange(util.Range{}))
+
+	done := make(chan bool, 1)
+	begin := time.Now()
+	go func() {
+		done <- store.deleteIfStillExpired(candidates)
+	}()
+
+	var longest time.Duration
+	for deleting := true; deleting; {
+		select {
+		case ok := <-done:
+			require.True(t, ok)
+			deleting = false
+		default:
+		}
+
+		start := time.Now()
+		require.NoError(t, store.Set("writer", []byte("doe"), time.Hour))
+		longest = max(longest, time.Since(start))
+	}
+	elapsed := time.Since(begin)
+
+	require.Equal(t, 1, countKeys(t, store.Conn()))
+	// Under one hold of the lock for the whole batch, a Set waits for as long as the batch takes.
+	require.Less(t, longest, elapsed/2, "a Set waited %s of the %s the batch took", longest, elapsed)
 }

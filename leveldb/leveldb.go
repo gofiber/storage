@@ -64,6 +64,11 @@ const collectBatchSize = 1000
 // collectScanLimit bounds one pass, so the read lock is not held across a whole keyspace.
 const collectScanLimit = 10000
 
+// collectLockBudget bounds one hold of the exclusive lock while expired keys are re-read and deleted.
+// A re-read can take milliseconds, as with long keys whose table index outgrew the block cache, and
+// every Set waits for as long as the lock is held.
+const collectLockBudget = 5 * time.Millisecond
+
 // item is the JSON envelope earlier builds wrote. Entries in it are still read,
 // but nothing writes it any more: see encode for why.
 type item struct {
@@ -705,7 +710,23 @@ func (s *Storage) expiredCandidates(after []byte) (candidates [][]byte, last []b
 }
 
 // deleteIfStillExpired re-reads each key, deletes the still-expired ones and reports whether to continue.
+// The lock is given up whenever collectLockBudget is spent, so a writer waits for one hold and not for the whole batch.
 func (s *Storage) deleteIfStillExpired(keys [][]byte) bool {
+	for len(keys) > 0 {
+		handled, ok := s.deleteWithinBudget(keys)
+		if !ok {
+			return false
+		}
+		keys = keys[handled:]
+	}
+
+	return true
+}
+
+// deleteWithinBudget takes the exclusive lock once and works through keys until collectLockBudget is spent,
+// reporting how many it handled and whether to continue. Each key is re-read and deleted under the same hold,
+// so one a Set refreshed in between is still kept.
+func (s *Storage) deleteWithinBudget(keys [][]byte) (handled int, ok bool) {
 	s.shared.life.RLock()
 	defer s.shared.life.RUnlock()
 
@@ -713,13 +734,19 @@ func (s *Storage) deleteIfStillExpired(keys [][]byte) bool {
 	defer s.shared.mu.Unlock()
 
 	if s.isClosed() {
-		return false
+		return 0, false
 	}
 
 	batch := new(leveldb.Batch)
 	now := time.Now()
 
 	for _, key := range keys {
+		// Always one key, however long its read takes, so the sweep advances.
+		if handled > 0 && time.Since(now) >= collectLockBudget {
+			break
+		}
+		handled++
+
 		value, err := s.db.Get(key, nil)
 		if err != nil {
 			continue
@@ -731,5 +758,5 @@ func (s *Storage) deleteIfStillExpired(keys [][]byte) bool {
 		batch.Delete(key)
 	}
 
-	return batch.Len() == 0 || s.db.Write(batch, nil) == nil
+	return handled, batch.Len() == 0 || s.db.Write(batch, nil) == nil
 }
