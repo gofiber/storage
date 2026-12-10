@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -169,6 +170,42 @@ func Test_Surrealdb_Flush(t *testing.T) {
 	val, err = testStore.Get("test_key")
 	require.NoError(t, err)
 	require.Nil(t, val)
+}
+
+func Test_Surrealdb_Reset_DoesNotFetchDeletedValues(t *testing.T) {
+	cfg := newTestConfig(t)
+	// The collector's own sweeps must stay out of the measurement.
+	cfg.GCInterval = time.Hour
+	testStore := New(cfg)
+	defer testStore.Close()
+
+	value := bytes.Repeat([]byte("v"), 1<<20)
+	keys := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
+	for _, key := range keys {
+		require.NoError(t, testStore.Set(key, value, 0))
+	}
+
+	// Whatever the server answers with is allocated by the client, so a Reset that is sent
+	// the records it removed allocates more than the table holds; one value is ample otherwise.
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	require.NoError(t, testStore.Reset())
+	runtime.ReadMemStats(&after)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(len(value)))
+
+	for _, key := range keys {
+		val, err := testStore.Get(key)
+		require.NoError(t, err)
+		require.Nil(t, val)
+	}
+}
+
+func Test_Surrealdb_Reset_EmptyTable(t *testing.T) {
+	testStore := newTestStore(t)
+	defer testStore.Close()
+
+	// Nothing was ever written, so the table does not exist yet.
+	require.NoError(t, testStore.Reset())
 }
 
 func Test_Surrealdb_GetExpired(t *testing.T) {

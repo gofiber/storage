@@ -202,7 +202,17 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 	if s.isClosed() {
 		return ErrClosed
 	}
-	_, err := surrealdb.Delete[[]model](ctx, s.db, models.Table(s.table))
+	// A statement rather than the delete method, which answers with every record it removed: the whole table, values included.
+	_, err := surrealdb.Query[any](
+		ctx,
+		s.db,
+		"DELETE type::table($table) RETURN NONE",
+		map[string]any{"table": s.table},
+	)
+	// SurrealDB 3 reports a table no write has created yet as missing, and there is nothing in it to clear.
+	if isTableNotFoundError(err, s.table) {
+		return nil
+	}
 	return err
 }
 
