@@ -662,6 +662,12 @@ func (s *Storage) Keys() ([]string, error) {
 	}
 	defer func() {
 		_ = watcher.Stop()
+		// Stop only unsubscribes. Entries written during the replay are delivered after the end marker, and a
+		// delivery already blocked on the full channel is released neither by Stop nor by Close: drain until
+		// the watcher closes the channel, which it does once its callback has returned, or that goroutine
+		// and the entries it buffered are never freed.
+		for range watcher.Updates() {
+		}
 	}()
 
 	var keys []string
