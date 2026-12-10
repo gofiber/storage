@@ -36,6 +36,8 @@ func (s *Storage) List() ([]byte, error) {
 
 **Note:** The context methods pass the context through to the SurrealDB client, so a cancelled context or an expired deadline aborts the query.
 
+**Note:** A storage created with `New` or `NewWithContext` over `ws://` or `wss://` reconnects when the connection is lost. It keeps trying for as long as SurrealDB is unreachable, waiting at most 10 seconds between attempts, and signs in again when the client cannot restore the session on the new connection, as once the token of its first sign-in has expired; calls made before that sign-in completes are refused. An operation made while the connection is down waits for it until its context ends, and a context without a deadline, which is what `Get`, `Set`, `Delete`, `Reset` and `List` use, is given one of 30 seconds, the client's own limit for an answer, so the operation fails instead of waiting out the outage. The same 30 seconds bound the initialization in `New`, and in `NewWithContext` when its context has no deadline.
+
 **Note:** Keys are stored as record IDs, which hold valid UTF-8 only. SurrealDB cannot store any other key, so `Get` and `Delete` treat such a key as missing and `Set` returns `ErrInvalidKey`, without a query; the client would send it as is and wait for an answer the server never matches to the request. Hash keys that may carry arbitrary bytes, such as ones built from untrusted input, before passing them in.
 
 **Note:** SurrealDB refuses a write whose transaction lost to a concurrent one on the same record, with an error that asks for a retry. `Set`, `Delete` and `Reset` send such a write again, up to 10 times with a short random wait in between (under two seconds in total), and return the error only if it is still refused, the context ends or the storage is closed meanwhile.
@@ -135,6 +137,8 @@ GCInterval:       time.Second * 10,
 If your application already holds a `*surrealdb.DB`, you can build the storage on it instead of connecting a second time. Selecting the namespace and database and signing in stay yours to do; only the `DefaultTable` and `GCInterval` options are read. On SurrealDB v3, sign in before you select the namespace and database, or make sure they exist.
 
 The connection stays yours to close: `Close` on a storage built this way stops the garbage collector but leaves the connection open, so the rest of your application keeps working. The storage itself is closed: any operation on it afterwards returns `ErrClosed`.
+
+Reconnecting stays yours to configure as well. By default the client closes itself after five failed attempts to reconnect, about a minute, and every operation on the storage then fails until the application builds a new client and storage; pass `surrealdb.WithReconnectAttempts(0)` to `surrealdb.FromEndpointURLStringWithOptions` to have it keep trying, as `New` does. The client restores the session on a new connection with the token it was given, so once that token may have expired, sign in again from a listener registered with `OnStatus`, as `New` does.
 
 ```go
 import (

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"math"
@@ -18,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fxamacker/cbor/v2"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 	"github.com/surrealdb/surrealdb.go/pkg/connection"
 	"github.com/surrealdb/surrealdb.go/pkg/models"
@@ -931,4 +934,177 @@ func Test_Surrealdb_CleanupExpired_Errors(t *testing.T) {
 	require.NoError(t, testStore.Conn().Close(context.Background()))
 	testStore.cleanupExpired(context.Background())
 	require.Contains(t, logged.String(), "surrealdb: expiry cleanup failed")
+}
+
+// outageServer is a stand-in for SurrealDB that a test can stop and start again on the same address: no container can
+// be made to refuse connections and then accept them where it did. It signs anyone in and holds no records. With
+// expireTokens, a restart forgets the tokens it issued, as tokens that expired meanwhile are refused, and a
+// connection that has not authenticated is refused everything but use.
+type outageServer struct {
+	t            testing.TB
+	addr         string
+	expireTokens bool
+	mu           sync.Mutex
+	server       *http.Server
+	conns        []*websocket.Conn
+	generation   int
+}
+
+func newOutageServer(t testing.TB, expireTokens bool) *outageServer {
+	t.Helper()
+
+	o := &outageServer{t: t, addr: "127.0.0.1:0", expireTokens: expireTokens}
+	o.start()
+	t.Cleanup(o.stop)
+	return o
+}
+
+func (o *outageServer) start() {
+	o.t.Helper()
+
+	listener, err := net.Listen("tcp", o.addr)
+	require.NoError(o.t, err)
+
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.addr = listener.Addr().String()
+	o.generation++
+	o.server = &http.Server{Handler: http.HandlerFunc(o.serve), ReadHeaderTimeout: time.Minute}
+	go func(server *http.Server) { _ = server.Serve(listener) }(o.server)
+}
+
+// stop refuses new connections and drops the open ones, as a server that went away does.
+func (o *outageServer) stop() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	_ = o.server.Close()
+	for _, conn := range o.conns {
+		_ = conn.Close()
+	}
+	o.conns = nil
+}
+
+func (o *outageServer) serve(w http.ResponseWriter, r *http.Request) {
+	upgrader := websocket.Upgrader{Subprotocols: []string{"cbor"}}
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	o.mu.Lock()
+	o.conns = append(o.conns, conn)
+	token := fmt.Sprintf("token-%d", o.generation)
+	o.mu.Unlock()
+
+	authenticated := false
+	for {
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var req struct {
+			ID     any    `cbor:"id"`
+			Method string `cbor:"method"`
+			Params []any  `cbor:"params"`
+		}
+		if err := cbor.Unmarshal(msg, &req); err != nil {
+			return
+		}
+		// A token for signin; null, which is also "no such record", for everything else.
+		reply := map[string]any{"id": req.ID, "result": nil}
+		switch {
+		case req.Method == "signin":
+			reply["result"] = token
+			authenticated = true
+		case req.Method == "authenticate":
+			if o.expireTokens && (len(req.Params) == 0 || req.Params[0] != token) {
+				reply = map[string]any{"id": req.ID, "error": map[string]any{"code": -32000, "message": "The token has expired"}}
+			} else {
+				authenticated = true
+			}
+		case o.expireTokens && !authenticated && req.Method != "use":
+			reply = map[string]any{"id": req.ID, "error": map[string]any{"code": -32000, "message": "IAM error: Not enough permissions"}}
+		}
+		resp, err := cbor.Marshal(reply)
+		if err != nil {
+			return
+		}
+		if err := conn.WriteMessage(websocket.BinaryMessage, resp); err != nil {
+			return
+		}
+	}
+}
+
+func Test_Surrealdb_Reconnects_After_Long_Outage(t *testing.T) {
+	server := newOutageServer(t, false)
+
+	testStore := New(Config{ConnectionString: "ws://" + server.addr, GCInterval: time.Hour})
+	defer testStore.Close()
+
+	val, err := testStore.Get("key")
+	require.NoError(t, err)
+	require.Nil(t, val)
+
+	events := make(chan surrealdbclient.StatusEvent, 64)
+	stopEvents := testStore.Conn().OnStatus(func(ev surrealdbclient.StatusEvent) { events <- ev })
+	defer stopEvents()
+
+	server.stop()
+
+	// Stay down past the attempts after which the client, left to its defaults, closes itself for good.
+	for attempt := 0; attempt <= surrealdbclient.DefaultReconnectAttempts; {
+		select {
+		case ev := <-events:
+			require.NotEqual(t, surrealdbclient.StatusClosed, ev.Status, "the client gave up: %v", ev.Err)
+			attempt = ev.Attempt
+		case <-time.After(2 * time.Minute):
+			require.FailNow(t, "the client stopped reconnecting")
+		}
+	}
+
+	// A call made during the outage waits for the connection, but not beyond its deadline.
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err = testStore.GetWithContext(ctx, "key")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	// Once the server is back, so is the storage, with no deadline of the caller's to cut the wait short.
+	server.start()
+	require.NoError(t, testStore.Set("key", []byte("value"), 0))
+}
+
+func Test_Surrealdb_Signs_In_Again_After_Reconnect(t *testing.T) {
+	server := newOutageServer(t, true)
+
+	testStore := New(Config{ConnectionString: "ws://" + server.addr, GCInterval: time.Hour})
+	defer testStore.Close()
+	require.NoError(t, testStore.Set("key", []byte("value"), 0))
+
+	// The client restores the session with the token of the first sign-in, which the server no longer takes, as
+	// once it has expired.
+	server.stop()
+	server.start()
+
+	require.Eventually(t, func() bool {
+		return testStore.Set("key", []byte("value"), 0) == nil
+	}, 20*time.Second, 100*time.Millisecond, "the storage did not sign in again after reconnecting")
+}
+
+func Test_Surrealdb_WithCallTimeout(t *testing.T) {
+	// A context without a deadline gets one, so that a call made during an outage cannot wait forever.
+	ctx, cancel := withCallTimeout(context.Background())
+	defer cancel()
+	deadline, ok := ctx.Deadline()
+	require.True(t, ok)
+	require.WithinDuration(t, time.Now().Add(callTimeout), deadline, time.Second)
+
+	// The caller's own deadline is kept, shorter or longer.
+	parent, cancelParent := context.WithTimeout(context.Background(), time.Hour)
+	defer cancelParent()
+	ctx, cancel = withCallTimeout(parent)
+	defer cancel()
+	deadline, ok = ctx.Deadline()
+	require.True(t, ok)
+	require.WithinDuration(t, time.Now().Add(time.Hour), deadline, time.Second)
 }

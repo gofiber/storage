@@ -34,6 +34,8 @@ type Storage struct {
 	// closeMu serialises Close alone; operations read the latch atomically.
 	closeMu sync.Mutex
 	closed  atomic.Bool
+	// stopStatus ends the sign-in after a reconnect, on a client New opened.
+	stopStatus func()
 }
 
 // model represents a key-value storage record used in SurrealDB.
@@ -54,6 +56,20 @@ const (
 	conflictMaxBackoff = 500 * time.Millisecond
 )
 
+// maxReconnectDelay caps the client's backoff between attempts to restore a lost connection.
+const maxReconnectDelay = 10 * time.Second
+
+// callTimeout bounds an operation whose context has no deadline; it is the client's own limit for a response.
+const callTimeout = 30 * time.Second
+
+// withCallTimeout gives ctx a deadline if it has none: while the client reconnects, a request waits for as long as its context allows.
+func withCallTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, callTimeout)
+}
+
 // New creates a new SurrealDB storage instance using context.Background() for initialization.
 func New(config ...Config) *Storage {
 	return NewWithContext(context.Background(), config...)
@@ -63,7 +79,15 @@ func New(config ...Config) *Storage {
 // initialization operations (connect, namespace selection, and authentication).
 func NewWithContext(ctx context.Context, config ...Config) *Storage {
 	cfg := configDefault(config...)
-	db, err := surrealdb.FromEndpointURLString(ctx, cfg.ConnectionString)
+	ctx, cancel := withCallTimeout(ctx)
+	defer cancel()
+
+	// Never give up on a lost connection: by default the client closes for good after five failed attempts,
+	// about a minute, and the storage would then fail until the application restarts.
+	db, err := surrealdb.FromEndpointURLStringWithOptions(ctx, cfg.ConnectionString,
+		surrealdb.WithReconnectAttempts(0),
+		surrealdb.WithReconnectDelay(surrealdb.DefaultReconnectMinDelay, maxReconnectDelay),
+	)
 	if err != nil {
 		panic(err)
 	}
@@ -96,7 +120,35 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 		panic(err)
 	}
 
-	return newStorage(db, true, cfg)
+	// On a new connection the client restores the session with the token of this sign-in, and leaves it signed
+	// out once that token has expired, so every later call would be refused; it reports what it could not restore.
+	stopStatus := db.OnStatus(func(ev surrealdb.StatusEvent) {
+		if ev.Status == surrealdb.StatusConnected && ev.Err != nil {
+			signInAgain(db, authData, cfg.Namespace, cfg.Database)
+		}
+	})
+
+	storage := newStorage(db, true, cfg)
+	storage.stopStatus = stopStatus
+	return storage
+}
+
+// signInAgain repeats the sign-in of NewWithContext on a connection the client could not restore the session on.
+// Calls made in between are refused.
+func signInAgain(db *surrealdb.DB, authData *surrealdb.Auth, namespace, database string) {
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+
+	token, err := db.SignIn(ctx, authData)
+	if err == nil {
+		err = db.Authenticate(ctx, token)
+	}
+	if err == nil {
+		err = db.Use(ctx, namespace, database)
+	}
+	if err != nil && !errors.Is(err, surrealdb.ErrClientClosed) {
+		log.Printf("surrealdb: signing in again after a reconnect failed: %v", err)
+	}
 }
 
 // NewFromConnection creates a SurrealDB storage on an existing client, which stays the caller's to close.
@@ -136,6 +188,9 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 	if !isValidKey(key) {
 		return nil, nil
 	}
+
+	ctx, cancel := withCallTimeout(ctx)
+	defer cancel()
 
 	recordID := models.NewRecordID(s.table, key)
 	m, err := surrealdb.Select[model](ctx, s.db, recordID)
@@ -186,6 +241,9 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 		}
 	}
 
+	ctx, cancel := withCallTimeout(ctx)
+	defer cancel()
+
 	return s.retryConflict(ctx, func() error {
 		_, err := surrealdb.Upsert[model](ctx, s.db, models.NewRecordID(s.table, key), &model{
 			Key:  key,
@@ -211,6 +269,9 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 		return nil
 	}
 
+	ctx, cancel := withCallTimeout(ctx)
+	defer cancel()
+
 	return s.retryConflict(ctx, func() error {
 		_, err := surrealdb.Delete[model](ctx, s.db, models.NewRecordID(s.table, key))
 		return err
@@ -227,6 +288,9 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 	if s.isClosed() {
 		return ErrClosed
 	}
+	ctx, cancel := withCallTimeout(ctx)
+	defer cancel()
+
 	err := s.retryConflict(ctx, func() error {
 		// A statement rather than the delete method, which answers with every record it removed: the whole table,
 		// values included.
@@ -275,6 +339,10 @@ func (s *Storage) Close() error {
 		return nil
 	}
 
+	if s.stopStatus != nil {
+		s.stopStatus()
+	}
+
 	// Bounded so a stuck connection cannot hang the caller: the interface gives Close no context.
 	ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 	defer cancel()
@@ -297,7 +365,11 @@ func (s *Storage) List() ([]byte, error) {
 	if s.isClosed() {
 		return nil, ErrClosed
 	}
-	records, err := surrealdb.Select[[]model, models.Table](context.Background(), s.db, models.Table(s.table))
+
+	ctx, cancel := withCallTimeout(context.Background())
+	defer cancel()
+
+	records, err := surrealdb.Select[[]model, models.Table](ctx, s.db, models.Table(s.table))
 	if err != nil {
 		if isTableNotFoundError(err, s.table) {
 			return json.Marshal(map[string][]byte{})
@@ -406,6 +478,9 @@ func (s *Storage) gc() {
 
 // cleanupExpired deletes expired keys server-side: select-then-delete costs a round trip per key and could drop a refreshed record.
 func (s *Storage) cleanupExpired(ctx context.Context) {
+	ctx, cancel := withCallTimeout(ctx)
+	defer cancel()
+
 	// The table is bound through type::table, not spliced: a name needing escaping silently stopped cleanup.
 	if _, err := surrealdb.Query[any](
 		ctx,
