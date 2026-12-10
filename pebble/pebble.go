@@ -21,6 +21,11 @@ const collectBatchSize = 1000
 // collectScanLimit bounds one pass, so the read lock is not held across a whole keyspace.
 const collectScanLimit = 10000
 
+// collectLockBudget bounds one hold of the exclusive lock while expired keys are re-read and deleted.
+// A re-read decodes the whole entry, which takes milliseconds for a large value, and every Get, Set
+// and Delete waits for as long as the lock is held.
+const collectLockBudget = 5 * time.Millisecond
+
 // ErrClosed is returned after Close, since Pebble panics when a closed database is used.
 var ErrClosed = errors.New("pebble: storage is closed")
 
@@ -281,12 +286,28 @@ func (s *Storage) expiredCandidates(after []byte) (candidates [][]byte, last []b
 }
 
 // deleteIfStillExpired re-reads each key, deletes the still-expired ones and reports whether to continue.
+// The lock is given up whenever collectLockBudget is spent, so other operations wait for one hold and not for the whole batch.
 func (s *Storage) deleteIfStillExpired(keys [][]byte) bool {
+	for len(keys) > 0 {
+		handled, ok := s.deleteWithinBudget(keys)
+		if !ok {
+			return false
+		}
+		keys = keys[handled:]
+	}
+
+	return true
+}
+
+// deleteWithinBudget takes the exclusive lock once and works through keys until collectLockBudget is spent,
+// reporting how many it handled and whether to continue. Each key is re-read and deleted under the same hold,
+// so one a Set refreshed in between is still kept.
+func (s *Storage) deleteWithinBudget(keys [][]byte) (handled int, ok bool) {
 	s.shared.mu.Lock()
 	defer s.shared.mu.Unlock()
 
 	if s.isClosedLocked() {
-		return false
+		return 0, false
 	}
 
 	batch := s.db.NewBatch()
@@ -294,29 +315,36 @@ func (s *Storage) deleteIfStillExpired(keys [][]byte) bool {
 		_ = batch.Close()
 	}()
 
-	now := time.Now().Unix()
+	start := time.Now()
+	now := start.Unix()
 	for _, key := range keys {
+		// Always one key, however long its read takes, so the sweep advances.
+		if handled > 0 && time.Since(start) >= collectLockBudget {
+			break
+		}
+		handled++
+
 		value, closer, err := s.db.Get(key)
 		if err != nil {
 			continue
 		}
 		stillExpired := expired(value, now)
 		if err := closer.Close(); err != nil {
-			return false
+			return handled, false
 		}
 		if !stillExpired {
 			continue
 		}
 		if err := batch.Delete(key, nil); err != nil {
-			return false
+			return handled, false
 		}
 	}
 
 	if batch.Empty() {
-		return true
+		return handled, true
 	}
 
-	return batch.Commit(s.writeOptions) == nil
+	return handled, batch.Commit(s.writeOptions) == nil
 }
 
 // expired reports whether a value is past its expiration; an undecodable one counts as not expired so Get can report it instead.

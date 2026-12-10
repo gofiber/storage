@@ -842,3 +842,43 @@ func Test_Pebble_Expired(t *testing.T) {
 	// An undecodable value is left for Get to report rather than reclaimed.
 	require.False(t, expired([]byte("not json"), now))
 }
+
+func Test_Pebble_DeleteIfStillExpired_YieldsToReaders(t *testing.T) {
+	store := newTempStore(t, pebble.NoSync)
+	require.NoError(t, store.Set("reader", []byte("doe"), 0))
+
+	// Re-reading an entry decodes all of it, which takes about a millisecond at this size.
+	large, err := json.Marshal(CacheType{Data: make([]byte, 1<<20), Created: 1, Expires: 1})
+	require.NoError(t, err)
+	candidates := make([][]byte, 100)
+	for i := range candidates {
+		candidates[i] = []byte(fmt.Sprintf("key-%03d", i))
+		require.NoError(t, store.Conn().Set(candidates[i], large, pebble.NoSync))
+	}
+
+	done := make(chan bool, 1)
+	begin := time.Now()
+	go func() {
+		done <- store.deleteIfStillExpired(candidates)
+	}()
+
+	var longest time.Duration
+	for deleting := true; deleting; {
+		select {
+		case ok := <-done:
+			require.True(t, ok)
+			deleting = false
+		default:
+		}
+
+		start := time.Now()
+		_, err := store.Get("reader")
+		require.NoError(t, err)
+		longest = max(longest, time.Since(start))
+	}
+	elapsed := time.Since(begin)
+
+	require.Equal(t, 1, countKeys(t, store.Conn()))
+	// Under one hold of the lock for the whole batch, a Get waits for as long as the batch takes.
+	require.Less(t, longest, elapsed/2, "a Get waited %s of the %s the batch took", longest, elapsed)
+}
