@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -494,6 +495,36 @@ func (stubCollection) RemoveDocument(context.Context, string) (driver.DocumentMe
 	return driver.DocumentMeta{}, errBoom
 }
 
+// valCollection answers every read with one document whose value is the string it holds.
+type valCollection struct {
+	stubCollection
+	val string
+}
+
+func (c valCollection) ReadDocument(_ context.Context, _ string, result any) (driver.DocumentMeta, error) {
+	result.(*model).Val = c.val
+	return driver.DocumentMeta{}, nil
+}
+
+func Test_ArangoDB_Get_ReturnsCopy(t *testing.T) {
+	// The string the driver decoded is not the caller's: a write through a slice that aliases it would
+	// reach every other holder of that string. It is built at run time here so such a write shows up
+	// in the assertion below instead of faulting on read-only memory.
+	stored := strings.Repeat("no", 2)
+	s := &Storage{collection: valCollection{val: stored}}
+
+	val, err := s.Get("k")
+	require.NoError(t, err)
+	require.Equal(t, []byte("nono"), val)
+
+	clear(val)
+	require.Equal(t, "nono", stored)
+
+	again, err := s.Get("k")
+	require.NoError(t, err)
+	require.Equal(t, []byte("nono"), again)
+}
+
 func Test_ArangoDB_Init_Failures(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -588,6 +619,25 @@ func Test_ArangoDB_Storage_Behavior(t *testing.T) {
 		val, err = owner.Get("k")
 		require.NoError(t, err)
 		require.Nil(t, val)
+	})
+
+	t.Run("get returns a slice the caller owns", func(t *testing.T) {
+		// A one-byte string decodes into read-only memory, where a write through an aliasing slice is fatal.
+		require.NoError(t, owner.Set("own-one", []byte("0"), 0))
+		one, err := owner.Get("own-one")
+		require.NoError(t, err)
+		one[0] = '1'
+		require.Equal(t, []byte("1"), one)
+
+		// Equal short strings can share memory across decodes, so a write to one result must not reach the other.
+		require.NoError(t, owner.Set("own-a", []byte("approved=no"), 0))
+		require.NoError(t, owner.Set("own-b", []byte("approved=no"), 0))
+		a, err := owner.Get("own-a")
+		require.NoError(t, err)
+		b, err := owner.Get("own-b")
+		require.NoError(t, err)
+		copy(b, "approved=ok")
+		require.Equal(t, []byte("approved=no"), a)
 	})
 
 	t.Run("delete missing key", func(t *testing.T) {

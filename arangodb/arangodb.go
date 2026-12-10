@@ -198,7 +198,8 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		return nil, nil
 	}
 
-	return utils.UnsafeBytes(model.Val), nil
+	// Copy: the decoded string may be read-only or shared with other decodes, and the caller owns the result.
+	return []byte(model.Val), nil
 }
 
 // Get value by key
