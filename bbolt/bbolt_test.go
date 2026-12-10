@@ -696,3 +696,67 @@ func Test_Bbolt_Close_After_Conn_Closed(t *testing.T) {
 	require.ErrorIs(t, store.Set("john", []byte("doe"), 0), ErrClosed)
 	require.NoError(t, store.Close())
 }
+
+func Test_Bbolt_Set_Cost_Independent_Of_Deleted_Entries(t *testing.T) {
+	store := newTestStore(t)
+
+	// Bytes of pages one Set allocates, which is what its commit writes to the file.
+	setCost := func() int64 {
+		before := store.Conn().Stats()
+		require.NoError(t, store.Set("limiter:client", []byte("value"), 0))
+		after := store.Conn().Stats()
+		return after.TxStats.GetPageAlloc() - before.TxStats.GetPageAlloc()
+	}
+	fresh := setCost()
+
+	// 64 MiB of entries that are gone again leave 16k free pages, 128 KiB of free list.
+	require.NoError(t, store.Set("session:a", make([]byte, 64<<20), 0))
+	require.NoError(t, store.Delete("session:a"))
+	require.NoError(t, store.Set("limiter:client", []byte("value"), 0))
+
+	require.LessOrEqual(t, setCost(), 4*fresh)
+}
+
+func Test_Bbolt_New_Free_List_Layout_Needs_No_Migration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fiber.db")
+
+	check := func(conn *bbolt.DB) {
+		t.Helper()
+		require.NoError(t, conn.View(func(tx *bbolt.Tx) error {
+			for err := range tx.Check() {
+				return err
+			}
+			return nil
+		}))
+	}
+
+	// A file as earlier versions left it: the free list is in the file, and it is not empty.
+	conn, err := bbolt.Open(path, 0o666, nil)
+	require.NoError(t, err)
+	seed := NewFromConnection(conn, Config{Bucket: "fiber-bucket"})
+	require.NoError(t, seed.Set("john", []byte("doe"), 0))
+	require.NoError(t, seed.Set("session:a", make([]byte, 1<<20), 0))
+	require.NoError(t, seed.Delete("session:a"))
+	require.NoError(t, conn.Close())
+
+	store := New(Config{Database: path, Bucket: "fiber-bucket"})
+	result, err := store.Get("john")
+	require.NoError(t, err)
+	require.Equal(t, []byte("doe"), result)
+	require.NoError(t, store.Set("session:b", make([]byte, 1<<20), 0))
+	require.NoError(t, store.Delete("session:b"))
+	check(store.Conn())
+	require.NoError(t, store.Close())
+
+	// And back: the file New wrote opens read-only and with bbolt's default options.
+	store = New(Config{Database: path, Bucket: "fiber-bucket", ReadOnly: true})
+	result, err = store.Get("john")
+	require.NoError(t, err)
+	require.Equal(t, []byte("doe"), result)
+	require.NoError(t, store.Close())
+
+	conn, err = bbolt.Open(path, 0o666, nil)
+	require.NoError(t, err)
+	check(conn)
+	require.NoError(t, conn.Close())
+}
