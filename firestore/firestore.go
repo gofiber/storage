@@ -10,6 +10,7 @@ package firestore
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -57,7 +58,20 @@ const (
 	maxDocumentIDBytes = 1500
 	// hashedIDPrefix marks a document ID derived from a key that cannot be one itself.
 	hashedIDPrefix = "_fiber_sha256_"
+	// encodedKeyPrefix marks a k field that holds a key in base64, as a string field cannot hold invalid UTF-8.
+	encodedKeyPrefix = "_fiber_base64_"
 )
+
+// keyField returns what the k field of key's document holds: the key, or its base64 form if it is not valid UTF-8.
+// Under a hashed ID it tells the key's document from one an earlier version stored there: that version used each
+// key as its document's ID and stored it in k too, so such a document's k is the ID itself, which is never the
+// field of the key that hashes to it.
+func keyField(key string) string {
+	if utf8.ValidString(key) {
+		return key
+	}
+	return encodedKeyPrefix + base64.StdEncoding.EncodeToString([]byte(key))
+}
 
 // documentID returns the ID of the document that holds key. CollectionRef.Doc joins its argument
 // onto the collection path, so a key with a slash would name a document in a subcollection, which
@@ -145,7 +159,8 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		defer cancel()
 	}
 
-	doc, err := s.client.Collection(s.collection).Doc(documentID(key)).Get(ctx)
+	id := documentID(key)
+	doc, err := s.client.Collection(s.collection).Doc(id).Get(ctx)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			return nil, nil
@@ -156,6 +171,10 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 	var data document
 	if err := doc.DataTo(&data); err != nil {
 		return nil, err
+	}
+	// A document under a hashed ID may be one an earlier version stored for a key that spells that ID.
+	if id != key && data.Key != keyField(key) {
+		return nil, nil
 	}
 
 	if !data.ExpiresAt.IsZero() && time.Now().After(data.ExpiresAt) {
@@ -207,12 +226,8 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 
 	id := documentID(key)
 	doc := document{
-		Key:   key,
+		Key:   keyField(key),
 		Value: val,
-	}
-	if !utf8.ValidString(key) {
-		// A string field must be valid UTF-8.
-		doc.Key = id
 	}
 
 	if exp > 0 {

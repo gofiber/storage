@@ -3,6 +3,7 @@ package firestore
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
@@ -435,8 +436,13 @@ func (f *fakeFirestore) putDoc(collection, key string, fields map[string]*firest
 // putEntry stores a document shaped like the ones Set writes for a key with an
 // expiry.
 func (f *fakeFirestore) putEntry(collection, key string, val []byte, exp time.Time) {
-	f.putDoc(collection, key, map[string]*firestorepb.Value{
-		"k":      {ValueType: &firestorepb.Value_StringValue{StringValue: key}},
+	f.putEntryAs(collection, key, key, val, exp)
+}
+
+// putEntryAs stores a document under id whose k field is k.
+func (f *fakeFirestore) putEntryAs(collection, id, k string, val []byte, exp time.Time) {
+	f.putDoc(collection, id, map[string]*firestorepb.Value{
+		"k":      {ValueType: &firestorepb.Value_StringValue{StringValue: k}},
 		"v":      {ValueType: &firestorepb.Value_BytesValue{BytesValue: val}},
 		"exp_at": {ValueType: &firestorepb.Value_TimestampValue{TimestampValue: timestamppb.New(exp)}},
 	})
@@ -1116,6 +1122,35 @@ func Test_Firestore_LoadCredentialsFromFile_InvalidJSON(t *testing.T) {
 	require.Empty(t, got)
 }
 
+// An earlier version stored every key as its own document ID, so a key that spells the hashed ID of another
+// key named that document before the upgrade. It does not belong to the other key.
+func Test_Firestore_Fake_Get_Ignores_Legacy_Document_Under_Hashed_ID(t *testing.T) {
+	fake, cfg := startFakeFirestore(t)
+
+	store := New(cfg)
+	defer store.Close()
+
+	for _, key := range []string{"a/b", "\xff"} {
+		id := documentID(key)
+		require.NotEqual(t, key, id)
+		// What the earlier version wrote for Set(id, ...): the key in k is the document's own ID.
+		fake.putEntry(cfg.Collection, id, []byte("legacy"), time.Now().Add(time.Hour))
+
+		val, err := store.Get(key)
+		require.NoError(t, err)
+		require.Nil(t, val, "%q read the document an earlier version stored for %q", key, id)
+
+		// The fake keeps no writes: store what Set sent, as the server would.
+		require.NoError(t, store.Set(key, []byte("doe"), 0))
+		commits := fake.commitRequests()
+		k := commits[len(commits)-1].GetWrites()[0].GetUpdate().GetFields()["k"].GetStringValue()
+		fake.putEntryAs(cfg.Collection, id, k, []byte("doe"), time.Now().Add(time.Hour))
+		val, err = store.Get(key)
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), val, "%q", key)
+	}
+}
+
 func Test_Firestore_Fake_KeysStayInCollection(t *testing.T) {
 	fake, cfg := startFakeFirestore(t)
 
@@ -1132,15 +1167,15 @@ func Test_Firestore_Fake_KeysStayInCollection(t *testing.T) {
 		require.NotContains(t, id, "/", "%q is stored outside the collection", key)
 		require.NotContains(t, seen, id, "%q and %q share a document", key, seen[id])
 		seen[id] = key
-		// The k field keeps the key, unless the key cannot be a string field.
+		// The k field keeps the key, in base64 if it cannot be a string field.
 		k := commits[len(commits)-1].GetWrites()[0].GetUpdate().GetFields()["k"].GetStringValue()
 		if utf8.ValidString(key) {
 			require.Equal(t, key, k)
 		} else {
-			require.Equal(t, id, k)
+			require.Equal(t, "_fiber_base64_"+base64.StdEncoding.EncodeToString([]byte(key)), k)
 		}
 
-		fake.putEntry(cfg.Collection, id, []byte(key), time.Now().Add(time.Hour))
+		fake.putEntryAs(cfg.Collection, id, k, []byte(key), time.Now().Add(time.Hour))
 		val, err := store.Get(key)
 		require.NoError(t, err)
 		require.Equal(t, []byte(key), val)
