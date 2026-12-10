@@ -45,7 +45,12 @@ func (s *Storage) DeleteMany(keys ...string) error {
 	ctx, cancel := s.requestContext()
 	defer cancel()
 
-	refused, err := s.deleteObjects(ctx, keys)
+	names := make([]string, 0, len(keys))
+	for _, key := range keys {
+		names = append(names, objectName(key))
+	}
+
+	refused, err := s.deleteObjects(ctx, names)
 	if err != nil {
 		return err
 	}
@@ -72,7 +77,7 @@ func (s *Storage) SetWithChecksum(key string, val []byte, checksum map[types.Che
 
 	poi := s3.PutObjectInput{
 		Bucket: &s.bucket,
-		Key:    aws.String(key),
+		Key:    aws.String(objectName(key)),
 		Body:   bytes.NewReader(val),
 	}
 

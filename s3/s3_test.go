@@ -2,10 +2,13 @@ package s3
 
 import (
 	"context"
+	"encoding/xml"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -529,4 +532,136 @@ func Test_S3_DeleteObjects_PartialFailure(t *testing.T) {
 	require.ErrorContains(t, err, "SlowDown")
 	require.NotContains(t, err.Error(), "john1")
 	require.NoError(t, testStore.DeleteMany("john2"))
+}
+
+func Test_S3_objectName(t *testing.T) {
+	for key, name := range map[string]string{
+		"john":       "john",
+		"a/b%2Fc/":   "a/b%2Fc/",
+		"/john":      "%2Fjohn",
+		"//john":     "%2F%2Fjohn",
+		"/":          "%2F",
+		"%john":      "%25john",
+		"%2Fjohn":    "%252Fjohn",
+		"/%2Fjohn":   "%2F%252Fjohn",
+		"%2F%2Fjohn": "%252F%2Fjohn",
+	} {
+		require.Equal(t, name, objectName(key), "%q", key)
+	}
+}
+
+// MinIO drops leading slashes from object names: keys that differ only there must not share an object.
+func Test_S3_LeadingSlash(t *testing.T) {
+	testStore := newTestStore(t)
+	defer testStore.Close()
+
+	keys := []string{"john", "/john", "//john", "%2Fjohn"}
+	for _, key := range keys {
+		require.NoError(t, testStore.Set(key, []byte("value of "+key), 0))
+	}
+	for _, key := range keys {
+		result, err := testStore.Get(key)
+		require.NoError(t, err)
+		require.Equal(t, "value of "+key, string(result))
+	}
+
+	require.NoError(t, testStore.Delete("/john"))
+
+	result, err := testStore.Get("/john")
+	require.NoError(t, err)
+	require.Zero(t, len(result))
+
+	result, err = testStore.Get("john")
+	require.NoError(t, err)
+	require.Equal(t, "value of john", string(result))
+}
+
+// The same against a stand-in that applies MinIO's rule, for every method that takes a key; it needs no container.
+func Test_S3_LeadingSlash_OwnObject(t *testing.T) {
+	var mu sync.Mutex
+	objects := make(map[string][]byte)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		name, isObject := strings.CutPrefix(r.URL.Path, "/"+bucket+"/")
+		name = strings.TrimLeft(name, "/")
+		switch val, ok := objects[name]; {
+		case !isObject && r.Method == http.MethodGet:
+			var list struct {
+				XMLName  xml.Name `xml:"ListBucketResult"`
+				Contents []struct{ Key string }
+			}
+			for object := range objects {
+				list.Contents = append(list.Contents, struct{ Key string }{object})
+			}
+			_ = xml.NewEncoder(w).Encode(list)
+		case !isObject && r.Method == http.MethodPost:
+			var batch struct {
+				Object []struct{ Key string }
+			}
+			_ = xml.NewDecoder(r.Body).Decode(&batch)
+			for _, object := range batch.Object {
+				delete(objects, strings.TrimLeft(object.Key, "/"))
+			}
+			_, _ = io.WriteString(w, "<DeleteResult></DeleteResult>")
+		case r.Method == http.MethodPut:
+			objects[name], _ = io.ReadAll(r.Body)
+		case r.Method == http.MethodDelete:
+			delete(objects, name)
+			w.WriteHeader(http.StatusNoContent)
+		case ok:
+			_, _ = w.Write(val)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, "<Error><Code>NoSuchKey</Code></Error>")
+		}
+	}))
+	defer srv.Close()
+
+	testStore := New(Config{
+		Bucket:   bucket,
+		Endpoint: srv.URL,
+		Region:   "us-east-1",
+		Credentials: Credentials{
+			AccessKey:       minioUser,
+			SecretAccessKey: minioPass,
+		},
+		MaxAttempts: 1,
+	})
+	defer testStore.Close()
+
+	keys := []string{"john", "/john", "//john", "%john", "%2Fjohn", "/%2Fjohn", "%2F%2Fjohn"}
+	requireOnly := func(want ...string) {
+		t.Helper()
+		for _, key := range keys {
+			val, err := testStore.Get(key)
+			require.NoError(t, err)
+			if slices.Contains(want, key) {
+				require.Equal(t, "value of "+key, string(val))
+			} else {
+				require.Nil(t, val, key)
+			}
+		}
+	}
+
+	for _, key := range keys {
+		require.NoError(t, testStore.Set(key, []byte("value of "+key), 0))
+	}
+	requireOnly(keys...)
+
+	require.NoError(t, testStore.Delete("/john"))
+	requireOnly("john", "//john", "%john", "%2Fjohn", "/%2Fjohn", "%2F%2Fjohn")
+
+	require.NoError(t, testStore.DeleteMany("//john", "%2Fjohn"))
+	requireOnly("john", "%john", "/%2Fjohn", "%2F%2Fjohn")
+
+	require.NoError(t, testStore.SetWithChecksum("/john", []byte("value of /john"), nil))
+	requireOnly("john", "/john", "%john", "/%2Fjohn", "%2F%2Fjohn")
+
+	// Reset deletes the names it lists, which must not be encoded a second time
+	require.NoError(t, testStore.Reset())
+	mu.Lock()
+	defer mu.Unlock()
+	require.Empty(t, objects)
 }

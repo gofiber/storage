@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -37,6 +38,9 @@ const expMetadataKey = "exp"
 
 // abortTimeout bounds the clean-up of a multipart upload whose context ended before the upload did.
 const abortTimeout = 5 * time.Second
+
+// leadingEncoder encodes the slashes and percent signs a key starts with, see objectName.
+var leadingEncoder = strings.NewReplacer("/", "%2F", "%", "%25")
 
 // resolverV2 is a custom endpoint resolver for S3
 type resolverV2 struct{}
@@ -115,7 +119,7 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 	// a plain GetObject, as the Downloader does not return the object's metadata
 	out, err := s.svc.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: &s.bucket,
-		Key:    aws.String(key),
+		Key:    aws.String(objectName(key)),
 	}, func(o *s3.Options) {
 		// multipart objects have no full-object checksum, the SDK would log a warning per Get
 		o.DisableLogOutputChecksumValidationSkipped = true
@@ -159,7 +163,7 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 
 	input := &s3.PutObjectInput{
 		Bucket: &s.bucket,
-		Key:    aws.String(key),
+		Key:    aws.String(objectName(key)),
 		Body:   bytes.NewReader(val),
 	}
 	if exp > 0 {
@@ -210,7 +214,7 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 		return nil
 	}
 
-	return s.deleteObject(ctx, key)
+	return s.deleteObject(ctx, objectName(key))
 }
 
 // Delete deletes entry by key
@@ -237,6 +241,7 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 			return err
 		}
 
+		// the listing holds object names, which objectName must not encode again
 		names := make([]string, 0, len(page.Contents))
 		for _, object := range page.Contents {
 			name := aws.ToString(object.Key)
@@ -346,6 +351,14 @@ func (s *Storage) Reset() error {
 // Close the database
 func (s *Storage) Close() error {
 	return nil
+}
+
+// objectName returns the name of the object that holds key. Some S3-compatible servers, MinIO among them, drop
+// the slashes an object name starts with, so these are percent-encoded to keep the key apart from the same key
+// without them. Percent signs among them are encoded as well, so that no two keys share a name.
+func objectName(key string) string {
+	rest := strings.TrimLeft(key, "/%")
+	return leadingEncoder.Replace(key[:len(key)-len(rest)]) + rest
 }
 
 // Conn returns database client.
