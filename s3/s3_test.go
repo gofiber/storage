@@ -373,3 +373,65 @@ func Test_S3_Concurrency_ReusesConnections(t *testing.T) {
 	// net/http may dial anew while a connection is on its way back into the pool, but not for every call of a burst.
 	require.LessOrEqual(t, accepted.Load(), int64(2*callers))
 }
+
+// A multipart upload cut short by the request timeout must be aborted, or its parts stay in the bucket.
+func Test_S3_Set_Multipart_Timeout_Aborts(t *testing.T) {
+	const uploadID = "upload-1"
+
+	var (
+		mu      sync.Mutex
+		aborted []string
+		stop    = make(chan struct{})
+	)
+
+	// A stand-in for S3 whose parts never finish; counting the aborts needs no container.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+
+		query := r.URL.Query()
+		switch {
+		case r.Method == http.MethodPost && query.Has("uploads"):
+			_, _ = io.WriteString(w, "<InitiateMultipartUploadResult><UploadId>"+uploadID+"</UploadId></InitiateMultipartUploadResult>")
+		case r.Method == http.MethodPut && query.Has("uploadId"):
+			select {
+			case <-r.Context().Done():
+			case <-stop:
+			}
+		case r.Method == http.MethodDelete && query.Has("uploadId"):
+			mu.Lock()
+			aborted = append(aborted, query.Get("uploadId"))
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotImplemented)
+		}
+	}))
+	defer srv.Close()
+	defer close(stop)
+
+	testStore := New(Config{
+		Bucket:   bucket,
+		Endpoint: srv.URL,
+		Region:   "us-east-1",
+		Credentials: Credentials{
+			AccessKey:       minioUser,
+			SecretAccessKey: minioPass,
+		},
+		MaxAttempts:    1,
+		RequestTimeout: 200 * time.Millisecond,
+	})
+	defer testStore.Close()
+
+	// above the uploader's 5 MiB part size, so both calls go multipart
+	val := make([]byte, 6<<20)
+
+	err := testStore.Set("john", val, time.Minute)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	err = testStore.SetWithChecksum("jane", val, nil)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{uploadID, uploadID}, aborted)
+}

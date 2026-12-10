@@ -13,6 +13,8 @@ A S3 storage driver using [aws/aws-sdk-go-v2](https://github.com/aws/aws-sdk-go-
 
 **Note:** S3 has no per-object time to live, so `Set` stores the expiration as the object's user metadata `exp` (a Unix timestamp, rounded up to the second) and `Get` treats an object past it as missing. Expired objects are not deleted. A bucket lifecycle rule can reclaim them, but it only knows the object age: pick an age above your longest expiration, and note that it also removes entries stored without one. Objects written by earlier versions, or by `SetWithChecksum`, carry no expiration and never expire; to drop them, clear the bucket (for example with `Reset`) once every instance runs this version.
 
+**Note:** Values above 5 MiB are sent as a multipart upload, which is aborted when `Set` fails. If `RequestTimeout` or the caller's context ended the upload, the abort is sent after it and can take up to 5 more seconds. The abort is best effort (a crash or an unreachable S3 leaves the parts), and such parts are invisible to `Get`, `Delete`, `Reset` and object-age rules: add an `AbortIncompleteMultipartUpload` lifecycle rule to the bucket to reclaim them.
+
 ### Table of Contents
 
 - [Signatures](#signatures)

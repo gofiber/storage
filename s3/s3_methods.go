@@ -113,8 +113,5 @@ func (s *Storage) SetWithChecksum(key string, val []byte, checksum map[types.Che
 		return err
 	}
 
-	//nolint:staticcheck // Kept for compatibility; transfermanager migration is a breaking refactor.
-	_, err := s.uploader.Upload(ctx, &poi)
-
-	return err
+	return s.upload(ctx, &poi)
 }

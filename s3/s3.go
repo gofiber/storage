@@ -33,6 +33,9 @@ type Storage struct {
 // expMetadataKey is the user metadata (x-amz-meta-exp) that holds an entry's deadline in Unix seconds.
 const expMetadataKey = "exp"
 
+// abortTimeout bounds the clean-up of a multipart upload whose context ended before the upload did.
+const abortTimeout = 5 * time.Second
+
 // resolverV2 is a custom endpoint resolver for S3
 type resolverV2 struct{}
 
@@ -167,8 +170,26 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 		input.Metadata = map[string]string{expMetadataKey: strconv.FormatInt(expireAt, 10)}
 	}
 
+	return s.upload(ctx, input)
+}
+
+// upload sends input through the uploader, which switches to a multipart upload for large values.
+func (s *Storage) upload(ctx context.Context, input *s3.PutObjectInput) error {
 	//nolint:staticcheck // Kept for compatibility; transfermanager migration is a breaking refactor.
 	_, err := s.uploader.Upload(ctx, input)
+
+	// The uploader aborts a failed multipart upload with ctx itself. Once ctx is done that request is never sent,
+	// and the parts would stay in the bucket, out of reach of Get, Delete and Reset, so it is repeated detached.
+	if failure, ok := errors.AsType[manager.MultiUploadFailure](err); ok && ctx.Err() != nil {
+		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
+		defer cancel()
+
+		_, _ = s.svc.AbortMultipartUpload(abortCtx, &s3.AbortMultipartUploadInput{
+			Bucket:   input.Bucket,
+			Key:      input.Key,
+			UploadId: aws.String(failure.UploadID()),
+		})
+	}
 
 	return err
 }
