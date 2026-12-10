@@ -15,6 +15,21 @@ import (
 // ErrClosed is returned by every operation attempted after Close.
 var ErrClosed = errors.New("badger: storage is closed")
 
+// ErrValueUnreadable is returned by Get when Badger holds the key but cannot read its value from the value log.
+var ErrValueUnreadable = errors.New("badger: value could not be read from the value log")
+
+// getAttempts bounds the lookups of a Get whose value-log file a rewrite removes before it is read.
+const getAttempts = 3
+
+// discardLogger drops Badger's messages. Badger calls its logger without a nil check when a value-log read
+// fails, so New opens no database with a nil one.
+type discardLogger struct{}
+
+func (discardLogger) Errorf(string, ...any)   {}
+func (discardLogger) Warningf(string, ...any) {}
+func (discardLogger) Infof(string, ...any)    {}
+func (discardLogger) Debugf(string, ...any)   {}
+
 // flushKey gives DropPrefix, Badger's only on-demand memtable flush, a prefix to act on. The leading NUL
 // keeps it clear of application keys: anything stored under this prefix is dropped by the next flush.
 var flushKey = []byte("\x00fiber-storage:badger:flush")
@@ -42,9 +57,10 @@ type Storage struct {
 	// flushing is held exclusively while Badger refuses writes, in a flush or Reset's DropAll, so the storage's own
 	// writes wait.
 	flushing sync.RWMutex
-	// inUse is held by each Get, Set and Delete from before its closed check and exclusively by Close: Badger panics
-	// when closed under a running transaction. It is apart from flushing so that reads do not wait for a flush.
-	// The locks are taken in the order collecting, inUse, flushing.
+	// inUse is held by each Get, Set and Delete from before its closed check, and exclusively by Close, as Badger
+	// panics when closed under a running transaction, and by Reset, as DropAll is not safe under reads either. It
+	// is apart from flushing so that reads do not wait for a flush, and the collector does not take it, so a
+	// value-log rewrite does not stall reads. The locks are taken in the order collecting, inUse, flushing.
 	inUse sync.RWMutex
 	// collecting keeps Reset's DropAll apart from Flatten and value-log rewrites, which it breaks, without stopping writes.
 	collecting sync.Mutex
@@ -57,6 +73,9 @@ func New(config ...Config) *Storage {
 
 	// Set options
 	opt := cfg.BadgerOptions
+	if opt.Logger == nil {
+		opt = opt.WithLogger(discardLogger{})
+	}
 
 	// Open database
 	db, err := badger.Open(opt)
@@ -134,7 +153,8 @@ func (s *Storage) Get(key string) ([]byte, error) {
 		return nil, nil
 	}
 	var data []byte
-	err := s.db.View(func(txn *badger.Txn) error {
+	var unread bool
+	view := func(txn *badger.Txn) error {
 		item, err := txn.Get([]byte(key))
 		if err != nil {
 			return err
@@ -144,14 +164,25 @@ func (s *Storage) Get(key string) ([]byte, error) {
 		// TODO: Benchmark if it's faster to copy + close tx,
 		// or to keep the tx open until unmarshalling is done.
 		data, err = item.ValueCopy(nil)
+		// Badger only logs a failed value-log read, returning no value and no error.
+		unread = err == nil && len(data) == 0 && item.ValueSize() > 0
 		return err
-	})
+	}
+	err := s.db.View(view)
+	// A value-log rewrite deletes its file under a Get that has looked the key up but not yet read the value. It
+	// writes the entries back first, so the next lookup finds the value in its new place.
+	for attempt := 1; unread && err == nil && attempt < getAttempts; attempt++ {
+		err = s.db.View(view)
+	}
 	// If no value was found return false
 	if errors.Is(err, badger.ErrKeyNotFound) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if unread {
+		return nil, ErrValueUnreadable
 	}
 	return data, nil
 }
@@ -241,6 +272,10 @@ func (s *Storage) Reset() error {
 	if s.isClosed() {
 		return ErrClosed
 	}
+	// DropAll deletes the value-log files and numbers the new ones from 1 again, so a Get between its lookup and
+	// its read would find no value, or another key's: the running calls finish first and later ones wait.
+	s.inUse.Lock()
+	defer s.inUse.Unlock()
 	s.flushing.Lock()
 	defer s.flushing.Unlock()
 	return s.db.DropAll()

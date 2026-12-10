@@ -126,12 +126,16 @@ Every `GCInterval` the storage runs Badger's value-log garbage collection until 
 
 The flush first waits for any compaction in progress, and while it runs, for longer the more keys and small values level 0 and the base level hold, reads stall, writes through the storage wait, and writes through `Conn()` fail with `badger.ErrBlockedWrites`. Moving the LSM down to its last level then pauses Badger's background compactions but not writes. `Reset` and `Close` wait for it and for a value-log file being rewritten; `Close` also waits for a `Get`, `Set` or `Delete` that is already running, and one that starts later returns `ErrClosed`. Don't call `DropAll`, `DropPrefix` or `Flatten` on the database while the storage is open, also not on one passed to `NewFromConnection`: they would race the collector; use `Reset` instead of `DropAll`. The flush reserves keys starting with `"\x00fiber-storage:badger:"` and the key `"\xff\xff\xff\xfffiber-storage:badger:hi"`, so don't store keys like these.
 
+A rewrite deletes its value-log file once the values are written back, also under a `Get` that has found its key and not yet read the value, so `Get` looks the key up again when the read fails. If the value still cannot be read, because its file is damaged or missing, `Get` returns `ErrValueUnreadable` instead of reporting a key that exists as absent. As `DropAll` is not safe under reads, `Reset` waits for the `Get`, `Set` and `Delete` calls already running, and calls that arrive meanwhile wait for it.
+
 ### Using an Existing Badger Database
 Badger allows a single writer per directory, so an application that already keeps a `*badger.DB` open cannot have the storage open the same directory again. Pass the open database instead. Only the `Reset` and `GCInterval` options are read.
 
 The database stays yours to close: `Close` on a storage built this way stops the value-log collector but leaves the database open, so the rest of your application keeps working. The storage itself is closed, and any operation on it afterwards returns `ErrClosed`.
 
 On a shared database the collector never flushes the memtable, since that would fail the application's own concurrent writes, so the space of large values comes back only through the application's own compactions.
+
+Open the database with a logger, as `badger.DefaultOptions` does. Badger calls it without a nil check when it cannot read a value, so after `WithLogger(nil)` a `Get` that loses its value-log file to a rewrite panics; the storage replaces a nil logger with one that discards everything only on a database it opens itself.
 
 > **Warning:** keys are not namespaced. `Reset` — the config option and the method — runs `DropAll` on the shared database, deleting every key your application stored in it, not just this storage's entries.
 

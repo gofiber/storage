@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -605,6 +606,10 @@ func (h *logHook) Infof(format string, _ ...any) {
 	}
 }
 
+func (h *logHook) Errorf(format string, args ...any) {
+	h.Infof(format, args...)
+}
+
 func Test_Badger_Reset_Waits_For_Flatten(t *testing.T) {
 	dir := t.TempDir()
 
@@ -778,6 +783,59 @@ func Test_Badger_Close_During_Operations(t *testing.T) {
 	}
 }
 
+func Test_Badger_Close_And_Reset_During_Operations(t *testing.T) {
+	for range 10 {
+		dir := t.TempDir()
+		// Values in the value log and a busy collector, so rewrites, flushes and DropAll all meet the operations.
+		store := New(Config{
+			Database:      dir,
+			BadgerOptions: testOptions(dir).WithValueThreshold(1 << 10).WithValueLogFileSize(1 << 20),
+			GCInterval:    10 * time.Millisecond,
+		})
+
+		val := bytes.Repeat([]byte("x"), 2<<10)
+		errs := make(chan error, 9)
+		for i := range 8 {
+			go func() {
+				key := fmt.Sprintf("key%d", i)
+				for {
+					if err := store.Set(key, val, time.Minute); err != nil {
+						errs <- err
+						return
+					}
+					if result, err := store.Get(key); err != nil {
+						errs <- err
+						return
+					} else if result != nil && !bytes.Equal(result, val) {
+						errs <- fmt.Errorf("key%d read another value", i)
+						return
+					}
+					if i%2 == 0 {
+						if err := store.Delete(key); err != nil {
+							errs <- err
+							return
+						}
+					}
+				}
+			}()
+		}
+		go func() {
+			for {
+				if err := store.Reset(); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+		time.Sleep(50 * time.Millisecond)
+
+		require.NoError(t, store.Close())
+		for range 9 {
+			require.ErrorIs(t, <-errs, ErrClosed)
+		}
+	}
+}
+
 func Test_Badger_Garbage_Collector_Flush_Keeps_Writes_Working(t *testing.T) {
 	dir := t.TempDir()
 
@@ -827,6 +885,130 @@ func Test_Badger_Garbage_Collector_Flush_Keeps_Writes_Working(t *testing.T) {
 	for err := range errs {
 		require.NoError(t, err)
 	}
+}
+
+// newLostValueStore returns a storage whose "lost" key points into a value-log file that is gone: what a Get
+// that has looked its key up finds once a rewrite or a DropAll has deleted the file.
+func newLostValueStore(t *testing.T, opts func(badger.Options) badger.Options) *Storage {
+	t.Helper()
+
+	dir := t.TempDir()
+	cfg := Config{
+		Database:      dir,
+		BadgerOptions: opts(testOptions(dir).WithValueThreshold(1 << 10).WithValueLogFileSize(1 << 20)),
+		GCInterval:    time.Hour,
+	}
+
+	// More than a value-log file's worth, so the first file is no longer the one Badger writes to.
+	store := New(cfg)
+	require.NoError(t, store.Set("lost", make([]byte, 64<<10), 0))
+	for i := range 20 {
+		require.NoError(t, store.Set(fmt.Sprintf("key%d", i), make([]byte, 64<<10), 0))
+	}
+	require.NoError(t, store.Close())
+	require.NoError(t, os.Remove(filepath.Join(dir, "000001.vlog")))
+
+	store = New(cfg)
+	t.Cleanup(func() { _ = store.Close() }) //nolint:errcheck // best effort cleanup
+
+	return store
+}
+
+func Test_Badger_Get_Unreadable_Value(t *testing.T) {
+	// testOptions has no logger, like the storage's default: Badger dereferences a nil one when the read fails.
+	store := newLostValueStore(t, func(opts badger.Options) badger.Options { return opts })
+
+	result, err := store.Get("lost")
+	require.ErrorIs(t, err, ErrValueUnreadable)
+	require.Nil(t, result)
+
+	result, err = store.Get("key19")
+	require.NoError(t, err)
+	require.Len(t, result, 64<<10)
+}
+
+func Test_Badger_Get_Retries_A_Moved_Value(t *testing.T) {
+	var store *Storage
+	moved := bytes.Repeat([]byte("x"), 64<<10)
+	// Badger logs the failed read while Get is still running. By then a rewrite has written the value to a newer
+	// file, which the Set stands in for.
+	hook := &logHook{prefix: "Unable to read"}
+	hook.fn = func() {
+		_ = store.Set("lost", moved, 0) //nolint:errcheck // a failure shows in the Get
+	}
+	store = newLostValueStore(t, func(opts badger.Options) badger.Options { return opts.WithLogger(hook) })
+
+	result, err := store.Get("lost")
+	require.NoError(t, err)
+	require.Equal(t, moved, result, "Get reported a live key as missing")
+}
+
+func Test_Badger_Reset_Waits_For_Get(t *testing.T) {
+	var store *Storage
+	var resetDone, resetDuringGet atomic.Bool
+	hook := &logHook{prefix: "Unable to read"}
+	hook.fn = func() {
+		go func() {
+			_ = store.Reset() //nolint:errcheck // only its timing matters
+			resetDone.Store(true)
+		}()
+		time.Sleep(100 * time.Millisecond)
+		resetDuringGet.Store(resetDone.Load())
+	}
+	store = newLostValueStore(t, func(opts badger.Options) badger.Options { return opts.WithLogger(hook) })
+
+	_, _ = store.Get("lost") //nolint:errcheck // only its timing matters
+
+	require.Eventually(t, resetDone.Load, 5*time.Second, 10*time.Millisecond, "Badger never logged a failed read")
+	// DropAll numbers the value-log files from 1 again, so the pointer a Get holds could read another key's value.
+	require.False(t, resetDuringGet.Load(), "Reset ran during a Get")
+}
+
+func Test_Badger_Get_During_Value_Log_Rewrite(t *testing.T) {
+	dir := t.TempDir()
+
+	store := New(Config{
+		Database:      dir,
+		BadgerOptions: testOptions(dir).WithValueThreshold(1 << 10).WithValueLogFileSize(1 << 20),
+		GCInterval:    50 * time.Millisecond,
+	})
+	defer store.Close() //nolint:errcheck // best effort cleanup
+
+	live := bytes.Repeat([]byte("x"), 2<<10)
+	for i := range 64 {
+		require.NoError(t, store.Set(fmt.Sprintf("live%d", i), live, 0))
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	var failed atomic.Int64
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for i := 0; time.Now().Before(deadline); i++ {
+				if result, err := store.Get(fmt.Sprintf("live%d", i%64)); err != nil || !bytes.Equal(result, live) {
+					failed.Add(1)
+				}
+			}
+		})
+	}
+	// Short-lived keys fill value-log files with garbage, and a live key saved again now and then leaves each file
+	// something to move, so the collector keeps rewriting files the readers have pointers into.
+	for w := range 2 {
+		wg.Go(func() {
+			for i := 0; time.Now().Before(deadline); i++ {
+				key := fmt.Sprintf("garbage%d-%d", w, i)
+				if store.Set(key, live, 0) != nil || store.Delete(key) != nil {
+					failed.Add(1)
+				}
+				if i%50 == 0 && store.Set(fmt.Sprintf("live%d", i/50%64), live, 0) != nil {
+					failed.Add(1)
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	require.Zero(t, failed.Load(), "Get of a live key failed while the collector rewrote value-log files")
 }
 
 func Test_Badger_Config_Defaults(t *testing.T) {
