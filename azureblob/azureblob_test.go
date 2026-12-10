@@ -11,12 +11,14 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/azure/azurite"
@@ -742,6 +744,63 @@ func Test_AzureBlob_BackslashKey(t *testing.T) {
 	// The forward-slash key is still stored.
 	require.NoError(t, store.Set("docs/intro", []byte("doe"), 0))
 	require.EqualValues(t, 1, requests.Load())
+}
+
+// A burst of calls must not close the connections it opened, or the next one dials them anew.
+func Test_AzureBlob_Concurrency_ReusesConnections(t *testing.T) {
+	const (
+		callers = 64
+		bursts  = 10
+	)
+
+	// A stand-in for the blob service that answers a burst of gets only once all of it has arrived.
+	var (
+		accepted atomic.Int64
+		arrived  sync.WaitGroup
+	)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// the container New creates
+		if r.URL.Query().Get("restype") == "container" {
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+
+		arrived.Done()
+		arrived.Wait()
+		_, _ = io.WriteString(w, "doe")
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			accepted.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	store := New(Config{
+		Account:     fakeAccount,
+		Container:   "fake",
+		Endpoint:    srv.URL + "/" + fakeAccount,
+		Credentials: Credentials{Account: fakeAccount, Key: fakeKey},
+	})
+	defer store.Close()
+
+	for range bursts {
+		arrived.Add(callers)
+
+		var wg sync.WaitGroup
+		for range callers {
+			wg.Go(func() {
+				result, err := store.Get("john")
+				assert.NoError(t, err)
+				assert.Equal(t, []byte("doe"), result)
+			})
+		}
+		wg.Wait()
+	}
+
+	// net/http may dial anew while a connection is on its way back into the pool, but not for every call of a burst.
+	require.LessOrEqual(t, accepted.Load(), int64(2*callers))
 }
 
 func Test_AzureBlob_RequestContext(t *testing.T) {

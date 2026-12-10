@@ -2,6 +2,7 @@ package azureblob
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -43,10 +44,47 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 	// Set the azure credentials
 	cred, err := azblob.NewSharedKeyCredential(cfg.Credentials.Account, cfg.Credentials.Key)
 	handleError(err)
-	client, err := azblob.NewClientWithSharedKeyCredential(cfg.Endpoint, cred, nil)
+	client, err := azblob.NewClientWithSharedKeyCredential(cfg.Endpoint, cred, &azblob.ClientOptions{
+		ClientOptions: azcore.ClientOptions{Transport: newHTTPClient()},
+	})
 	handleError(err)
 
 	return newStorage(ctx, client, cfg)
+}
+
+// maxConns is the most connections a storage opens to the service, as many as the AWS SDK opens to a host by default.
+const maxConns = 2048
+
+// newHTTPClient returns a client with the Azure SDK's default transport settings and an idle pool as large as the
+// connections it may open. The SDK keeps 10 idle connections to a host and opens as many as there are calls: all calls
+// of a storage go to one host, so every burst of concurrent calls would close all but 10 of the connections it opened
+// and the next burst dial them again, each closed connection holding its local port in TIME_WAIT until none is left to
+// dial from. Here at most maxConns are opened, further calls wait for a free one, and idle ones still close after the
+// idle timeout. The SDK's own default client cannot be reused for this: it is in an internal package.
+func newHTTPClient() *http.Client {
+	return &http.Client{Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          maxConns,
+		MaxIdleConnsPerHost:   maxConns,
+		MaxConnsPerHost:       maxConns,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		TLSClientConfig: &tls.Config{
+			MinVersion:    tls.VersionTLS12,
+			Renegotiation: tls.RenegotiateFreelyAsClient,
+		},
+		HTTP2: &http.HTTP2Config{
+			// as the SDK does: ping a connection idle for 10 seconds, close it if no answer comes within 5
+			SendPingTimeout: 10 * time.Second,
+			PingTimeout:     5 * time.Second,
+		},
+	}}
 }
 
 // NewFromConnection creates a new storage on an existing client, using context.Background()
