@@ -1,6 +1,7 @@
 package couchbase
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math"
@@ -22,7 +23,7 @@ type Storage struct {
 
 // transcoder is passed on every operation rather than left to the cluster: values here are raw bytes,
 // and gocb's default JSONTranscoder rejects them, so a cluster the caller configured would fail on Set.
-var transcoder = gocb.NewLegacyTranscoder()
+var transcoder gocb.Transcoder = gocb.NewLegacyTranscoder()
 
 func New(config ...Config) *Storage {
 	// Set default config
@@ -101,7 +102,9 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	if s.isClosed() {
 		return ErrClosed
 	}
-	if _, err := s.bucket.DefaultCollection().Upsert(key, val, &gocb.UpsertOptions{
+	// Copy the value: gocb queues the slice itself for the connection's writer and does not wait for it
+	// when ctx ends or the KV timeout fires, while Fiber's pooled buffers may be reused once Set returns.
+	if _, err := s.bucket.DefaultCollection().Upsert(key, bytes.Clone(val), &gocb.UpsertOptions{
 		Context:    ctx,
 		Expiry:     expiry(exp),
 		Transcoder: transcoder,

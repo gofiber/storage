@@ -454,6 +454,39 @@ func TestOperations_AfterClose_ReturnErrClosed(t *testing.T) {
 	require.ErrorIs(t, store.ResetWithContext(ctx), ErrClosed)
 }
 
+// recordingTranscoder keeps the slice gocb was handed for the last value it encoded.
+type recordingTranscoder struct {
+	gocb.Transcoder
+	value []byte
+}
+
+func (r *recordingTranscoder) Encode(value any) ([]byte, uint32, error) {
+	if b, ok := value.([]byte); ok {
+		r.value = b
+	}
+	return r.Transcoder.Encode(value)
+}
+
+func TestSetWithContext_DoesNotRetainCallersValue(t *testing.T) {
+	store := newUnreachableStore(t)
+
+	original := transcoder
+	t.Cleanup(func() { transcoder = original })
+	recorder := &recordingTranscoder{Transcoder: original}
+	transcoder = recorder
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	// The cluster is unreachable, so Set returns on the deadline while gocb still holds the request.
+	val := []byte("first")
+	require.Error(t, store.SetWithContext(ctx, "key", val, 0))
+
+	// The caller reuses its buffer, as Fiber does with pooled ones; what gocb holds must not follow.
+	copy(val, "other")
+	require.Equal(t, []byte("first"), recorder.value)
+}
+
 func TestClose_IsIdempotent(t *testing.T) {
 	store := newUnreachableStore(t)
 
