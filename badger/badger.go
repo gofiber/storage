@@ -42,6 +42,10 @@ type Storage struct {
 	// flushing is held exclusively while Badger refuses writes, in a flush or Reset's DropAll, so the storage's own
 	// writes wait.
 	flushing sync.RWMutex
+	// inUse is held by each Get, Set and Delete from before its closed check and exclusively by Close: Badger panics
+	// when closed under a running transaction. It is apart from flushing so that reads do not wait for a flush.
+	// The locks are taken in the order collecting, inUse, flushing.
+	inUse sync.RWMutex
 	// collecting keeps Reset's DropAll apart from Flatten and value-log rewrites, which it breaks, without stopping writes.
 	collecting sync.Mutex
 }
@@ -121,6 +125,8 @@ func newStorage(db *badger.DB, ownsDB bool, cfg Config) *Storage {
 
 // Get value by key
 func (s *Storage) Get(key string) ([]byte, error) {
+	s.inUse.RLock()
+	defer s.inUse.RUnlock()
 	if s.isClosed() {
 		return nil, ErrClosed
 	}
@@ -160,6 +166,8 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 
 // Set key with value
 func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
+	s.inUse.RLock()
+	defer s.inUse.RUnlock()
 	if s.isClosed() {
 		return ErrClosed
 	}
@@ -201,6 +209,8 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 
 // Delete key by key
 func (s *Storage) Delete(key string) error {
+	s.inUse.RLock()
+	defer s.inUse.RUnlock()
 	if s.isClosed() {
 		return ErrClosed
 	}
@@ -250,6 +260,7 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 }
 
 // Close the database once unless it came from NewFromConnection, waiting for the collector: RunValueLogGC and Flatten take no context, so a running step completes first.
+// A Get, Set or Delete already running completes as well; one that starts later returns ErrClosed.
 // Safe to call more than once; a failed close is reported once.
 func (s *Storage) Close() error {
 	s.stopOnce.Do(func() {
@@ -260,6 +271,11 @@ func (s *Storage) Close() error {
 	// A Reset holding the lock finishes its DropAll before the latch.
 	s.collecting.Lock()
 	defer s.collecting.Unlock()
+
+	// A Get, Set or Delete past the latch finishes before the database goes; later ones see the latch. Taken after
+	// collecting, which no operation holding inUse waits for.
+	s.inUse.Lock()
+	defer s.inUse.Unlock()
 
 	// Idempotent: only the first Close tears anything down.
 	if !s.closed.CompareAndSwap(false, true) {

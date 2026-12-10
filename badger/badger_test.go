@@ -725,6 +725,59 @@ func Test_Badger_Close_Waits_For_Reset(t *testing.T) {
 	require.True(t, store.isClosed())
 }
 
+func Test_Badger_Close_Waits_For_Operations(t *testing.T) {
+	store := newTestStore(t)
+
+	// Held as by a Get, Set or Delete inside its transaction.
+	store.inUse.RLock()
+	closeErr := make(chan error, 1)
+	go func() { closeErr <- store.Close() }()
+	time.Sleep(50 * time.Millisecond)
+	require.False(t, store.isClosed(), "Close latched during an operation")
+	store.inUse.RUnlock()
+
+	require.NoError(t, <-closeErr)
+	require.True(t, store.isClosed())
+	require.ErrorIs(t, store.Set("key", []byte("value"), 0), ErrClosed)
+}
+
+func Test_Badger_Close_During_Operations(t *testing.T) {
+	for range 20 {
+		dir := t.TempDir()
+		store := New(Config{Database: dir, BadgerOptions: testOptions(dir), GCInterval: time.Hour})
+
+		// Badger panics when closed under a transaction, which would take the test binary down.
+		errs := make(chan error, 8)
+		for i := range 8 {
+			go func() {
+				key := fmt.Sprintf("key%d", i)
+				for {
+					if _, err := store.Get(key); err != nil {
+						errs <- err
+						return
+					}
+					if err := store.Set(key, []byte("value"), time.Minute); err != nil {
+						errs <- err
+						return
+					}
+					if i == 0 {
+						if err := store.Delete(key); err != nil {
+							errs <- err
+							return
+						}
+					}
+				}
+			}()
+		}
+		time.Sleep(5 * time.Millisecond)
+
+		require.NoError(t, store.Close())
+		for range 8 {
+			require.ErrorIs(t, <-errs, ErrClosed)
+		}
+	}
+}
+
 func Test_Badger_Garbage_Collector_Flush_Keeps_Writes_Working(t *testing.T) {
 	dir := t.TempDir()
 
