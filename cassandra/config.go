@@ -21,7 +21,8 @@ type Config struct {
 	// Consistency is the Cassandra consistency level.
 	Consistency gocql.Consistency
 	// Optional. PoolConfig.HostSelectionPolicy = gocql.TokenAwareHostPolicy(gocql.RoundRobinHostPolicy())
-	// PoolConfig is the Cassandra connection pool configuration.
+	// PoolConfig is the Cassandra connection pool configuration. gocql does not support one
+	// HostSelectionPolicy in several sessions, so give each storage a policy of its own.
 	PoolConfig *gocql.PoolConfig
 	// Optional. Default is false
 	// SslOpts is the SSL options for the Cassandra cluster.
@@ -43,6 +44,10 @@ type Config struct {
 	ConnectTimeout time.Duration
 }
 
+// defaultHostSelectionPolicy is the policy of ConfigDefault.PoolConfig. It only marks the default:
+// New gives every storage a fresh policy of the same kind, as gocql cannot share one between sessions.
+var defaultHostSelectionPolicy = gocql.TokenAwareHostPolicy(gocql.RoundRobinHostPolicy())
+
 // ConfigDefault is the default config
 var ConfigDefault = Config{
 	Hosts:          []string{"localhost:9042"},
@@ -55,7 +60,7 @@ var ConfigDefault = Config{
 	ConnectTimeout: 5 * time.Second,
 	SslOpts:        nil,
 	PoolConfig: &gocql.PoolConfig{
-		HostSelectionPolicy: gocql.TokenAwareHostPolicy(gocql.RoundRobinHostPolicy()),
+		HostSelectionPolicy: defaultHostSelectionPolicy,
 	},
 }
 

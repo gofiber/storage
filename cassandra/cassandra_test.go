@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -526,6 +527,17 @@ func closedListenerAddr(t testing.TB) string {
 	return addr
 }
 
+// countingHostPolicy counts the statements a session asks it to route, which shows whose policy is in use.
+type countingHostPolicy struct {
+	gocql.HostSelectionPolicy
+	picks atomic.Int64
+}
+
+func (p *countingHostPolicy) Pick(qry gocql.ExecutableQuery) gocql.NextHost {
+	p.picks.Add(1)
+	return p.HostSelectionPolicy.Pick(qry)
+}
+
 func Test_validateIdentifier(t *testing.T) {
 	t.Parallel()
 
@@ -607,6 +619,30 @@ func Test_configDefault(t *testing.T) {
 
 	t.Run("negative expiration is disabled", func(t *testing.T) {
 		require.Zero(t, configDefault(Config{Expiration: -time.Second}).Expiration)
+	})
+}
+
+func Test_poolConfig(t *testing.T) {
+	t.Parallel()
+
+	t.Run("configured policy is used", func(t *testing.T) {
+		policy := gocql.DCAwareRoundRobinPolicy("dc1")
+		got := poolConfig(configDefault(Config{PoolConfig: &gocql.PoolConfig{HostSelectionPolicy: policy}}))
+		require.Same(t, policy, got.HostSelectionPolicy)
+	})
+
+	t.Run("default policy is not shared between storages", func(t *testing.T) {
+		// gocql panics when a token aware policy is initialised by a second session.
+		fromCopy := ConfigDefault
+		pool := *ConfigDefault.PoolConfig
+		for _, cfg := range []Config{
+			configDefault(), configDefault(Config{}), fromCopy, {PoolConfig: &pool}, {PoolConfig: &gocql.PoolConfig{}}, {},
+		} {
+			first, second := poolConfig(cfg), poolConfig(cfg)
+			require.NotNil(t, first.HostSelectionPolicy)
+			require.NotSame(t, ConfigDefault.PoolConfig.HostSelectionPolicy, first.HostSelectionPolicy)
+			require.NotSame(t, first.HostSelectionPolicy, second.HostSelectionPolicy)
+		}
 	})
 }
 
@@ -725,11 +761,30 @@ func Test_Cassandra_Lifecycle(t *testing.T) {
 		t.Helper()
 		cluster := *base.cluster
 		cluster.Keyspace = keyspace
+		// base's host selection policy belongs to base's session; gocql cannot share it with another.
+		cluster.PoolConfig = poolConfig(Config{})
 		session, err := cluster.CreateSession()
 		require.NoError(t, err)
 		t.Cleanup(session.Close)
 		return session
 	}
+
+	t.Run("New routes statements with the configured PoolConfig", func(t *testing.T) {
+		policy := &countingHostPolicy{HostSelectionPolicy: gocql.RoundRobinHostPolicy()}
+		store := newStore(t, Config{
+			Keyspace:   base.keyspace,
+			Table:      "life_pool_config",
+			PoolConfig: &gocql.PoolConfig{HostSelectionPolicy: policy},
+		})
+
+		before := policy.picks.Load()
+		require.NoError(t, store.Set("k", []byte("v"), 0))
+		val, err := store.Get("k")
+		require.NoError(t, err)
+		require.Equal(t, []byte("v"), val)
+		require.NoError(t, store.Delete("k"))
+		require.GreaterOrEqual(t, policy.picks.Load()-before, int64(3))
+	})
 
 	t.Run("expiration", func(t *testing.T) {
 		store := newStore(t, Config{Keyspace: base.keyspace, Table: "life_expiry"})

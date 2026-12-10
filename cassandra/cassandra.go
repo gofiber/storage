@@ -103,6 +103,7 @@ func New(cnfg Config) (*Storage, error) {
 	cluster.Consistency = cfg.Consistency
 	cluster.ConnectTimeout = cfg.ConnectTimeout
 	cluster.RetryPolicy = &gocql.SimpleRetryPolicy{NumRetries: cfg.MaxRetries}
+	cluster.PoolConfig = poolConfig(cfg)
 
 	// Create storage instance
 	storage := &Storage{
@@ -118,6 +119,20 @@ func New(cnfg Config) (*Storage, error) {
 	}
 
 	return storage, nil
+}
+
+// poolConfig returns the pool configuration for the session New opens. gocql does not support one host
+// selection policy in several sessions, so the default policy is built afresh for each storage rather
+// than taken from ConfigDefault; a policy the caller configured is used as given.
+func poolConfig(cfg Config) gocql.PoolConfig {
+	var pool gocql.PoolConfig
+	if cfg.PoolConfig != nil {
+		pool = *cfg.PoolConfig
+	}
+	if pool.HostSelectionPolicy == nil || pool.HostSelectionPolicy == defaultHostSelectionPolicy {
+		pool.HostSelectionPolicy = gocql.TokenAwareHostPolicy(gocql.RoundRobinHostPolicy())
+	}
+	return pool
 }
 
 // NewFromConnection creates a Cassandra storage on an existing session, which stays the caller's to close.
@@ -158,7 +173,8 @@ func NewFromConnection(session *gocql.Session, cnfg Config) (*Storage, error) {
 
 // createOrVerifyKeySpace ensures the keyspace and table exist with proper keyspace
 func (s *Storage) createOrVerifyKeySpace(reset bool) error {
-	// Clone the original cluster config and set system keyspace
+	// Clone the original cluster config and set system keyspace. The clone gets a host selection
+	// policy of its own, as gocql cannot share the cluster's with a second session.
 	systemCluster := *s.cluster
 	systemCluster.Keyspace = "system"
 	systemCluster.PoolConfig = gocql.PoolConfig{
