@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
@@ -60,6 +62,7 @@ func New(config ...Config) *Storage {
 
 	// reference: https://docs.aws.amazon.com/sdk-for-go/v2/developer-guide/configure-endpoints.html#with-both
 	sess := s3.NewFromConfig(awscfg, func(o *s3.Options) {
+		o.HTTPClient = keepConnections(o.HTTPClient)
 		o.BaseEndpoint = aws.String(cfg.Endpoint)
 		o.EndpointResolverV2 = &resolverV2{}
 		o.UsePathStyle = true
@@ -262,6 +265,26 @@ func (s *Storage) requestContext() (context.Context, context.CancelFunc) {
 		return context.WithTimeout(context.Background(), s.requestTimeout)
 	}
 	return context.Background(), func() {}
+}
+
+// keepConnections raises the idle pool of the SDK's HTTP client to the number of connections it may open. By default
+// the SDK opens up to 2048 connections to a host but keeps only 10 of them idle. All calls of a storage go to one host,
+// so every burst of concurrent calls would close the rest and the next burst dial them again, each closed connection
+// holding its local port in TIME_WAIT until none is left to dial from. Idle connections still close after the
+// transport's idle timeout.
+func keepConnections(client s3.HTTPClient) s3.HTTPClient {
+	buildable, ok := client.(*awshttp.BuildableClient)
+	if !ok {
+		return client
+	}
+
+	return buildable.WithTransportOptions(func(tr *http.Transport) {
+		tr.MaxIdleConnsPerHost = max(tr.MaxIdleConnsPerHost, tr.MaxConnsPerHost)
+		// zero is no limit on the idle connections of all hosts together
+		if tr.MaxIdleConns != 0 {
+			tr.MaxIdleConns = max(tr.MaxIdleConns, tr.MaxIdleConnsPerHost)
+		}
+	})
 }
 
 func returnAWSConfig(cfg Config) (aws.Config, error) {

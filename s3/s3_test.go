@@ -2,9 +2,16 @@ package s3
 
 import (
 	"context"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -310,4 +317,59 @@ func Test_S3_NewFromConnection_Nil(t *testing.T) {
 	require.Panics(t, func() {
 		NewFromConnection(nil)
 	})
+}
+
+// A burst of calls must not close the connections it opened, or the next one dials them anew.
+func Test_S3_Concurrency_ReusesConnections(t *testing.T) {
+	const (
+		callers = 64
+		bursts  = 10
+	)
+
+	// A stand-in for S3 that answers a burst only once all of it has arrived; counting the connections needs no container.
+	var (
+		accepted atomic.Int64
+		arrived  sync.WaitGroup
+	)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrived.Done()
+		arrived.Wait()
+		_, _ = io.WriteString(w, "doe")
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			accepted.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	testStore := New(Config{
+		Bucket:   bucket,
+		Endpoint: srv.URL,
+		Region:   "us-east-1",
+		Credentials: Credentials{
+			AccessKey:       minioUser,
+			SecretAccessKey: minioPass,
+		},
+		MaxAttempts: 1,
+	})
+	defer testStore.Close()
+
+	for range bursts {
+		arrived.Add(callers)
+
+		var wg sync.WaitGroup
+		for range callers {
+			wg.Go(func() {
+				result, err := testStore.Get("john")
+				assert.NoError(t, err)
+				assert.Equal(t, []byte("doe"), result)
+			})
+		}
+		wg.Wait()
+	}
+
+	// net/http may dial anew while a connection is on its way back into the pool, but not for every call of a burst.
+	require.LessOrEqual(t, accepted.Load(), int64(2*callers))
 }
