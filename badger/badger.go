@@ -172,8 +172,10 @@ func (s *Storage) Get(key string) ([]byte, error) {
 		// TODO: Benchmark if it's faster to copy + close tx,
 		// or to keep the tx open until unmarshalling is done.
 		data, err = item.ValueCopy(nil)
-		// Badger only logs a failed value-log read, returning no value and no error.
-		unread = err == nil && len(data) == 0 && item.ValueSize() > 0
+		// Badger only logs a failed value-log read, returning no value and no error. An entry holds more than
+		// its key when it has a value: inline, its bytes; in the value log, the pointer's whole record.
+		// ValueSize would not do, as it guesses the record's header and puts a one-byte value at zero or below.
+		unread = err == nil && len(data) == 0 && item.EstimatedSize() > item.KeySize()
 		return err
 	}
 	err := s.db.View(view)

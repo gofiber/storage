@@ -1046,6 +1046,12 @@ func Test_Badger_Garbage_Collector_Flush_Keeps_Writes_Working(t *testing.T) {
 // that has looked its key up finds once a rewrite or a DropAll has deleted the file.
 func newLostValueStore(t *testing.T, opts func(badger.Options) badger.Options) *Storage {
 	t.Helper()
+	return newLostValueStoreOf(t, 64<<10, opts)
+}
+
+// newLostValueStoreOf is newLostValueStore with a "lost" value of the given size.
+func newLostValueStoreOf(t *testing.T, size int, opts func(badger.Options) badger.Options) *Storage {
+	t.Helper()
 
 	dir := t.TempDir()
 	cfg := Config{
@@ -1056,7 +1062,7 @@ func newLostValueStore(t *testing.T, opts func(badger.Options) badger.Options) *
 
 	// More than a value-log file's worth, so the first file is no longer the one Badger writes to.
 	store := New(cfg)
-	require.NoError(t, store.Set("lost", make([]byte, 64<<10), 0))
+	require.NoError(t, store.Set("lost", bytes.Repeat([]byte("v"), size), 0))
 	for i := range 20 {
 		require.NoError(t, store.Set(fmt.Sprintf("key%d", i), make([]byte, 64<<10), 0))
 	}
@@ -1080,6 +1086,28 @@ func Test_Badger_Get_Unreadable_Value(t *testing.T) {
 	result, err = store.Get("key19")
 	require.NoError(t, err)
 	require.Len(t, result, 64<<10)
+}
+
+func Test_Badger_Get_Unreadable_Small_Value(t *testing.T) {
+	// ValueSize only estimates the header of a value-log entry, and puts a one-byte value at zero or below.
+	store := newLostValueStoreOf(t, 1, func(opts badger.Options) badger.Options { return opts.WithValueThreshold(1) })
+
+	result, err := store.Get("lost")
+	require.ErrorIs(t, err, ErrValueUnreadable)
+	require.Nil(t, result)
+}
+
+func Test_Badger_Get_Empty_Value_Is_Not_Unreadable(t *testing.T) {
+	// Set ignores empty values, but Conn() can write one: it is held inline, and read back as empty.
+	store := New(Config{Database: t.TempDir()})
+	defer store.Close() //nolint:errcheck // best effort cleanup
+	require.NoError(t, store.Conn().Update(func(txn *badger.Txn) error {
+		return txn.Set([]byte("empty"), nil)
+	}))
+
+	result, err := store.Get("empty")
+	require.NoError(t, err)
+	require.Empty(t, result)
 }
 
 func Test_Badger_Get_Retries_A_Moved_Value(t *testing.T) {
