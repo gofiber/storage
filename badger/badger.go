@@ -349,18 +349,52 @@ func (s *Storage) collect() {
 		s.vlogWritten.Load() < s.vlogFileSize {
 		return
 	}
-	if s.flush() != nil || s.stopping() {
+	// Compactions keep every entry newer than an open transaction, so until this one is discarded the deletions of
+	// the flushes below, and any written meanwhile, stay in place whatever level they are compacted into.
+	pin := s.db.NewTransaction(false)
+	err := s.flush()
+	if err != nil || s.stopping() {
+		pin.Discard()
 		return
 	}
 	// Badger drops an expired entry, and counts its value-log space, only in a compaction into the last level.
-	s.collecting.Lock()
-	err := s.db.Flatten(1)
-	s.collecting.Unlock()
+	err = s.flatten()
+	if err == nil && s.stranded() {
+		// With the last level empty Badger compacts level 0 straight into it, dropping deletions and expired
+		// entries as obsolete while the values they hide sit on the level Flatten stopped at. A second flush
+		// puts its pinned deletions there, so Flatten goes on, and Close waits rather than leave the levels so.
+		if err = s.flush(); err == nil {
+			err = s.flatten()
+		}
+	}
+	pin.Discard()
 	if err != nil {
 		// Retried at the next collection instead of after another file's worth of large values.
 		s.vlogWritten.Add(s.vlogFileSize)
 	}
 	_ = s.runValueLogGC()
+}
+
+// flatten runs Flatten, which returns once a single level holds data, whichever level that is.
+func (s *Storage) flatten() error {
+	s.collecting.Lock()
+	defer s.collecting.Unlock()
+	return s.db.Flatten(1)
+}
+
+// stranded reports whether data is left on a level between level 0 and an empty last level.
+func (s *Storage) stranded() bool {
+	levels := s.db.Levels()
+	last := len(levels) - 1
+	if last < 0 || levels[last].NumTables > 0 {
+		return false
+	}
+	for i := 1; i < last; i++ {
+		if levels[i].NumTables > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // stopping reports whether Close is waiting for the collector.

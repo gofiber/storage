@@ -580,6 +580,58 @@ func Test_Badger_Garbage_Collector_Reclaims_Below_The_Base_Level(t *testing.T) {
 	require.Len(t, result, 200)
 }
 
+func Test_Badger_Garbage_Collector_Keeps_Deletions_When_The_Last_Level_Empties(t *testing.T) {
+	dir := t.TempDir()
+
+	store := New(Config{
+		Database:      dir,
+		BadgerOptions: testOptions(dir).WithBaseLevelSize(1 << 20).WithBaseTableSize(64 << 10),
+		GCInterval:    time.Hour,
+	})
+	defer store.Close() //nolint:errcheck // best effort cleanup
+
+	cache := func(from, to int, exp time.Duration) {
+		for i := from; i < to; i++ {
+			page := make([]byte, 200)
+			_, _ = rand.Read(page) // incompressible, so the level outgrows BaseLevelSize
+			require.NoError(t, store.Set(fmt.Sprintf("page%04d", i), page, exp))
+		}
+	}
+	collect := func() {
+		store.vlogWritten.Store(store.vlogFileSize) // as after a value-log file's worth of large values
+		store.collect()
+	}
+
+	// Beyond BaseLevelSize on the last level, so the next flush compacts into the level above it.
+	cache(1000, 7000, time.Minute)
+	collect()
+	levels := store.db.Levels()
+	require.False(t, levels[len(levels)-1].IsBaseLevel, "the LSM must span more than one level")
+
+	// Several tables above the last level, which replace every page below; those in the middle of the key space
+	// go down first and empty it once everything has expired, before the tables at either end, one holding the
+	// session, have moved.
+	cache(0, 8000, time.Second)
+	require.NoError(t, store.Set("session", []byte("user"), 0))
+	require.Eventually(t, func() bool {
+		first, err1 := store.Get("page0000")
+		second, err2 := store.Get("page7999")
+		return err1 == nil && err2 == nil && first == nil && second == nil
+	}, 6*time.Second, 50*time.Millisecond)
+	collect()
+	levels = store.db.Levels()
+	for _, level := range levels[:len(levels)-1] {
+		require.Zero(t, level.NumTables, "level %d is left above an empty last level", level.Level)
+	}
+
+	// Compacted past a level still holding the session, the deletion would be dropped and the session return.
+	require.NoError(t, store.Delete("session"))
+	collect()
+	result, err := store.Get("session")
+	require.NoError(t, err)
+	require.Nil(t, result, "a deleted key came back")
+}
+
 func Test_Badger_Garbage_Collector_Does_Not_Flush_A_Fresh_Store(t *testing.T) {
 	dir := t.TempDir()
 
