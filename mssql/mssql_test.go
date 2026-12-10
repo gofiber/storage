@@ -823,3 +823,19 @@ func Test_MSSQL_Close_OwnedHandle(t *testing.T) {
 	require.ErrorContains(t, db.Ping(), "closed")
 	require.NoError(t, store.Close())
 }
+
+func Test_MSSQL_Expiry_Index_Per_Table(t *testing.T) {
+	// The shared testStore's table owns an index named e, which used to keep every other table of the database from getting its own.
+	admin := adminDB(t)
+	t.Cleanup(func() { _, _ = admin.Exec("DROP TABLE IF EXISTS fiber_second_table") })
+
+	// Opened twice: a restart must find the index instead of creating it again.
+	for i := 0; i < 2; i++ {
+		store := NewFromConnection(admin, Config{Table: "fiber_second_table", Reset: i == 0})
+		require.NoError(t, store.Close())
+
+		var n int
+		require.NoError(t, admin.QueryRow(`SELECT COUNT(*) FROM sys.indexes WHERE name = 'e' AND object_id = OBJECT_ID('fiber_second_table')`).Scan(&n))
+		require.Equal(t, 1, n)
+	}
+}

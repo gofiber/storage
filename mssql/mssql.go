@@ -47,7 +47,8 @@ var (
 					v  VARBINARY(MAX) NOT NULL,
 					e  BIGINT NOT NULL DEFAULT '0'
 		);`,
-		`IF NOT EXISTS(SELECT * FROM sys.indexes WHERE name = 'e')
+		// sys.indexes lists the indexes of every table in the database, so the lookup names the table.
+		`IF NOT EXISTS(SELECT * FROM sys.indexes WHERE name = 'e' AND object_id = OBJECT_ID('%s'))
 		CREATE INDEX e ON %s (e);`,
 	}
 	checkSchemaQuery = `SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS

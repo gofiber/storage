@@ -35,6 +35,8 @@ func (s *Storage) Conn() *sql.DB
 
 **Note:** A storage that creates its own pool opens at most 100 connections to the server and reuses each for up to a second; a call that finds all of them busy waits for one, or for its context to end. For other limits, pass your own `*sql.DB` to `NewFromConnection`.
 
+**Migration:** Earlier versions looked for the index on the expiration column by its name, `e`, in the whole database, so only the first table created in a database got it and the garbage collection of every other table scanned the whole table on each run. `New` and `NewFromConnection` now run `CREATE INDEX e ON <table> (e)` on a table that lacks the index, which keeps the stored entries but blocks writes to the table while the index is built. On a large table, run the statement yourself before upgrading.
+
 ### Installation
 MSSQL is tested on the 2 last [Go versions](https://golang.org/dl/) with support for modules. So make sure to initialize one first if you didn't do that yet:
 ```bash
