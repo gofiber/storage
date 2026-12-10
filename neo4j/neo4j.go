@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -69,7 +70,7 @@ func NewFromConnection(db neo4j.DriverWithContext, config ...Config) *Storage {
 
 // NewFromConnectionWithContext creates a new Neo4j storage on an existing driver, which stays the
 // caller's to close, using ctx for the initialization operations (connectivity check, optional reset,
-// and index creation).
+// and constraint creation).
 func NewFromConnectionWithContext(ctx context.Context, db neo4j.DriverWithContext, config ...Config) *Storage {
 	if db == nil {
 		panic("neo4j: nil driver")
@@ -85,7 +86,7 @@ func NewFromConnectionWithContext(ctx context.Context, db neo4j.DriverWithContex
 }
 
 // NewWithContext creates a new Neo4j storage, using ctx for the initialization
-// operations (connectivity check, optional reset, and index creation).
+// operations (connectivity check, optional reset, and constraint creation).
 func NewWithContext(ctx context.Context, config ...Config) *Storage {
 	// Set default config
 	cfg := configDefault(config...)
@@ -130,10 +131,11 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 		}
 	}
 
-	// create index on key
-	if _, err := neo4j.ExecuteQuery(ctx, db, fmt.Sprintf("CREATE INDEX neo4jstore_key_idx IF NOT EXISTS FOR (n:%s) ON (n.k)", cfg.Node), nil, neo4j.EagerResultTransformer); err != nil {
+	// A plain index would not do: only a uniqueness constraint makes the MERGE of Set lock the key, so
+	// that concurrent Sets of an absent key store one node. The constraint brings its own index.
+	if err := ensureUniqueKey(ctx, db, cfg.Node); err != nil {
 		closeOwned()
-		log.Panicf("Unable to create index on key: %v\n", err)
+		log.Panicf("Unable to create constraint on key: %v\n", err)
 	}
 
 	store := &Storage{
@@ -157,6 +159,45 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 	go store.gcTicker()
 
 	return store
+}
+
+// ensureUniqueKey creates the uniqueness constraint on the key of the node label.
+func ensureUniqueKey(ctx context.Context, db neo4j.DriverWithContext, node string) error {
+	// Unnamed: a fixed name would make IF NOT EXISTS skip the constraint of a storage with another Node.
+	create := fmt.Sprintf("CREATE CONSTRAINT IF NOT EXISTS FOR (n:%s) REQUIRE n.k IS UNIQUE", node)
+	_, err := neo4j.ExecuteQuery(ctx, db, create, nil, neo4j.EagerResultTransformer)
+	if err == nil {
+		return nil
+	}
+
+	// A database set up by an earlier version has a plain index on the key, which Neo4j refuses to put a
+	// constraint next to, and may hold a key as several nodes, which the constraint refuses. Only for these
+	// two refusals are both removed as far as possible, and the second attempt then reports whatever is still
+	// in the way; any other failure, a missing privilege for one, is returned before anything is dropped.
+	// The index is looked up by label: its fixed name may belong to a storage with another Node.
+	var neoErr *neo4j.Neo4jError
+	if !errors.As(err, &neoErr) || (neoErr.Code != "Neo.ClientError.Schema.IndexAlreadyExists" &&
+		neoErr.Code != "Neo.DatabaseError.Schema.ConstraintCreationFailed") {
+		return err
+	}
+	label := strings.ReplaceAll(strings.Trim(node, "`"), "``", "`")
+	if res, err := neo4j.ExecuteQuery(ctx, db,
+		"SHOW RANGE INDEXES YIELD name, entityType, labelsOrTypes, properties, owningConstraint "+
+			"WHERE entityType = 'NODE' AND labelsOrTypes = [$label] AND properties = ['k'] AND owningConstraint IS NULL "+
+			"RETURN name",
+		map[string]any{"label": label}, neo4j.EagerResultTransformer); err == nil {
+		for _, record := range res.Records {
+			name, _, _ := neo4j.GetRecordValue[string](record, "name")
+			drop := fmt.Sprintf("DROP INDEX `%s` IF EXISTS", strings.ReplaceAll(name, "`", "``"))
+			_, _ = neo4j.ExecuteQuery(ctx, db, drop, nil, neo4j.EagerResultTransformer)
+		}
+	}
+	dedupe := fmt.Sprintf("MATCH (n:%s) WHERE n.k IS NOT NULL WITH n.k AS k, collect(n) AS copies "+
+		"UNWIND tail(copies) AS copy DELETE copy FINISH", node)
+	_, _ = neo4j.ExecuteQuery(ctx, db, dedupe, nil, neo4j.EagerResultTransformer)
+
+	_, err = neo4j.ExecuteQuery(ctx, db, create, nil, neo4j.EagerResultTransformer)
+	return err
 }
 
 func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error) {

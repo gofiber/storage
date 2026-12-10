@@ -39,6 +39,8 @@ func (s *Storage) Conn() neo4j.DriverWithContext
 
 **Note:** Expirations are stored with a one-second granularity and rounded up, so an entry is never dropped before its expiration but may outlive it by up to a second.
 
+**Note:** A key is one node: `New` creates a property uniqueness constraint on `k` for the node label, which is what keeps concurrent `Set` calls for a new key from storing a node each. Earlier releases created a plain index (`neo4jstore_key_idx`) in its place. On a database they set up, the first `New` drops the plain index on the label's `k` and deletes the surplus copies of any key stored more than once before it creates the constraint, so the database user needs the privileges for these steps. Stop instances of an earlier release first: a copy they add in the meantime makes the constraint fail, and `New` panics with `Unable to create constraint on key`.
+
 ### Installation
 
 Neo4j is tested on the 2 last [Go versions](https://golang.org/dl/) with support for modules. So make sure to initialize one first if you didn't do that yet:
