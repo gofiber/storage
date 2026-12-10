@@ -1098,16 +1098,25 @@ func Test_Badger_Get_Unreadable_Small_Value(t *testing.T) {
 }
 
 func Test_Badger_Get_Empty_Value_Is_Not_Unreadable(t *testing.T) {
-	// Set ignores empty values, but Conn() can write one: it is held inline, and read back as empty.
-	store := New(Config{Database: t.TempDir()})
-	defer store.Close() //nolint:errcheck // best effort cleanup
-	require.NoError(t, store.Conn().Update(func(txn *badger.Txn) error {
-		return txn.Set([]byte("empty"), nil)
-	}))
+	// Set ignores empty values, but Conn() can write one: held inline, or with a ValueThreshold of zero in the value
+	// log, with an expiration or without. Either way it reads back as empty.
+	for _, threshold := range []int64{1 << 10, 0} {
+		dir := t.TempDir()
+		store := New(Config{Database: dir, BadgerOptions: testOptions(dir).WithValueThreshold(threshold)})
+		require.NoError(t, store.Conn().Update(func(txn *badger.Txn) error {
+			if err := txn.Set([]byte("empty"), nil); err != nil {
+				return err
+			}
+			return txn.SetEntry(badger.NewEntry([]byte("empty-expiring"), nil).WithTTL(time.Hour))
+		}))
 
-	result, err := store.Get("empty")
-	require.NoError(t, err)
-	require.Empty(t, result)
+		for _, key := range []string{"empty", "empty-expiring"} {
+			result, err := store.Get(key)
+			require.NoError(t, err, "threshold %d, %s", threshold, key)
+			require.Empty(t, result)
+		}
+		require.NoError(t, store.Close())
+	}
 }
 
 func Test_Badger_Get_Retries_A_Moved_Value(t *testing.T) {

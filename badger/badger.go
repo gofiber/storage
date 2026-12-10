@@ -2,7 +2,9 @@ package badger
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -150,6 +152,16 @@ func newStorage(db *badger.DB, ownsDB bool, cfg Config) *Storage {
 	return store
 }
 
+// emptyRecordSize returns the length of the value-log record of an empty value under item's key and expiration:
+// a header of meta and user meta and the varint lengths of key, value and expiration, the key with its 8-byte
+// timestamp, and a CRC32. A value of a byte or more makes the record longer.
+func emptyRecordSize(item *badger.Item) int64 {
+	var buf [binary.MaxVarintLen64]byte
+	klen := uint64(item.KeySize()) + 8
+	header := 2 + binary.PutUvarint(buf[:], klen) + binary.PutUvarint(buf[:], 0) + binary.PutUvarint(buf[:], item.ExpiresAt())
+	return int64(header) + int64(klen) + crc32.Size
+}
+
 // Get value by key
 func (s *Storage) Get(key string) ([]byte, error) {
 	s.inUse.RLock()
@@ -172,10 +184,11 @@ func (s *Storage) Get(key string) ([]byte, error) {
 		// TODO: Benchmark if it's faster to copy + close tx,
 		// or to keep the tx open until unmarshalling is done.
 		data, err = item.ValueCopy(nil)
-		// Badger only logs a failed value-log read, returning no value and no error. An entry holds more than
-		// its key when it has a value: inline, its bytes; in the value log, the pointer's whole record.
-		// ValueSize would not do, as it guesses the record's header and puts a one-byte value at zero or below.
-		unread = err == nil && len(data) == 0 && item.EstimatedSize() > item.KeySize()
+		// Badger only logs a failed value-log read, returning no value and no error. An entry is larger than
+		// the value-log record of an empty value only if it has a value: inline it counts its key and value,
+		// in the value log its whole record. ValueSize would not do, as it guesses the record's header and
+		// puts a value of a byte or so at zero or below.
+		unread = err == nil && len(data) == 0 && item.EstimatedSize() > emptyRecordSize(item)
 		return err
 	}
 	err := s.db.View(view)
