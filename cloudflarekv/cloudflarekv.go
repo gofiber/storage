@@ -107,6 +107,13 @@ func expirationTTL(exp time.Duration) int {
 	return int(math.Ceil(max(exp, minExpirationTTL).Seconds()))
 }
 
+// requestFailed logs and returns the error of a request made in op, without the request URL.
+func requestFailed(op string, err error) error {
+	err = withoutURL(err)
+	log.Printf("Error occur in %s: %v", op, err)
+	return err
+}
+
 // requestError replaces the text of a transport error and keeps the error itself in the chain.
 type requestError struct {
 	msg string
@@ -151,9 +158,7 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		if _, ok := errors.AsType[*cloudflare.NotFoundError](err); ok {
 			return nil, nil
 		}
-		err = withoutURL(err)
-		log.Printf("Error occur in GetWorkersKV: %v", err)
-		return nil, err
+		return nil, requestFailed("GetWorkersKV", err)
 	}
 
 	return resp, nil
@@ -188,9 +193,7 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	}
 
 	if err != nil {
-		err = withoutURL(err)
-		log.Printf("Error occur in Set: %v", err)
-		return err
+		return requestFailed("Set", err)
 	}
 
 	return nil
@@ -214,9 +217,7 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 	})
 
 	if err != nil {
-		err = withoutURL(err)
-		log.Printf("Error occur in DeleteWorkersKVEntry: %v", err)
-		return err
+		return requestFailed("DeleteWorkersKVEntry", err)
 	}
 
 	return nil
@@ -241,9 +242,7 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 		cancel()
 
 		if err != nil {
-			err = withoutURL(err)
-			log.Printf("Error occur in ListWorkersKVKeys: %v", err)
-			return err
+			return requestFailed("ListWorkersKVKeys", err)
 		}
 
 		keys = make([]string, 0, len(resp.Result))
@@ -262,9 +261,7 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 			cancel()
 
 			if err != nil {
-				err = withoutURL(err)
-				log.Printf("Error occur in DeleteWorker: %v", err)
-				return err
+				return requestFailed("DeleteWorker", err)
 			}
 		}
 
