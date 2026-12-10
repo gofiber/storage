@@ -1,6 +1,7 @@
 package pebble
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -841,6 +842,50 @@ func Test_Pebble_Expired(t *testing.T) {
 
 	// An undecodable value is left for Get to report rather than reclaimed.
 	require.False(t, expired([]byte("not json"), now))
+}
+
+// The collector holds the write-order lock exclusively while it deletes. Get and Delete only need the database
+// open, so they go on meanwhile; a Set waits, as the collector could otherwise drop the entry the Set refreshes.
+func Test_Pebble_Collector_Hold_Stalls_Only_Set(t *testing.T) {
+	store := newTempStore(t, pebble.NoSync)
+	require.NoError(t, store.Set("john", []byte("doe"), 0))
+
+	store.shared.mu.Lock() // as the collector does for a batch
+	locked := true
+	defer func() {
+		if locked {
+			store.shared.mu.Unlock()
+		}
+	}()
+
+	done := make(chan error, 2)
+	go func() {
+		result, err := store.Get("john")
+		if err == nil && !bytes.Equal(result, []byte("doe")) {
+			err = fmt.Errorf("Get returned %q", result)
+		}
+		done <- err
+	}()
+	go func() { done <- store.Delete("jane") }()
+	for range 2 {
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "a Get or Delete waited for the collector")
+		}
+	}
+
+	set := make(chan error, 1)
+	go func() { set <- store.Set("john", []byte("jane"), 0) }()
+	select {
+	case <-set:
+		require.FailNow(t, "a Set ran while the collector held the lock")
+	case <-time.After(100 * time.Millisecond):
+	}
+	locked = false
+	store.shared.mu.Unlock()
+	require.NoError(t, <-set)
 }
 
 func Test_Pebble_DeleteIfStillExpired_YieldsToReaders(t *testing.T) {
