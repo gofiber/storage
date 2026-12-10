@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -544,10 +546,38 @@ func Test_S3_LeadingSlash(t *testing.T) {
 	require.Equal(t, "value of john", string(result))
 }
 
+// Earlier versions used every key as its object's name, so a key such as "%2Fjohn" named the object that "/john"
+// maps to now. Such an object carries no marker, and Get does not read it for "/john".
+func Test_S3_Get_Ignores_Legacy_Object_Under_Encoded_Name(t *testing.T) {
+	testStore := newTestStore(t)
+	defer testStore.Close()
+
+	// What an earlier version wrote for Set("%2Fjohn", ...).
+	_, err := testStore.Conn().PutObject(context.Background(), &s3.PutObjectInput{
+		Bucket: aws.String(bucket), Key: aws.String("%2Fjohn"), Body: strings.NewReader("legacy"),
+	})
+	require.NoError(t, err)
+
+	result, err := testStore.Get("/john")
+	require.NoError(t, err)
+	require.Nil(t, result)
+
+	require.NoError(t, testStore.Set("/john", []byte("doe"), 0))
+	result, err = testStore.Get("/john")
+	require.NoError(t, err)
+	require.Equal(t, []byte("doe"), result)
+
+	require.NoError(t, testStore.SetWithChecksum("/jane", []byte("doe"), nil))
+	result, err = testStore.Get("/jane")
+	require.NoError(t, err)
+	require.Equal(t, []byte("doe"), result)
+}
+
 // The same against a stand-in that applies MinIO's rule, for every method that takes a key; it needs no container.
 func Test_S3_LeadingSlash_OwnObject(t *testing.T) {
 	var mu sync.Mutex
 	objects := make(map[string][]byte)
+	metadata := make(map[string]http.Header)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -575,10 +605,19 @@ func Test_S3_LeadingSlash_OwnObject(t *testing.T) {
 			_, _ = io.WriteString(w, "<DeleteResult></DeleteResult>")
 		case r.Method == http.MethodPut:
 			objects[name], _ = io.ReadAll(r.Body)
+			metadata[name] = http.Header{}
+			for header, values := range r.Header {
+				if strings.HasPrefix(header, "X-Amz-Meta-") {
+					metadata[name][header] = values
+				}
+			}
 		case r.Method == http.MethodDelete:
 			delete(objects, name)
 			w.WriteHeader(http.StatusNoContent)
 		case ok:
+			for header, values := range metadata[name] {
+				w.Header()[header] = values
+			}
 			_, _ = w.Write(val)
 		default:
 			w.WriteHeader(http.StatusNotFound)

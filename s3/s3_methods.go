@@ -76,9 +76,10 @@ func (s *Storage) SetWithChecksum(key string, val []byte, checksum map[types.Che
 	}
 
 	poi := s3.PutObjectInput{
-		Bucket: &s.bucket,
-		Key:    aws.String(objectName(key)),
-		Body:   bytes.NewReader(val),
+		Bucket:   &s.bucket,
+		Key:      aws.String(objectName(key)),
+		Body:     bytes.NewReader(val),
+		Metadata: objectMetadata(key, 0),
 	}
 
 	for alg, sum := range checksum {

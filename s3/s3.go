@@ -37,6 +37,26 @@ type Storage struct {
 // expMetadataKey is the user metadata (x-amz-meta-exp) that holds an entry's deadline in Unix seconds.
 const expMetadataKey = "exp"
 
+// encodedMetadataKey is the user metadata (x-amz-meta-encoded) that marks an object whose name objectName
+// encoded. Earlier versions used every key as its object's name, so a key such as "%2Fa" named the object that
+// "/a" maps to now; such an object has no marker, and Get does not read it for "/a".
+const encodedMetadataKey = "encoded"
+
+// objectMetadata returns the user metadata of the object that holds key, with its deadline if expireAt is set.
+func objectMetadata(key string, expireAt int64) map[string]string {
+	var metadata map[string]string
+	if expireAt != 0 {
+		metadata = map[string]string{expMetadataKey: strconv.FormatInt(expireAt, 10)}
+	}
+	if objectName(key) != key {
+		if metadata == nil {
+			metadata = make(map[string]string, 1)
+		}
+		metadata[encodedMetadataKey] = "1"
+	}
+	return metadata
+}
+
 // abortTimeout bounds the clean-up of a multipart upload whose context ended before the upload did.
 const abortTimeout = 5 * time.Second
 
@@ -135,7 +155,9 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 
 	// objects without a deadline, such as those written by older versions, never expire
 	exp, _ := strconv.ParseInt(out.Metadata[expMetadataKey], 10, 64)
-	if exp != 0 && exp <= time.Now().Unix() {
+	// an encoded name without the marker is an object an earlier version stored for another key
+	foreign := out.Metadata[encodedMetadataKey] == "" && objectName(key) != key
+	if foreign || (exp != 0 && exp <= time.Now().Unix()) {
 		// drain small bodies so the keep-alive connection is reused
 		_, _ = io.Copy(io.Discard, io.LimitReader(out.Body, 64<<10))
 		return nil, nil
@@ -162,19 +184,20 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 		return nil
 	}
 
-	input := &s3.PutObjectInput{
-		Bucket: &s.bucket,
-		Key:    aws.String(objectName(key)),
-		Body:   bytes.NewReader(val),
-	}
+	var expireAt int64
 	if exp > 0 {
 		// Round the one-second deadline up: truncating expires early, and a sub-second expiration would be stored as past.
 		deadline := time.Now().Add(exp)
-		expireAt := deadline.Unix()
+		expireAt = deadline.Unix()
 		if deadline.Nanosecond() != 0 {
 			expireAt++
 		}
-		input.Metadata = map[string]string{expMetadataKey: strconv.FormatInt(expireAt, 10)}
+	}
+	input := &s3.PutObjectInput{
+		Bucket:   &s.bucket,
+		Key:      aws.String(objectName(key)),
+		Body:     bytes.NewReader(val),
+		Metadata: objectMetadata(key, expireAt),
 	}
 
 	return s.upload(ctx, input)
