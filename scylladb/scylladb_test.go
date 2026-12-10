@@ -564,6 +564,75 @@ func Test_ScyllaDB_ConfigDefault(t *testing.T) {
 
 	// A session that is not bound to a keyspace leaves the default in place.
 	require.Equal(t, ConfigDefault.Keyspace, configDefault(Config{Session: &gocql.Session{}}).Keyspace)
+
+	// A borrowed session keeps its own level unless one is configured.
+	require.Empty(t, configDefault(Config{Session: &gocql.Session{}, Consistency: " "}).Consistency)
+	require.Equal(t, "QUORUM", configDefault(Config{Session: &gocql.Session{}, Consistency: "QUORUM"}).Consistency)
+}
+
+// levelRecorder records the consistency level of every statement a session is about to send.
+type levelRecorder struct {
+	gocql.HostSelectionPolicy
+	mu     sync.Mutex
+	levels []gocql.Consistency
+}
+
+func (r *levelRecorder) Pick(query gocql.ExecutableQuery) gocql.NextHost {
+	// The driver's internal queries may pick a host without a statement.
+	if query != nil {
+		r.mu.Lock()
+		r.levels = append(r.levels, query.GetConsistency())
+		r.mu.Unlock()
+	}
+	return r.HostSelectionPolicy.Pick(query)
+}
+
+// take returns the levels recorded since the last call.
+func (r *levelRecorder) take() []gocql.Consistency {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	levels := r.levels
+	r.levels = nil
+	return levels
+}
+
+func Test_ScyllaDB_NewFromConnection_Consistency(t *testing.T) {
+	host, port := sharedScylla(t)
+	recorder := &levelRecorder{HostSelectionPolicy: gocql.RoundRobinHostPolicy()}
+	cluster := gocql.NewCluster(host)
+	cluster.Port = port
+	cluster.DisableInitialHostLookup = true
+	cluster.Consistency = gocql.One
+	cluster.PoolConfig.HostSelectionPolicy = recorder
+	session, err := cluster.CreateSession()
+	require.NoError(t, err)
+	t.Cleanup(session.Close)
+
+	for _, tc := range []struct {
+		configured string
+		want       gocql.Consistency
+	}{
+		{configured: "QUORUM", want: gocql.Quorum},
+		// Without a configured level the session's own stays.
+		{configured: "", want: gocql.One},
+	} {
+		store := NewFromConnection(session, Config{Table: "consistency_table", Consistency: tc.configured})
+		recorder.take()
+
+		require.NoError(t, store.Set("john", []byte("doe"), 0))
+		require.Equal(t, []gocql.Consistency{tc.want}, recorder.take())
+
+		value, err := store.Get("john")
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), value)
+		require.Equal(t, []gocql.Consistency{tc.want}, recorder.take())
+
+		require.NoError(t, store.Delete("john"))
+		require.Equal(t, []gocql.Consistency{tc.want}, recorder.take())
+
+		require.NoError(t, store.Reset())
+		require.Equal(t, []gocql.Consistency{tc.want}, recorder.take())
+	}
 }
 
 func Test_ScyllaDB_New_Invalid_Names_Panic(t *testing.T) {

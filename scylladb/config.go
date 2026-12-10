@@ -43,9 +43,9 @@ type Config struct {
 	// Optional. Default is "fiber_storage"
 	Table string
 
-	// Level of the consistency
+	// Level of the consistency, also for the statements sent on Session
 	//
-	// Optional. Default is "LOCAL_ONE"
+	// Optional. Default is the level Session was opened with if it is set, "LOCAL_ONE" otherwise
 	Consistency string
 
 	// SslOpts configures TLS use.
@@ -117,7 +117,11 @@ func configDefault(config ...Config) Config {
 		}
 	}
 	if len(strings.TrimSpace(cfg.Consistency)) == 0 {
-		cfg.Consistency = ConfigDefault.Consistency
+		// A borrowed session keeps the level it was opened with unless one is asked for.
+		cfg.Consistency = ""
+		if cfg.Session == nil {
+			cfg.Consistency = ConfigDefault.Consistency
+		}
 	}
 	return cfg
 }

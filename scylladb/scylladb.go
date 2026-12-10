@@ -27,6 +27,9 @@ type Storage struct {
 	resetQuery  string
 
 	ownsSession bool
+
+	// consistency is the level of every data statement; nil leaves the level the session was opened with.
+	consistency *gocql.Consistency
 }
 
 var (
@@ -85,6 +88,7 @@ func NewFromConnection(session *gocql.Session, config ...Config) *Storage {
 func New(config ...Config) *Storage {
 	var err error
 	var session *gocql.Session
+	var consistency *gocql.Consistency
 
 	// Set default config
 	cfg := configDefault(config...)
@@ -134,6 +138,12 @@ func New(config ...Config) *Storage {
 	} else {
 		// Set session if provided
 		session = cfg.Session
+
+		// The session carries its owner's level, so a level configured here is set on each statement.
+		if cfg.Consistency != "" {
+			level := gocql.ParseConsistency(cfg.Consistency)
+			consistency = &level
+		}
 	}
 
 	// A caller-supplied session stays theirs to close, even when initialization fails.
@@ -162,6 +172,7 @@ func New(config ...Config) *Storage {
 	store := &Storage{
 		session:     session,
 		ownsSession: ownsSession,
+		consistency: consistency,
 		tableName:   cfg.Table,
 		selectQuery: fmt.Sprintf(selectQuery, cfg.Keyspace, cfg.Table),
 		insertQuery: fmt.Sprintf(insertQuery, cfg.Keyspace, cfg.Table),
@@ -211,13 +222,22 @@ func (s *Storage) checkSchema(keyspace string) {
 	}
 }
 
+// query builds a data statement at the configured consistency level.
+func (s *Storage) query(ctx context.Context, stmt string, values ...any) *gocql.Query {
+	q := s.session.Query(stmt, values...).WithContext(ctx)
+	if s.consistency != nil {
+		q.SetConsistency(*s.consistency)
+	}
+	return q
+}
+
 // GetWithContext retrieves a value by key with context
 func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error) {
 	if s.closed.Load() {
 		return nil, ErrClosed
 	}
 	var value []byte
-	if err := s.session.Query(s.selectQuery, key).WithContext(ctx).Scan(&value); err != nil {
+	if err := s.query(ctx, s.selectQuery, key).Scan(&value); err != nil {
 		if errors.Is(err, gocql.ErrNotFound) {
 			return nil, nil
 		}
@@ -253,7 +273,7 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, value []byte, 
 		}
 		expiration = int(min(secs, maxTTLSeconds))
 	}
-	return s.session.Query(s.insertQuery, key, value, expiration).WithContext(ctx).Exec()
+	return s.query(ctx, s.insertQuery, key, value, expiration).Exec()
 }
 
 // Set sets a value by key
@@ -266,7 +286,7 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 	if s.closed.Load() {
 		return ErrClosed
 	}
-	return s.session.Query(s.deleteQuery, key).WithContext(ctx).Exec()
+	return s.query(ctx, s.deleteQuery, key).Exec()
 }
 
 // Delete removes a value by key
@@ -279,7 +299,7 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 	if s.closed.Load() {
 		return ErrClosed
 	}
-	return s.session.Query(s.resetQuery).WithContext(ctx).Exec()
+	return s.query(ctx, s.resetQuery).Exec()
 }
 
 // Reset resets all values

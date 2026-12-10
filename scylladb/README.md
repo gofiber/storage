@@ -155,9 +155,9 @@ type Config struct {
     // Optional. Default is "fiber_storage"
     Table string
 
-    // Level of the consistency
+    // Level of the consistency, also for the statements sent on Session
     //
-    // Optional. Default is "LOCAL_ONE"
+    // Optional. Default is the level Session was opened with if it is set, "LOCAL_ONE" otherwise
     Consistency string
 
     // SslOpts configures TLS use.
@@ -199,6 +199,8 @@ var ConfigDefault = Config{
 If your application already holds a `*gocql.Session`, you can build the storage on it instead of creating a second one. This is the same as setting `Config.Session`.
 
 Without `Config.Keyspace` the storage uses the keyspace the session is bound to (`cluster.Keyspace`), and `fiber` only when the session has none. Earlier versions used `fiber` regardless of the session: set `Keyspace: "fiber"` to keep reading entries stored by them. The storage does not quote the keyspace name, so `New` panics for one with upper-case letters; a session bound to such a keyspace needs `Keyspace` set to a lower-case one.
+
+`Config.Consistency` applies to the reads and writes the storage sends on the session (`Get`, `Set`, `Delete` and `Reset`), whatever level the session was opened with. Without it they run at the session's own level. Earlier versions ignored `Consistency` here: remove it to keep the session's level.
 
 The session stays yours to close: `Close` on a storage built this way leaves it open, so the rest of your application keeps working. The storage itself is closed: any operation on it afterwards returns `ErrClosed`.
 
