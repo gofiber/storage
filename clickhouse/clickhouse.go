@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,6 +24,8 @@ type Storage struct {
 	session  driver.Conn
 	table    string
 	ownsConn bool
+	// Whether the table is a Distributed one, which Reset cannot truncate.
+	distributed bool
 
 	stopGC context.CancelFunc
 	gcDone sync.WaitGroup
@@ -101,8 +104,14 @@ func newStorage(ctx context.Context, conn driver.Conn, ownsConn bool, engine Cli
 		}
 	}
 
+	distributed, err := isDistributed(ctx, conn, configuration.Table, engine)
+	if err != nil {
+		closeOwned()
+		return nil, err
+	}
+
 	if configuration.Clean {
-		if err := conn.Exec(ctx, resetDataString, driver.Named("table", configuration.Table)); err != nil {
+		if err := conn.Exec(ctx, resetQuery(distributed), driver.Named("table", configuration.Table)); err != nil {
 			closeOwned()
 			return nil, err
 		}
@@ -115,10 +124,11 @@ func newStorage(ctx context.Context, conn driver.Conn, ownsConn bool, engine Cli
 
 	gcCtx, stopGC := context.WithCancel(context.Background())
 	store := &Storage{
-		session:  conn,
-		table:    configuration.Table,
-		ownsConn: ownsConn,
-		stopGC:   stopGC,
+		session:     conn,
+		table:       configuration.Table,
+		ownsConn:    ownsConn,
+		distributed: distributed,
+		stopGC:      stopGC,
 	}
 
 	gcInterval := configuration.GCInterval
@@ -237,11 +247,33 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 	if s.isClosed() {
 		return ErrClosed
 	}
-	return s.session.Exec(ctx, resetDataString, driver.Named("table", s.table))
+	return s.session.Exec(ctx, resetQuery(s.distributed), driver.Named("table", s.table))
 }
 
 func (s *Storage) Reset() error {
 	return s.ResetWithContext(context.Background())
+}
+
+// isDistributed reports whether the table's engine is Distributed. A table that already existed keeps its engine
+// whatever Config names, so the server is asked; the configured engine decides only when the server does not list
+// the table. Any other failure is returned: falling back then could bring back a TRUNCATE that ends no entry.
+func isDistributed(ctx context.Context, conn driver.Conn, table string, engine ClickhouseEngine) (bool, error) {
+	var actual string
+	if err := conn.QueryRow(ctx, tableEngineString, driver.Named("table", table)).Scan(&actual); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return false, fmt.Errorf("clickhouse: looking up the engine of table %s: %w", table, err)
+		}
+		actual = string(engine)
+	}
+	return strings.HasPrefix(actual, "Distributed"), nil
+}
+
+// resetQuery returns the statement that ends every entry: TRUNCATE, or tombstones where it would end none.
+func resetQuery(distributed bool) string {
+	if distributed {
+		return resetDistributedString
+	}
+	return resetDataString
 }
 
 // isClosed reports whether Close ran; a borrowed connection stays open, so the latch is the only signal.

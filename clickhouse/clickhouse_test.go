@@ -411,6 +411,67 @@ func Test_Delete_Distributed(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, value, key)
 	}
+
+	// Reset and Clean reach the local table too, also when Config does not name the table's engine.
+	for _, reset := range []func() error{
+		client.Reset,
+		func() error {
+			cfg.Engine, cfg.Clean = Memory, true
+			cleaned, err := New(cfg)
+			if err != nil {
+				return err
+			}
+			return cleaned.Close()
+		},
+	} {
+		require.NoError(t, client.Set("kept", []byte("somevalue"), time.Hour))
+		require.NoError(t, reset())
+		value, err := client.Get("kept")
+		require.NoError(t, err)
+		require.Nil(t, value)
+	}
+}
+
+// TRUNCATE on a Distributed table leaves its local tables alone, so Reset and Clean end every key with a tombstone.
+// The server's engine decides, since the table may predate the Config; the configured one only when it does not tell.
+func Test_Reset_Distributed(t *testing.T) {
+	distributed := ClickhouseEngine("Distributed(remote_shard, db, kv_local)")
+
+	tests := []struct {
+		name   string
+		row    stubRow
+		engine ClickhouseEngine
+		want   string
+	}{
+		{name: "server says Distributed", row: stubRow{engine: "Distributed"}, engine: Memory, want: resetDistributedString},
+		{name: "server says MergeTree", row: stubRow{engine: "MergeTree"}, engine: distributed, want: resetDataString},
+		{name: "server does not tell, Distributed configured", row: stubRow{scanErr: sql.ErrNoRows}, engine: distributed, want: resetDistributedString},
+		{name: "server does not tell, Memory configured", row: stubRow{scanErr: sql.ErrNoRows}, engine: Memory, want: resetDataString},
+	}
+
+	// Without the engine, Reset could end no entry, so a failed lookup fails New.
+	lookupErr := errors.New("system.tables refused")
+	_, err := newStorage(context.Background(), &stubConn{row: stubRow{scanErr: lookupErr}}, true, distributed, Config{Table: "t", GCInterval: -1})
+	require.ErrorIs(t, err, lookupErr)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var resets []string
+			conn := &stubConn{row: tt.row, exec: func(query string) error {
+				if query == resetDataString || query == resetDistributedString {
+					resets = append(resets, query)
+				}
+				return nil
+			}}
+
+			client, err := newStorage(context.Background(), conn, true, tt.engine, Config{Table: "t", Clean: true, GCInterval: -1})
+			require.NoError(t, err)
+			defer client.Close()
+			require.NoError(t, client.Reset())
+
+			require.Equal(t, []string{tt.want, tt.want}, resets)
+		})
+	}
 }
 
 func Test_ResetWithContext(t *testing.T) {
@@ -671,7 +732,12 @@ func (c *stubConn) Exec(_ context.Context, query string, _ ...any) error {
 
 func (c *stubConn) Ping(context.Context) error { return c.ping }
 
-func (c *stubConn) QueryRow(context.Context, string, ...any) chdriver.Row { return c.row }
+func (c *stubConn) QueryRow(context.Context, string, ...any) chdriver.Row {
+	if c.row == nil {
+		return stubRow{}
+	}
+	return c.row
+}
 
 func (c *stubConn) Close() error {
 	c.closed++
@@ -686,13 +752,20 @@ type stubRow struct {
 	scanErr error
 	result  schema
 	count   uint64
+	engine  string
 }
 
 func (stubRow) Err() error { return nil }
 
-// Scan serves the collector's count query.
+// Scan serves the collector's count query and the engine lookup, which fails with scanErr.
 func (r stubRow) Scan(dest ...any) error {
-	*dest[0].(*uint64) = r.count
+	switch d := dest[0].(type) {
+	case *uint64:
+		*d = r.count
+	case *string:
+		*d = r.engine
+		return r.scanErr
+	}
 	return nil
 }
 
