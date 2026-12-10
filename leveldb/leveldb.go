@@ -3,6 +3,7 @@ package leveldb
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -39,6 +40,15 @@ var ErrCorruptEnvelope = errors.New("leveldb: entry is missing its value")
 
 // ErrReadOnly is returned by every write attempted on a storage opened with Config.ReadOnly.
 var ErrReadOnly = errors.New("leveldb: storage is read-only")
+
+// maxRawKeyLen is the longest key stored as given. goleveldb copies whole keys into the index
+// of each table and reads that index on every lookup in the table's range, so keys of a
+// caller-chosen length grow the indexes past the block cache and slow every Get beside them.
+const maxRawKeyLen = 64
+
+// digestKeyPrefix marks a key stored under its SHA-256. The leading NUL keeps it clear of
+// the text keys this driver mostly holds.
+var digestKeyPrefix = []byte("\x00FS-sha256:")
 
 // envelopeKind describes how an entry read from the database is encoded.
 type envelopeKind int
@@ -242,7 +252,7 @@ func (s *Storage) Get(key string) ([]byte, error) {
 		return nil, nil
 	}
 
-	data, err := s.db.Get([]byte(key), nil)
+	data, err := s.db.Get(storedKey(key), nil)
 	if err != nil {
 		if errors.Is(err, leveldb.ErrNotFound) {
 			return nil, nil
@@ -309,7 +319,7 @@ func (s *Storage) Set(key string, value []byte, exp time.Duration) error {
 	s.shared.mu.RLock()
 	defer s.shared.mu.RUnlock()
 
-	return s.db.Put([]byte(key), encode(value, expireAt), nil)
+	return s.db.Put(storedKey(key), encode(value, expireAt), nil)
 }
 
 // SetWithContext sets key with value, aborting if ctx is already done.
@@ -336,7 +346,7 @@ func (s *Storage) Delete(key string) error {
 		return ErrReadOnly
 	}
 
-	return s.db.Delete([]byte(key), nil)
+	return s.db.Delete(storedKey(key), nil)
 }
 
 // DeleteWithContext deletes key by key, aborting if ctx is already done.
@@ -446,6 +456,20 @@ func (s *Storage) Close() error {
 // Return database client
 func (s *Storage) Conn() *leveldb.DB {
 	return s.db
+}
+
+// storedKey returns the key an entry is kept under: the key itself, or the marked digest of
+// one longer than maxRawKeyLen. A key that opens with the marker is digested as well, so it
+// cannot spell the digest of another.
+func storedKey(key string) []byte {
+	raw := []byte(key)
+	if len(raw) <= maxRawKeyLen && !bytes.HasPrefix(raw, digestKeyPrefix) {
+		return raw
+	}
+
+	sum := sha256.Sum256(raw)
+
+	return append(bytes.Clone(digestKeyPrefix), sum[:]...)
 }
 
 // encode frames value with its deadline: magic, version, deadline, payload.

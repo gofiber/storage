@@ -1420,3 +1420,83 @@ func Test_deleteIfStillExpired_YieldsToWriters(t *testing.T) {
 	// Under one hold of the lock for the whole batch, a Set waits for as long as the batch takes.
 	require.Less(t, longest, elapsed/2, "a Set waited %s of the %s the batch took", longest, elapsed)
 }
+
+func Test_LongKeys_AreStoredUnderDigest(t *testing.T) {
+	store := newTestStorage(t)
+
+	short := strings.Repeat("k", 64)
+	long := short + "k"
+	longer := long + "k"
+
+	require.NoError(t, store.Set(short, []byte("short"), 0))
+	require.NoError(t, store.Set(long, []byte("long"), 0))
+	require.NoError(t, store.Set(longer, []byte("longer"), time.Hour))
+
+	// A key within the bound is stored as given, as it always was.
+	_, err := store.Conn().Get([]byte(short), nil)
+	require.NoError(t, err)
+
+	// Nothing longer reaches the database, whose table indexes hold whole keys.
+	iter := store.Conn().NewIterator(nil, nil)
+	defer iter.Release()
+	var stored []string
+	for iter.Next() {
+		require.LessOrEqual(t, len(iter.Key()), len(short))
+		stored = append(stored, string(iter.Key()))
+	}
+	require.NoError(t, iter.Error())
+	require.Len(t, stored, 3)
+
+	for key, want := range map[string]string{short: "short", long: "long", longer: "longer"} {
+		value, err := store.Get(key)
+		require.NoError(t, err)
+		require.Equal(t, []byte(want), value)
+	}
+
+	// A digest is not a second name for the entry: asked for as a key, it misses, and
+	// setting or deleting it leaves the long key's entry alone.
+	for _, key := range stored {
+		if key == short {
+			continue
+		}
+		value, err := store.Get(key)
+		require.NoError(t, err)
+		require.Nil(t, value)
+
+		require.NoError(t, store.Set(key, []byte("forged"), 0))
+		require.NoError(t, store.Delete(key))
+	}
+	value, err := store.Get(long)
+	require.NoError(t, err)
+	require.Equal(t, []byte("long"), value)
+
+	require.NoError(t, store.Delete(long))
+	value, err = store.Get(long)
+	require.NoError(t, err)
+	require.Nil(t, value)
+	value, err = store.Get(longer)
+	require.NoError(t, err)
+	require.Equal(t, []byte("longer"), value)
+	require.Equal(t, 2, countKeys(t, store.Conn()))
+}
+
+func Test_LongKeys_ExpireAndAreCollected(t *testing.T) {
+	store := newTestStorage(t)
+
+	long := strings.Repeat("k", 4096)
+	require.NoError(t, store.Set(long, []byte("doe"), 50*time.Millisecond))
+	require.NoError(t, store.Set(long+"x", []byte("roe"), 0))
+
+	time.Sleep(100 * time.Millisecond)
+
+	value, err := store.Get(long)
+	require.NoError(t, err)
+	require.Nil(t, value)
+
+	store.collect()
+	require.Equal(t, 1, countKeys(t, store.Conn()))
+
+	value, err = store.Get(long + "x")
+	require.NoError(t, err)
+	require.Equal(t, []byte("roe"), value)
+}
