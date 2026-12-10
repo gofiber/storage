@@ -92,7 +92,6 @@ var (
 			EXEC(N'ALTER TABLE %s ADD DEFAULT 0x FOR k; ALTER TABLE %s ADD PRIMARY KEY (k);');
 		END
 		COMMIT;`
-	migrateErrMsg = "mssql: migrating table %s (see Migration in the README): %w"
 )
 
 // New creates a new storage
@@ -211,7 +210,7 @@ func newStorage(db *sql.DB, ownsDB bool, cfg Config) *Storage {
 	// Bring a table an earlier version created up to the current layout.
 	if err := migrateKeyColumn(db, cfg.Table); err != nil {
 		closeOwned()
-		panic(err)
+		panic(fmt.Errorf("mssql: migrating table %s (see Migration in the README): %w", cfg.Table, err))
 	}
 
 	// Create storage
@@ -384,29 +383,26 @@ func migrateKeyColumn(db *sql.DB, table string) error {
 		length int
 	)
 	if err := db.QueryRowContext(ctx, keyColumnQuery, table).Scan(&typ, &length); err != nil {
-		return fmt.Errorf(migrateErrMsg, table, err)
+		return err
 	}
 	if typ == "varbinary" && length >= maxKeyLen {
 		return nil
 	}
 	// A wider column, or a MAX one, could hold keys the conversion would cut off, merging them.
 	if length < 0 || length > maxKeyLen {
-		return fmt.Errorf(migrateErrMsg, table, fmt.Errorf("key column holds more than %d bytes", maxKeyLen))
+		return fmt.Errorf("key column holds more than %d bytes", maxKeyLen)
 	}
 
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return fmt.Errorf(migrateErrMsg, table, err)
+		return err
 	}
 	defer conn.Close() //nolint:errcheck // returns the connection to the pool
 	// Discarded instead of pooled, so the session settings of the migration never reach other statements.
 	defer conn.Raw(func(any) error { return driver.ErrBadConn }) //nolint:errcheck // the error is what discards it
 
-	if _, err := conn.ExecContext(ctx, strings.ReplaceAll(migrateKeyQuery, "%s", table)); err != nil {
-		return fmt.Errorf(migrateErrMsg, table, err)
-	}
-
-	return nil
+	_, err = conn.ExecContext(ctx, strings.ReplaceAll(migrateKeyQuery, "%s", table))
+	return err
 }
 
 // Return database client
