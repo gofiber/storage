@@ -805,3 +805,61 @@ func Test_SQLite3_Expiry_Index_Ignores_Partial(t *testing.T) {
 	require.NoError(t, store.Conn().QueryRow(`SELECT COUNT(*) FROM pragma_index_list('fiber_storage') WHERE name = 'idx_fiber_storage_e'`).Scan(&n))
 	require.Equal(t, 1, n)
 }
+
+func Test_SQLite3_WAL_Shared_Cache(t *testing.T) {
+	// Connections that share a cache lock tables among themselves even in WAL mode, so reads cannot stay outside the queue.
+	for name, open := range map[string]func(t *testing.T, dsn string) *Storage{
+		"New": func(_ *testing.T, dsn string) *Storage { return New(Config{Database: dsn}) },
+		"NewFromConnection": func(t *testing.T, dsn string) *Storage {
+			db, err := sql.Open("sqlite3", dsn)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+			return NewFromConnection(db)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := open(t, "file:"+filepath.Join(t.TempDir(), "fiber.sqlite3")+"?cache=shared&_journal_mode=WAL")
+			defer store.Close() //nolint:errcheck // best effort cleanup
+			require.True(t, store.walReads)
+			require.NoError(t, store.Set("john", []byte("doe"), 0))
+
+			const readers = 8
+			stop := make(chan struct{})
+			getErrs := make(chan error, readers)
+
+			var wg sync.WaitGroup
+			for range readers {
+				wg.Go(func() {
+					for {
+						select {
+						case <-stop:
+							return
+						default:
+						}
+						if val, err := store.Get("john"); err != nil || string(val) != "doe" {
+							getErrs <- fmt.Errorf("get john: %q, %w", val, err)
+							return
+						}
+					}
+				})
+			}
+
+			var setErr error
+			for range 2000 {
+				if setErr = store.Set("jane", []byte("doe"), 0); setErr != nil {
+					break
+				}
+			}
+			delErr := store.Delete("jane")
+			close(stop)
+			wg.Wait()
+			close(getErrs)
+
+			require.NoError(t, setErr)
+			require.NoError(t, delErr)
+			for err := range getErrs {
+				require.NoError(t, err)
+			}
+		})
+	}
+}

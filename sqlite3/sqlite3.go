@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
+	sqlite3driver "github.com/mattn/go-sqlite3"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -33,6 +33,11 @@ type Storage struct {
 	queue *semaphore.Weighted
 	// In WAL mode a read never waits for the writer, so Get skips the queue.
 	walReads bool
+	// Unless the connections share a cache (cache=shared): those lock tables among themselves in every journal
+	// mode. Only SQLITE_LOCKED_SHAREDCACHE tells, so the first one sets sharedCache and Get queues from then on.
+	// A Get outside the queue holds a unit of unqueued, so whoever takes all of it has waited for those under way.
+	unqueued    *semaphore.Weighted
+	sharedCache bool
 
 	sqlSelect string
 	sqlInsert string
@@ -160,6 +165,7 @@ func newStorage(db *sql.DB, ownsDB bool, cfg Config) *Storage {
 	store := &Storage{
 		queue:      semaphore.NewWeighted(writeWeight),
 		walReads:   journalMode == "wal",
+		unqueued:   semaphore.NewWeighted(writeWeight),
 		db:         db,
 		ownsDB:     ownsDB,
 		gcInterval: cfg.GCInterval,
@@ -191,14 +197,29 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		data       = []byte{}
 		exp  int64 = 0
 	)
-	if !s.walReads {
+	skipped, err := s.skipQueue(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !skipped {
 		if err := s.queue.Acquire(ctx, 1); err != nil {
 			return nil, err
 		}
 		// Released after Scan: the read lock on the file is held until the row is consumed.
 		defer s.queue.Release(1)
 	}
-	if err := s.db.QueryRowContext(ctx, s.sqlSelect, key).Scan(&data, &exp); err != nil {
+	err = s.db.QueryRowContext(ctx, s.sqlSelect, key).Scan(&data, &exp)
+	if skipped {
+		s.unqueued.Release(1)
+		if isSharedCacheLock(err) {
+			// A write holds the table: wait for it in the queue, as every later read will.
+			if err := s.queueReads(ctx); err != nil {
+				return nil, err
+			}
+			return s.GetWithContext(ctx, key)
+		}
+	}
+	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
@@ -278,7 +299,47 @@ func (s *Storage) write(ctx context.Context, query string, args ...any) error {
 	}
 	defer s.queue.Release(writeWeight)
 	_, err := s.db.ExecContext(ctx, query, args...)
+	if s.walReads && isSharedCacheLock(err) {
+		// A read outside the queue holds the table: run again once those are done, with the later ones queued behind.
+		if err := s.queueReads(ctx); err != nil {
+			return err
+		}
+		_, err = s.db.ExecContext(ctx, query, args...)
+	}
 	return err
+}
+
+// skipQueue reports whether a read may run outside the queue; if so, the caller holds a unit of unqueued
+// and releases it once the row is consumed.
+func (s *Storage) skipQueue(ctx context.Context) (bool, error) {
+	if !s.walReads {
+		return false, nil
+	}
+	if err := s.unqueued.Acquire(ctx, 1); err != nil {
+		return false, err
+	}
+	if s.sharedCache {
+		s.unqueued.Release(1)
+		return false, nil
+	}
+	return true, nil
+}
+
+// queueReads ends the skipping for good and returns once the reads that were outside the queue are done.
+func (s *Storage) queueReads(ctx context.Context) error {
+	if err := s.unqueued.Acquire(ctx, writeWeight); err != nil {
+		return err
+	}
+	s.sharedCache = true
+	s.unqueued.Release(writeWeight)
+	return nil
+}
+
+// isSharedCacheLock reports SQLITE_LOCKED_SHAREDCACHE, the conflict between connections that share a cache:
+// unlike SQLITE_BUSY it is returned at once, without the busy timeout.
+func isSharedCacheLock(err error) bool {
+	var sqliteErr sqlite3driver.Error
+	return errors.As(err, &sqliteErr) && sqliteErr.ExtendedCode == sqlite3driver.ErrLockedSharedCache
 }
 
 // Reset all entries, including unexpired ones
