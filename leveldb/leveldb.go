@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,7 +49,7 @@ const maxRawKeyLen = 64
 
 // digestKeyPrefix marks a key stored under its SHA-256. The leading NUL keeps it clear of
 // the text keys this driver mostly holds.
-var digestKeyPrefix = []byte("\x00FS-sha256:")
+const digestKeyPrefix = "\x00FS-sha256:"
 
 // envelopeKind describes how an entry read from the database is encoded.
 type envelopeKind int
@@ -252,7 +253,16 @@ func (s *Storage) Get(key string) ([]byte, error) {
 		return nil, nil
 	}
 
-	data, err := s.db.Get(storedKey(key), nil)
+	var (
+		data []byte
+		err  error
+	)
+	if isRawKey(key) {
+		// Converted in the call, which goleveldb does not keep, so the key is not copied.
+		data, err = s.db.Get([]byte(key), nil)
+	} else {
+		data, err = s.db.Get(digestKey(key), nil)
+	}
 	if err != nil {
 		if errors.Is(err, leveldb.ErrNotFound) {
 			return nil, nil
@@ -462,14 +472,23 @@ func (s *Storage) Conn() *leveldb.DB {
 // one longer than maxRawKeyLen. A key that opens with the marker is digested as well, so it
 // cannot spell the digest of another.
 func storedKey(key string) []byte {
-	raw := []byte(key)
-	if len(raw) <= maxRawKeyLen && !bytes.HasPrefix(raw, digestKeyPrefix) {
-		return raw
+	if isRawKey(key) {
+		return []byte(key)
 	}
+	return digestKey(key)
+}
 
-	sum := sha256.Sum256(raw)
+// isRawKey reports whether an entry is kept under key itself.
+func isRawKey(key string) bool {
+	return len(key) <= maxRawKeyLen && !strings.HasPrefix(key, digestKeyPrefix)
+}
 
-	return append(bytes.Clone(digestKeyPrefix), sum[:]...)
+// digestKey returns the marked digest of key, in one allocation.
+func digestKey(key string) []byte {
+	sum := sha256.Sum256([]byte(key))
+	stored := make([]byte, 0, len(digestKeyPrefix)+len(sum))
+	stored = append(stored, digestKeyPrefix...)
+	return append(stored, sum[:]...)
 }
 
 // encode frames value with its deadline: magic, version, deadline, payload.
