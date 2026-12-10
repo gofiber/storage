@@ -37,6 +37,8 @@ type Storage struct {
 	closed  atomic.Bool
 	// stopStatus ends the sign-in after a reconnect, on a client New opened.
 	stopStatus func()
+	// statusGen counts the client's status events, so that each one ends the sign-in retries of the one before.
+	statusGen atomic.Uint64
 }
 
 // model represents a key-value storage record used in SurrealDB.
@@ -80,7 +82,12 @@ const (
 const maxReconnectDelay = 10 * time.Second
 
 // callTimeout bounds an operation whose context has no deadline; it is the client's own limit for a response.
-const callTimeout = 30 * time.Second
+// A variable only so that tests can shorten it.
+var callTimeout = 30 * time.Second
+
+// signInRetryDelay is the first wait between attempts to sign in again after a reconnect; it doubles up to
+// maxReconnectDelay. A variable only so that tests can shorten it.
+var signInRetryDelay = 100 * time.Millisecond
 
 // withCallTimeout gives ctx a deadline if it has none: while the client reconnects, a request waits for as long as its context allows.
 func withCallTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -130,23 +137,48 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 		panic(err)
 	}
 
+	storage := newStorage(db, true, cfg)
 	// On a new connection the client restores the session with the token of this sign-in, and leaves it signed
 	// out once that token has expired, so every later call would be refused; it reports what it could not restore.
-	// The sign-in is repeated then, and calls made before it completes are refused.
-	stopStatus := db.OnStatus(func(ev surrealdb.StatusEvent) {
+	// The sign-in is repeated then, until it succeeds, and calls made before that are refused.
+	storage.stopStatus = db.OnStatus(func(ev surrealdb.StatusEvent) {
+		gen := storage.statusGen.Add(1)
 		if ev.Status != surrealdb.StatusConnected || ev.Err == nil {
 			return
 		}
-		ctx, cancel := withCallTimeout(context.Background())
-		defer cancel()
-		if err := signIn(ctx, db, authData, namespace, database); err != nil && !errors.Is(err, surrealdb.ErrClientClosed) {
-			log.Printf("surrealdb: signing in again after a reconnect failed: %v", err)
-		}
+		go storage.signInAgain(gen, func(ctx context.Context) error {
+			return signIn(ctx, db, authData, namespace, database)
+		})
 	})
-
-	storage := newStorage(db, true, cfg)
-	storage.stopStatus = stopStatus
 	return storage
+}
+
+// signInAgain signs in after a reconnect, and tries again with backoff while that fails: the client reports a
+// failed restore once, and stays connected without a session. It stops once an attempt succeeds, a later status
+// event supersedes gen, or the storage closes.
+func (s *Storage) signInAgain(gen uint64, signIn func(context.Context) error) {
+	delay := signInRetryDelay
+	for {
+		if s.isClosed() || s.statusGen.Load() != gen {
+			return
+		}
+		ctx, cancel := withCallTimeout(context.Background())
+		err := signIn(ctx)
+		cancel()
+		if err == nil || errors.Is(err, surrealdb.ErrClientClosed) {
+			return
+		}
+		log.Printf("surrealdb: signing in again after a reconnect failed: %v", err)
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-s.stopGC:
+			timer.Stop()
+			return
+		}
+		delay = min(2*delay, maxReconnectDelay)
+	}
 }
 
 // signIn signs in on db and selects the namespace and database.
@@ -300,7 +332,11 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 	}
 	// A page at a time, as the collector deletes, rather than one statement over the table, which SurrealDB refuses
 	// whenever a record in it is written meanwhile and which steady writes kept refused past every retry. Records
-	// written while it runs may stay, and a reader can see the table part way through.
+	// written while it runs may stay, and a reader can see the table part way through. Without a deadline of the
+	// caller's, the whole reset gets the one that bounded that single statement: while writes keep refilling the
+	// table, the pages would otherwise go on.
+	ctx, cancel := withCallTimeout(ctx)
+	defer cancel()
 	err := s.deletePages(ctx, allIDsQuery, deleteIDsQuery, nil, 0)
 	// SurrealDB 3 reports a table no write has created yet as missing, and there is nothing in it to clear.
 	if isTableNotFoundError(err, s.table) {
@@ -435,6 +471,10 @@ func (s *Storage) retryConflict(ctx context.Context, write func() error) error {
 			timer.Stop()
 			return err
 		}
+		// The timer can win the select against a context that ended meanwhile.
+		if ctx.Err() != nil {
+			return err
+		}
 		if s.isClosed() {
 			return ErrClosed
 		}
@@ -488,7 +528,7 @@ func (s *Storage) cleanupExpired(ctx context.Context) {
 
 // deletePages reads the IDs selectQuery lists a page at a time and deletes each page with deleteQuery, both with
 // vars bound, until a page is short, nothing of a page could be deleted, or maxPages pages are done, unless zero.
-// Each statement has a call timeout of its own, so the whole may take longer.
+// Without a deadline on ctx each statement gets a call timeout of its own, so the whole may take longer.
 func (s *Storage) deletePages(ctx context.Context, selectQuery, deleteQuery string, vars map[string]any, maxPages int) error {
 	for page := 0; maxPages == 0 || page < maxPages; page++ {
 		ids, err := s.pageIDs(ctx, selectQuery, vars)

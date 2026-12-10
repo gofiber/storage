@@ -966,6 +966,88 @@ func Test_Surrealdb_CleanupExpired_WhileExpiredRecordsAreWritten(t *testing.T) {
 	require.Zero(t, idle, "expired records left behind")
 }
 
+// Without a deadline of the caller's, the whole Reset gets the call timeout, as the one statement it replaced did:
+// a reset whose pages take longer stops with the deadline, and leaves what it did not reach.
+func Test_Surrealdb_Reset_Has_One_Deadline(t *testing.T) {
+	cfg := newTestConfig(t)
+	cfg.GCInterval = time.Hour
+	testStore := New(cfg)
+	defer testStore.Close()
+
+	_, err := surrealdbclient.Query[any](context.Background(), testStore.Conn(),
+		"FOR $i IN 0..50000 { CREATE type::table($table) CONTENT { key: <string> $i, body: <bytes> 'x', exp: 0 } RETURN NONE; };",
+		map[string]any{"table": testStore.table})
+	require.NoError(t, err)
+
+	// Each statement fits in this with room to spare, the fifty pages do not: they take about ten times as long.
+	restore := callTimeout
+	callTimeout = 150 * time.Millisecond
+	err = testStore.Reset()
+	callTimeout = restore
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	left, err := surrealdbclient.Query[[]map[string]any](context.Background(), testStore.Conn(),
+		"SELECT count() AS n FROM type::table($table) GROUP ALL", map[string]any{"table": testStore.table})
+	require.NoError(t, err)
+	require.NotEmpty(t, (*left)[0].Result)
+
+	require.NoError(t, testStore.Reset())
+}
+
+// After a reconnect the client reports a failed restore once; the sign-in is repeated until it succeeds, and stops
+// when a later status event or Close supersedes it.
+func Test_Surrealdb_SignInAgain_Retries(t *testing.T) {
+	restore := signInRetryDelay
+	signInRetryDelay = time.Millisecond
+	t.Cleanup(func() { signInRetryDelay = restore })
+
+	s := &Storage{stopGC: make(chan struct{})}
+	transient := errors.New("transient")
+
+	calls := 0
+	s.signInAgain(s.statusGen.Add(1), func(context.Context) error {
+		calls++
+		if calls < 3 {
+			return transient
+		}
+		return nil
+	})
+	require.Equal(t, 3, calls)
+
+	calls = 0
+	s.signInAgain(s.statusGen.Add(1), func(context.Context) error {
+		calls++
+		s.statusGen.Add(1) // the connection was lost again
+		return transient
+	})
+	require.Equal(t, 1, calls)
+
+	calls = 0
+	close(s.stopGC) // Close
+	s.signInAgain(s.statusGen.Add(1), func(context.Context) error {
+		calls++
+		return transient
+	})
+	require.Equal(t, 1, calls)
+}
+
+// A write whose context ends while it waits for its retry returns the refusal, without sending the write again.
+func Test_Surrealdb_RetryConflict_Ends_With_Context(t *testing.T) {
+	s := &Storage{}
+	refused := errors.New("Failed to commit transaction due to a read or write conflict. This transaction can be retried")
+	for range 100 {
+		ctx, cancel := context.WithCancel(context.Background())
+		calls := 0
+		err := s.retryConflict(ctx, func() error {
+			calls++
+			cancel()
+			return refused
+		})
+		require.ErrorIs(t, err, refused)
+		require.Equal(t, 1, calls)
+	}
+}
+
 func Test_Surrealdb_Reset_WhileRecordsAreWritten(t *testing.T) {
 	cfg := newTestConfig(t)
 	cfg.GCInterval = time.Hour
