@@ -97,17 +97,7 @@ func Test_S3_DeleteMany_Batches(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	testStore := New(Config{
-		Bucket:   bucket,
-		Endpoint: srv.URL,
-		Region:   "us-east-1",
-		Credentials: Credentials{
-			AccessKey:       minioUser,
-			SecretAccessKey: minioPass,
-		},
-		MaxAttempts: 1,
-	})
-	defer testStore.Close()
+	testStore := newStandInStore(t, srv.URL)
 
 	keys := make([]string, 2500)
 	for i := range keys {
@@ -235,17 +225,7 @@ func Test_S3_SetWithChecksum_Large(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	testStore := New(Config{
-		Bucket:   bucket,
-		Endpoint: srv.URL,
-		Region:   "us-east-1",
-		Credentials: Credentials{
-			AccessKey:       minioUser,
-			SecretAccessKey: minioPass,
-		},
-		MaxAttempts: 1,
-	})
-	defer testStore.Close()
+	testStore := newStandInStore(t, srv.URL)
 
 	err := testStore.SetWithChecksum("set-with-checksum-large", val, map[types.ChecksumAlgorithm][]byte{
 		types.ChecksumAlgorithmSha256: sum[:],

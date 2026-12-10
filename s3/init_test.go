@@ -138,18 +138,32 @@ func newFakeStore(t testing.TB) *Storage {
 	}))
 	t.Cleanup(server.Close)
 
-	return New(
-		Config{
-			Bucket:   bucket,
-			Endpoint: server.URL,
-			Region:   "us-east-1",
-			Credentials: Credentials{
-				AccessKey:       minioUser,
-				SecretAccessKey: minioPass,
-			},
-			RequestTimeout: 3 * time.Second,
+	return newStandInStore(t, server.URL, func(cfg *Config) { cfg.RequestTimeout = 3 * time.Second })
+}
+
+// newStandInStore returns a store on endpoint, a stand-in for S3, that sends each request once; tweaks adjust its
+// Config first. It is closed when the test ends.
+func newStandInStore(t testing.TB, endpoint string, tweaks ...func(*Config)) *Storage {
+	t.Helper()
+
+	cfg := Config{
+		Bucket:   bucket,
+		Endpoint: endpoint,
+		Region:   "us-east-1",
+		Credentials: Credentials{
+			AccessKey:       minioUser,
+			SecretAccessKey: minioPass,
 		},
-	)
+		MaxAttempts: 1,
+	}
+	for _, tweak := range tweaks {
+		tweak(&cfg)
+	}
+
+	store := New(cfg)
+	t.Cleanup(func() { _ = store.Close() }) //nolint:errcheck // best effort cleanup
+
+	return store
 }
 
 // fakeXMLKey writes key as an unencoded listing does.

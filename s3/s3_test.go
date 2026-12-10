@@ -393,17 +393,7 @@ func Test_S3_Concurrency_ReusesConnections(t *testing.T) {
 	srv.Start()
 	defer srv.Close()
 
-	testStore := New(Config{
-		Bucket:   bucket,
-		Endpoint: srv.URL,
-		Region:   "us-east-1",
-		Credentials: Credentials{
-			AccessKey:       minioUser,
-			SecretAccessKey: minioPass,
-		},
-		MaxAttempts: 1,
-	})
-	defer testStore.Close()
+	testStore := newStandInStore(t, srv.URL)
 
 	for range bursts {
 		arrived.Add(callers)
@@ -458,18 +448,7 @@ func Test_S3_Set_Multipart_Timeout_Aborts(t *testing.T) {
 	defer srv.Close()
 	defer close(stop)
 
-	testStore := New(Config{
-		Bucket:   bucket,
-		Endpoint: srv.URL,
-		Region:   "us-east-1",
-		Credentials: Credentials{
-			AccessKey:       minioUser,
-			SecretAccessKey: minioPass,
-		},
-		MaxAttempts:    1,
-		RequestTimeout: 200 * time.Millisecond,
-	})
-	defer testStore.Close()
+	testStore := newStandInStore(t, srv.URL, func(cfg *Config) { cfg.RequestTimeout = 200 * time.Millisecond })
 
 	// above the uploader's 5 MiB part size, so both calls go multipart
 	val := make([]byte, 6<<20)
@@ -506,18 +485,7 @@ func Test_S3_DeleteObjects_PartialFailure(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	testStore := New(Config{
-		Bucket:   bucket,
-		Endpoint: srv.URL,
-		Region:   "us-east-1",
-		Credentials: Credentials{
-			AccessKey:       minioUser,
-			SecretAccessKey: minioPass,
-		},
-		MaxAttempts:    1,
-		RequestTimeout: 3 * time.Second,
-	})
-	defer testStore.Close()
+	testStore := newStandInStore(t, srv.URL, func(cfg *Config) { cfg.RequestTimeout = 3 * time.Second })
 
 	err := testStore.Reset()
 	require.ErrorContains(t, err, "SlowDown")
@@ -619,17 +587,7 @@ func Test_S3_LeadingSlash_OwnObject(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	testStore := New(Config{
-		Bucket:   bucket,
-		Endpoint: srv.URL,
-		Region:   "us-east-1",
-		Credentials: Credentials{
-			AccessKey:       minioUser,
-			SecretAccessKey: minioPass,
-		},
-		MaxAttempts: 1,
-	})
-	defer testStore.Close()
+	testStore := newStandInStore(t, srv.URL)
 
 	keys := []string{"john", "/john", "//john", "%john", "%2Fjohn", "/%2Fjohn", "%2F%2Fjohn"}
 	requireOnly := func(want ...string) {
