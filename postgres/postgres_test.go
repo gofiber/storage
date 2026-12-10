@@ -278,7 +278,7 @@ func Test_Should_Panic_On_Wrong_Schema(t *testing.T) {
 
 	// Call checkSchema with the wrong table
 	require.Panics(t, func() {
-		testStore.checkSchema(context.Background(), "test_schema_table")
+		testStore.checkSchema(context.Background(), "public", "test_schema_table")
 	})
 }
 
@@ -912,7 +912,7 @@ func Test_Postgres_SharedContainer(t *testing.T) {
 
 		// checkSchema reports the same problem when called directly.
 		err = recoverPanicError(t, func() {
-			owner.checkSchema(context.Background(), table)
+			owner.checkSchema(context.Background(), "public", strings.TrimPrefix(table, "public."))
 		})
 		require.ErrorContains(t, err, "required column e does not exist")
 	})
@@ -922,7 +922,7 @@ func Test_Postgres_SharedContainer(t *testing.T) {
 		defer store.Close()
 
 		err := recoverPanicError(t, func() {
-			store.checkSchema(context.Background(), "public.table_that_does_not_exist")
+			store.checkSchema(context.Background(), "public", "table_that_does_not_exist")
 		})
 		require.ErrorContains(t, err, "table table_that_does_not_exist does not exist")
 	})
@@ -935,7 +935,7 @@ func Test_Postgres_SharedContainer(t *testing.T) {
 		cancel()
 
 		err := recoverPanicError(t, func() {
-			store.checkSchema(ctx, "fiber_storage")
+			store.checkSchema(ctx, "public", "fiber_storage")
 		})
 		require.ErrorIs(t, err, context.Canceled)
 	})

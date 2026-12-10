@@ -27,8 +27,8 @@ var ErrInvalidKey = errors.New("postgres: key cannot be stored as text in this d
 // untranslatable_character (22P05). Which keys a database refuses depends on its encoding, so the server decides;
 // the key is the only text parameter of the statements that use this.
 func isInvalidKey(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && (pgErr.Code == "22021" || pgErr.Code == "22P05")
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	return ok && (pgErr.Code == "22021" || pgErr.Code == "22P05")
 }
 
 // Storage interface that is implemented by storage providers
@@ -222,7 +222,7 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 				panic(r)
 			}
 		}()
-		store.checkSchema(ctx, cfg.Table)
+		store.checkSchema(ctx, schema, tableName)
 	}()
 
 	// Start garbage collector
@@ -397,12 +397,7 @@ func splitTableName(ctx context.Context, db *pgxpool.Pool, table string) (string
 	return *schema, table, nil
 }
 
-func (s *Storage) checkSchema(ctx context.Context, fullTableName string) {
-	schema, tableName, err := splitTableName(ctx, s.db, fullTableName)
-	if err != nil {
-		panic(err)
-	}
-
+func (s *Storage) checkSchema(ctx context.Context, schema, tableName string) {
 	rows, err := s.db.Query(ctx, checkSchemaQuery, schema, tableName)
 	if err != nil {
 		panic(err)
