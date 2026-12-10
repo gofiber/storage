@@ -579,10 +579,10 @@ func Test_Surrealdb_WritesRetryTransactionConflict(t *testing.T) {
 			store := NewFromConnection(db, Config{GCInterval: time.Hour})
 			defer store.Close()
 
+			// Reset splits a refused page instead, see Test_Surrealdb_Reset_WhileRecordsAreWritten.
 			writes := map[string]func() error{
 				"Set":    func() error { return store.Set("key", []byte("value"), time.Minute) },
 				"Delete": func() error { return store.Delete("key") },
-				"Reset":  store.Reset,
 			}
 			for op, write := range writes {
 				refused.Store(2)
@@ -964,6 +964,57 @@ func Test_Surrealdb_CleanupExpired_WhileExpiredRecordsAreWritten(t *testing.T) {
 		}
 	}
 	require.Zero(t, idle, "expired records left behind")
+}
+
+func Test_Surrealdb_Reset_WhileRecordsAreWritten(t *testing.T) {
+	cfg := newTestConfig(t)
+	cfg.GCInterval = time.Hour
+	testStore := New(cfg)
+	defer testStore.Close()
+
+	ctx := context.Background()
+	write := func(key string) error {
+		_, err := surrealdbclient.Upsert[model](ctx, testStore.Conn(), models.NewRecordID(testStore.table, key), &model{Key: key, Body: []byte(key)})
+		return err
+	}
+	for i := range 2000 {
+		require.NoError(t, write(fmt.Sprintf("idle%04d", i)))
+	}
+	for i := range 300 {
+		require.NoError(t, write(fmt.Sprintf("hot%04d", i)))
+	}
+
+	// SurrealDB refuses a statement as a whole when a record it deletes is written meanwhile, and these writers keep
+	// writing records Reset deletes.
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Go(func() {
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				_ = write(fmt.Sprintf("hot%04d", (w*75+i)%300)) //nolint:errcheck // only the contention matters
+			}
+		})
+	}
+	err := testStore.Reset()
+	close(stop)
+	wg.Wait()
+	require.NoError(t, err)
+
+	// Nothing wrote these, so Reset must not leave them; the records written meanwhile may stay.
+	records, err := surrealdbclient.Select[[]model, models.Table](ctx, testStore.Conn(), models.Table(testStore.table))
+	require.NoError(t, err)
+	idle := 0
+	for _, record := range *records {
+		if strings.HasPrefix(record.Key, "idle") {
+			idle++
+		}
+	}
+	require.Zero(t, idle, "records left behind")
 }
 
 func Test_Surrealdb_CleanupExpired_MissingTable(t *testing.T) {

@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"maps"
 	"math/rand/v2"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,13 +58,22 @@ const (
 )
 
 const (
-	// gcPageSize bounds how many expired records the collector reads at a time.
-	gcPageSize = 1000
-	// gcBatchSize bounds how many expired records one statement of the collector deletes, so that a write to one of
-	// them, which makes SurrealDB refuse the statement, costs that batch alone.
-	gcBatchSize = 100
+	// pageSize bounds how many records the collector and Reset read at a time and delete in one statement.
+	// SurrealDB refuses a statement as a whole when a record it deletes is written meanwhile; such a page is split in
+	// half and each half sent again, down to the record being written.
+	pageSize = 1000
 	// gcMaxPages bounds how many pages one sweep deletes; what is left waits for the next one.
 	gcMaxPages = 100
+)
+
+// The statements of the collector, which checks the expiry again on delete so that a record refreshed in between
+// stays, and of Reset. The table is bound through type::table, not spliced: a name needing escaping silently
+// stopped cleanup.
+const (
+	expiredIDsQuery    = "SELECT VALUE id FROM type::table($table) WHERE exp != 0 AND exp <= $now LIMIT $limit"
+	deleteExpiredQuery = "DELETE $ids WHERE exp != 0 AND exp <= $now RETURN NONE"
+	allIDsQuery        = "SELECT VALUE id FROM type::table($table) LIMIT $limit"
+	deleteIDsQuery     = "DELETE $ids RETURN NONE"
 )
 
 // maxReconnectDelay caps the client's backoff between attempts to restore a lost connection.
@@ -289,20 +298,10 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 	if s.isClosed() {
 		return ErrClosed
 	}
-	ctx, cancel := withCallTimeout(ctx)
-	defer cancel()
-
-	err := s.retryConflict(ctx, func() error {
-		// A statement rather than the delete method, which answers with every record it removed: the whole table,
-		// values included.
-		_, err := surrealdb.Query[any](
-			ctx,
-			s.db,
-			"DELETE type::table($table) RETURN NONE",
-			map[string]any{"table": s.table},
-		)
-		return err
-	})
+	// A page at a time, as the collector deletes, rather than one statement over the table, which SurrealDB refuses
+	// whenever a record in it is written meanwhile and which steady writes kept refused past every retry. Records
+	// written while it runs may stay, and a reader can see the table part way through.
+	err := s.deletePages(ctx, allIDsQuery, deleteIDsQuery, nil, 0)
 	// SurrealDB 3 reports a table no write has created yet as missing, and there is nothing in it to clear.
 	if isTableNotFoundError(err, s.table) {
 		return nil
@@ -479,61 +478,61 @@ func (s *Storage) gc() {
 
 // cleanupExpired deletes the records expired when the sweep starts. SurrealDB refuses a statement as a whole when a
 // record it deletes is written meanwhile, so one statement over the table let a client that keeps refreshing its own
-// expired keys stop the collection for everyone. The records are read a page at a time and deleted in batches, each a
-// statement of its own that checks the expiry again, so a refreshed record is spared, and a refused batch is halved.
+// expired keys stop the collection for everyone; the records are deleted a page at a time instead.
 func (s *Storage) cleanupExpired(ctx context.Context) {
-	now := time.Now().Unix()
-	for range gcMaxPages {
-		ids, err := s.expiredIDs(ctx, now)
-		if err != nil {
-			s.logCleanupError(err)
-			return
-		}
-		deleted := 0
-		for batch := range slices.Chunk(ids, gcBatchSize) {
-			n, err := s.deleteExpired(ctx, batch, now)
-			if err != nil {
-				s.logCleanupError(err)
-				return
-			}
-			deleted += n
-		}
-		// A short page was the last; one of which nothing could be deleted would only be read again.
-		if len(ids) < gcPageSize || deleted == 0 {
-			return
-		}
+	vars := map[string]any{"now": time.Now().Unix()}
+	if err := s.deletePages(ctx, expiredIDsQuery, deleteExpiredQuery, vars, gcMaxPages); err != nil {
+		s.logCleanupError(err)
 	}
 }
 
-// expiredIDs reads the IDs of up to gcPageSize records expired by now.
-func (s *Storage) expiredIDs(ctx context.Context, now int64) ([]models.RecordID, error) {
+// deletePages reads the IDs selectQuery lists a page at a time and deletes each page with deleteQuery, both with
+// vars bound, until a page is short, nothing of a page could be deleted, or maxPages pages are done, unless zero.
+// Each statement has a call timeout of its own, so the whole may take longer.
+func (s *Storage) deletePages(ctx context.Context, selectQuery, deleteQuery string, vars map[string]any, maxPages int) error {
+	for page := 0; maxPages == 0 || page < maxPages; page++ {
+		ids, err := s.pageIDs(ctx, selectQuery, vars)
+		if err != nil {
+			return err
+		}
+		deleted, err := s.deleteIDs(ctx, deleteQuery, ids, vars)
+		if err != nil {
+			return err
+		}
+		// A short page was the last; one of which nothing could be deleted would only be read again.
+		if len(ids) < pageSize || deleted == 0 {
+			return nil
+		}
+	}
+	return nil
+}
+
+// pageIDs reads the IDs of up to pageSize records that query lists.
+func (s *Storage) pageIDs(ctx context.Context, query string, vars map[string]any) ([]models.RecordID, error) {
 	ctx, cancel := withCallTimeout(ctx)
 	defer cancel()
 
-	// The table is bound through type::table, not spliced: a name needing escaping silently stopped cleanup.
-	res, err := surrealdb.Query[[]models.RecordID](
-		ctx,
-		s.db,
-		"SELECT VALUE id FROM type::table($table) WHERE exp != 0 AND exp <= $now LIMIT $limit",
-		map[string]any{"table": s.table, "now": now, "limit": gcPageSize},
-	)
+	params := map[string]any{"table": s.table, "limit": pageSize}
+	maps.Copy(params, vars)
+	res, err := surrealdb.Query[[]models.RecordID](ctx, s.db, query, params)
 	if err != nil || res == nil || len(*res) == 0 {
 		return nil, err
 	}
 	return (*res)[0].Result, nil
 }
 
-// deleteExpired deletes the records of ids still expired by now, and returns how many it asked to delete in statements
-// that went through. SurrealDB refuses a batch when one of its records is written meanwhile; each half is then sent on
-// its own, down to that record, which the write has made live again or removed.
-func (s *Storage) deleteExpired(ctx context.Context, ids []models.RecordID, now int64) (int, error) {
+// deleteIDs deletes the records of ids with query, and returns how many it asked to delete in statements that went
+// through. SurrealDB refuses the statement when one of its records is written meanwhile; each half is then sent on
+// its own, down to that record, which is left: the write has made it live again, or removed it.
+func (s *Storage) deleteIDs(ctx context.Context, query string, ids []models.RecordID, vars map[string]any) (int, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+
+	params := map[string]any{"ids": ids}
+	maps.Copy(params, vars)
 	callCtx, cancel := withCallTimeout(ctx)
-	_, err := surrealdb.Query[any](
-		callCtx,
-		s.db,
-		"DELETE $ids WHERE exp != 0 AND exp <= $now RETURN NONE",
-		map[string]any{"ids": ids, "now": now},
-	)
+	_, err := surrealdb.Query[any](callCtx, s.db, query, params)
 	cancel()
 	switch {
 	case err == nil:
@@ -545,11 +544,11 @@ func (s *Storage) deleteExpired(ctx context.Context, ids []models.RecordID, now 
 	}
 
 	half := len(ids) / 2
-	first, err := s.deleteExpired(ctx, ids[:half], now)
+	first, err := s.deleteIDs(ctx, query, ids[:half], vars)
 	if err != nil {
 		return first, err
 	}
-	second, err := s.deleteExpired(ctx, ids[half:], now)
+	second, err := s.deleteIDs(ctx, query, ids[half:], vars)
 	return first + second, err
 }
 
