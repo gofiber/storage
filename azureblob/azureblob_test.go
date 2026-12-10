@@ -2,6 +2,8 @@ package azureblob
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -597,6 +599,43 @@ func Test_AzureBlob_New_InvalidKey(t *testing.T) {
 	}), "base64")
 }
 
+// Close releases the idle connections of the client New made, instead of leaving them open until they time out.
+func Test_AzureBlob_Close_Releases_Idle_Connections(t *testing.T) {
+	closed := make(chan struct{}, 16)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+		w.Header().Set("x-ms-error-code", string(bloberror.BlobNotFound))
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			closed <- struct{}{}
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	store := New(Config{
+		Account:     fakeAccount,
+		Container:   "box",
+		Endpoint:    srv.URL + "/" + fakeAccount,
+		Credentials: Credentials{Account: fakeAccount, Key: fakeKey},
+	})
+	val, err := store.Get("john")
+	require.NoError(t, err)
+	require.Nil(t, val)
+
+	require.NoError(t, store.Close())
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the idle connection is still open after Close")
+	}
+}
+
 func Test_AzureBlob_New_InvalidEndpoint(t *testing.T) {
 	// The client accepts an endpoint that is not a URL; creating the container on it fails.
 	require.Panics(t, func() {
@@ -1003,6 +1042,22 @@ func Test_AzureBlob_Errors_OmitURL(t *testing.T) {
 		requireNoURL(t, err)
 		require.EqualError(t, err, "azureblob: get failed: lookup: no such host")
 		require.ErrorIs(t, err, dnsErr)
+	})
+
+	t.Run("certificate host error", func(t *testing.T) {
+		// A certificate for another name quotes the host the client asked for, which holds the account.
+		host := fakeAccount + ".blob.core.windows.net"
+		hostErr := x509.HostnameError{Certificate: &x509.Certificate{DNSNames: []string{"other.example"}}, Host: host}
+
+		err := withoutURL("get", &url.Error{
+			Op:  "Get",
+			URL: "https://" + host + "/fake/" + key,
+			Err: &tls.CertificateVerificationError{Err: hostErr},
+		})
+		requireNoURL(t, err)
+		require.EqualError(t, err, "azureblob: get failed: tls: the certificate is not valid for the endpoint's host")
+		var gotHostErr x509.HostnameError
+		require.ErrorAs(t, err, &gotHostErr)
 	})
 
 	t.Run("other errors", func(t *testing.T) {

@@ -3,6 +3,7 @@ package azureblob
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -23,6 +24,9 @@ type Storage struct {
 	client         *azblob.Client
 	container      string
 	requestTimeout time.Duration
+	// httpClient is the client New made for the storage, whose idle connections Close releases; it is nil for a
+	// client given to NewFromConnection, which stays the caller's.
+	httpClient *http.Client
 }
 
 // expMetadataKey is the blob metadata (x-ms-meta-exp) that holds an entry's deadline in Unix seconds.
@@ -44,12 +48,15 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 	// Set the azure credentials
 	cred, err := azblob.NewSharedKeyCredential(cfg.Credentials.Account, cfg.Credentials.Key)
 	handleError(err)
+	httpClient := newHTTPClient()
 	client, err := azblob.NewClientWithSharedKeyCredential(cfg.Endpoint, cred, &azblob.ClientOptions{
-		ClientOptions: azcore.ClientOptions{Transport: newHTTPClient()},
+		ClientOptions: azcore.ClientOptions{Transport: httpClient},
 	})
 	handleError(err)
 
-	return newStorage(ctx, client, cfg)
+	storage := newStorage(ctx, client, cfg)
+	storage.httpClient = httpClient
+	return storage
 }
 
 // maxConns is the most connections a storage opens to the service, as many as the AWS SDK opens to a host by default.
@@ -268,8 +275,11 @@ func (s *Storage) Conn() *azblob.Client {
 	return s.client
 }
 
-// Close the storage connextion
+// Close releases the idle connections of the client New made; a client given to NewFromConnection is left alone.
 func (s *Storage) Close() error {
+	if s.httpClient != nil {
+		s.httpClient.CloseIdleConnections()
+	}
 	return nil
 }
 
@@ -303,9 +313,12 @@ func withoutURL(op string, err error) error {
 	}
 	if urlErr, ok := errors.AsType[*url.Error](err); ok {
 		cause := urlErr.Err.Error()
-		// a failed lookup names the host, which holds the account with the default endpoint
+		// a failed lookup names the host, which holds the account with the default endpoint, and so does a
+		// certificate issued for another name
 		if dnsErr, ok := errors.AsType[*net.DNSError](urlErr.Err); ok {
 			cause = "lookup: " + dnsErr.Err
+		} else if _, ok := errors.AsType[x509.HostnameError](urlErr.Err); ok {
+			cause = "tls: the certificate is not valid for the endpoint's host"
 		}
 		return &requestError{msg: fmt.Sprintf("azureblob: %s failed: %s", op, cause), err: err}
 	}
