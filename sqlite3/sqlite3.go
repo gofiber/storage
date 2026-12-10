@@ -338,8 +338,8 @@ func (s *Storage) queueReads(ctx context.Context) error {
 // isSharedCacheLock reports SQLITE_LOCKED_SHAREDCACHE, the conflict between connections that share a cache:
 // unlike SQLITE_BUSY it is returned at once, without the busy timeout.
 func isSharedCacheLock(err error) bool {
-	var sqliteErr sqlite3driver.Error
-	return errors.As(err, &sqliteErr) && sqliteErr.ExtendedCode == sqlite3driver.ErrLockedSharedCache
+	sqliteErr, ok := errors.AsType[sqlite3driver.Error](err)
+	return ok && sqliteErr.ExtendedCode == sqlite3driver.ErrLockedSharedCache
 }
 
 // Reset all entries, including unexpired ones
