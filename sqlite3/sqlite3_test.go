@@ -806,6 +806,33 @@ func Test_SQLite3_Expiry_Index_Ignores_Partial(t *testing.T) {
 	require.Equal(t, 1, n)
 }
 
+// The switch to queued reads waits for the reads already outside the queue, but a caller whose context ends
+// meanwhile returns instead of holding the write queue until those reads are done.
+func Test_SQLite3_QueueReads_Honours_Context(t *testing.T) {
+	store := New(Config{Database: "file:" + filepath.Join(t.TempDir(), "drain.sqlite3") + "?_journal_mode=WAL"})
+	defer store.Close() //nolint:errcheck // best effort cleanup
+	require.True(t, store.walReads)
+
+	// Stands for a Get outside the queue that has not consumed its row yet.
+	require.True(t, store.skipQueue())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- store.queueReads(ctx) }()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(5 * time.Second):
+		t.Fatal("queueReads did not return when its context ended")
+	}
+	require.False(t, store.skipQueue(), "a read after the switch queues")
+
+	// Once the read is done, the switch completes.
+	store.unqueued.RUnlock()
+	require.NoError(t, store.queueReads(context.Background()))
+}
+
 func Test_SQLite3_WAL_Shared_Cache(t *testing.T) {
 	// Connections that share a cache lock tables among themselves even in WAL mode, so reads cannot stay outside the queue.
 	for name, open := range map[string]func(t *testing.T, dsn string) *Storage{
