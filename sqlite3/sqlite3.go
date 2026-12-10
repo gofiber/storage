@@ -49,8 +49,13 @@ var (
 			v  BLOB NOT NULL,
 			e  BIGINT NOT NULL DEFAULT '0'
 		);`,
-		`CREATE INDEX IF NOT EXISTS e ON %s (e);`,
 	}
+	// Counts the table's indexes that lead with e, whatever their name: earlier versions called the index e.
+	// A partial index cannot serve the collector's delete, so it does not count.
+	expiryIndexQuery = `SELECT COUNT(*) FROM pragma_index_list(?) AS l, pragma_index_info(l.name) AS i
+		WHERE l.partial = 0 AND i.seqno = 0 AND i.name = 'e';`
+	// SQLite names indexes per database file, not per table, so the name carries the table's.
+	createExpiryIndexQuery = `CREATE INDEX IF NOT EXISTS idx_%[1]s_e ON %[1]s (e);`
 )
 
 // New creates a new storage
@@ -127,6 +132,19 @@ func newStorage(db *sql.DB, ownsDB bool, cfg Config) *Storage {
 	// Init database queries
 	for _, query := range initQuery {
 		if _, err := db.Exec(fmt.Sprintf(query, cfg.Table)); err != nil {
+			closeOwned()
+			panic(err)
+		}
+	}
+
+	// Garbage collection deletes by e, so without an index on it every run reads the whole table.
+	var indexes int
+	if err := db.QueryRow(expiryIndexQuery, cfg.Table).Scan(&indexes); err != nil {
+		closeOwned()
+		panic(err)
+	}
+	if indexes == 0 {
+		if _, err := db.Exec(fmt.Sprintf(createExpiryIndexQuery, cfg.Table)); err != nil {
 			closeOwned()
 			panic(err)
 		}

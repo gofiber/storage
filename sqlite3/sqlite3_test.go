@@ -709,3 +709,99 @@ func Test_SQLite3_Close_BorrowedHandleClosed(t *testing.T) {
 	require.NoError(t, store.Close())
 	require.NoError(t, store.Close())
 }
+
+// tableIndexes returns the names of the indexes on table, leaving out the primary key's own.
+func tableIndexes(t *testing.T, db *sql.DB, table string) []string {
+	t.Helper()
+
+	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL;`, table)
+	require.NoError(t, err)
+	defer rows.Close() //nolint:errcheck // read to the end below
+
+	var names []string
+	for rows.Next() {
+		var name string
+		require.NoError(t, rows.Scan(&name))
+		names = append(names, name)
+	}
+	require.NoError(t, rows.Err())
+
+	return names
+}
+
+// gcPlan returns how SQLite runs the storage's garbage collection statement.
+func gcPlan(t *testing.T, store *Storage) string {
+	t.Helper()
+
+	var id, parent, notUsed int
+	var detail string
+	require.NoError(t, store.Conn().QueryRow("EXPLAIN QUERY PLAN "+store.sqlGC, time.Now().Unix()).Scan(&id, &parent, &notUsed, &detail))
+
+	return detail
+}
+
+func Test_SQLite3_Expiry_Index_Per_Table(t *testing.T) {
+	// SQLite names indexes per database file, so under one name for all tables only the first table
+	// of a file got an index and garbage collection read every row of the others.
+	path := filepath.Join(t.TempDir(), "fiber.sqlite3")
+
+	// Each table is opened twice: a restart must not index it again.
+	for _, table := range []string{"sessions", "cache", "sessions", "cache"} {
+		store := New(Config{Database: path, Table: table})
+
+		require.Contains(t, gcPlan(t, store), "USING INDEX", "garbage collection of table %s", table)
+		require.Len(t, tableIndexes(t, store.Conn(), table), 1, "indexes of table %s", table)
+		require.NoError(t, store.Close())
+	}
+}
+
+func Test_SQLite3_Expiry_Index_Migration(t *testing.T) {
+	// A file as earlier versions left it: the index is called e and belongs to the table created first.
+	db := openTempDB(t)
+	for _, query := range []string{
+		fmt.Sprintf(initQuery[0], "sessions"),
+		`CREATE INDEX IF NOT EXISTS e ON sessions (e);`,
+		fmt.Sprintf(initQuery[0], "cache"),
+		`CREATE INDEX IF NOT EXISTS e ON cache (e);`,
+		`INSERT INTO cache (k, v, e) VALUES ('john', 'doe', 0);`,
+	} {
+		_, err := db.Exec(query)
+		require.NoError(t, err)
+	}
+	require.Equal(t, []string{"e"}, tableIndexes(t, db, "sessions"))
+	require.Empty(t, tableIndexes(t, db, "cache"))
+
+	// The table that owns the old index keeps it and gets no second one, the other gets its own.
+	for table, index := range map[string]string{"sessions": "e", "cache": "idx_cache_e"} {
+		store := NewFromConnection(db, Config{Table: table})
+
+		require.Equal(t, []string{index}, tableIndexes(t, db, table))
+		require.Contains(t, gcPlan(t, store), "USING INDEX "+index)
+		require.NoError(t, store.Close())
+	}
+
+	store := NewFromConnection(db, Config{Table: "cache"})
+	defer store.Close() //nolint:errcheck // best effort cleanup
+
+	val, err := store.Get("john")
+	require.NoError(t, err)
+	require.Equal(t, []byte("doe"), val)
+}
+
+// A partial index on e cannot serve the collector's delete, so the table still gets a full one.
+func Test_SQLite3_Expiry_Index_Ignores_Partial(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "partial.sqlite3")
+	db, err := sql.Open("sqlite3", path)
+	require.NoError(t, err)
+	_, err = db.Exec(`CREATE TABLE fiber_storage (k VARCHAR(64) PRIMARY KEY NOT NULL DEFAULT '', v BLOB NOT NULL, e BIGINT NOT NULL DEFAULT '0');
+		CREATE INDEX e_partial ON fiber_storage (e) WHERE e > 100;`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	store := New(Config{Database: path})
+	defer store.Close() //nolint:errcheck // best effort cleanup
+
+	var n int
+	require.NoError(t, store.Conn().QueryRow(`SELECT COUNT(*) FROM pragma_index_list('fiber_storage') WHERE name = 'idx_fiber_storage_e'`).Scan(&n))
+	require.Equal(t, 1, n)
+}
