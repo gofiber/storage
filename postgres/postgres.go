@@ -12,11 +12,24 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // ErrClosed is returned by every operation attempted after Close; a borrowed pool stays open, so the latch is the only signal.
 var ErrClosed = errors.New("postgres: storage is closed")
+
+// ErrInvalidKey is returned by Set for a key the text key column cannot hold: one with a NUL byte, or one the
+// database cannot take as text in its encoding (in a UTF8 database, anything that is not valid UTF-8).
+var ErrInvalidKey = errors.New("postgres: key cannot be stored as text in this database")
+
+// isInvalidKey reports the server's refusal to take the key as text, invalid_byte_sequence (22021) or
+// untranslatable_character (22P05). Which keys a database refuses depends on its encoding, so the server decides;
+// the key is the only text parameter of the statements that use this.
+func isInvalidKey(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && (pgErr.Code == "22021" || pgErr.Code == "22P05")
+}
 
 // Storage interface that is implemented by storage providers
 type Storage struct {
@@ -233,7 +246,8 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		exp  int64 = 0
 	)
 	if err := row.Scan(&data, &exp); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+		// A key the column cannot hold was never stored, so it is a miss rather than the server's error.
+		if errors.Is(err, pgx.ErrNoRows) || isInvalidKey(err) {
 			return nil, nil
 		}
 		return nil, err
@@ -271,6 +285,9 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 		}
 	}
 	_, err := s.db.Exec(ctx, s.sqlInsert, key, val, expSeconds, val, expSeconds)
+	if isInvalidKey(err) {
+		return ErrInvalidKey
+	}
 	return err
 }
 
@@ -289,6 +306,9 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 		return nil
 	}
 	_, err := s.db.Exec(ctx, s.sqlDelete, key)
+	if isInvalidKey(err) {
+		return nil
+	}
 	return err
 }
 

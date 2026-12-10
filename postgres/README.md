@@ -42,6 +42,8 @@ func (s *Storage) Conn() *pgxpool.Pool
 
 **Note:** A `Table` without a schema is created and used in the current schema of the connection, the first existing schema of its `search_path` (`public` in a default installation), resolved once when the storage is created. Releases v3.4.0 to v3.7.5 always used `public`: if your connection's current schema differs, set `Table: "public.fiber_storage"` to keep using that table, or move it with `ALTER TABLE public.fiber_storage SET SCHEMA <schema>`. A role that may not create tables in its current schema now fails at start-up (SQLSTATE 42501) where it used the table in `public`; set `Table: "public.fiber_storage"` for it.
 
+**Note:** Keys are stored in a `text` column, which holds no NUL byte and, in a database whose encoding is `UTF8`, only valid UTF-8. `Get` and `Delete` treat a key the database refuses as text as missing, and `Set` returns `ErrInvalidKey` for it. Hash keys that may carry arbitrary bytes, such as ones built from untrusted input, before passing them in.
+
 ### Installation
 Postgres is tested on the 2 last [Go versions](https://golang.org/dl/) with support for modules. So make sure to initialize one first if you didn't do that yet:
 ```bash

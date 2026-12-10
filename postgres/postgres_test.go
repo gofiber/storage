@@ -1009,6 +1009,27 @@ func Test_Postgres_SharedContainer(t *testing.T) {
 		require.Equal(t, []byte("doe"), val)
 	})
 
+	// A key the text column cannot hold was never stored: a miss for Get and Delete, an error for Set.
+	t.Run("Key_TextCannotHold", func(t *testing.T) {
+		store := newTestStoreWithConfig(t, base)
+		defer store.Close()
+
+		for _, key := range []string{"sess-\xff", "sess-\xc3", "sess\x00ion"} {
+			val, err := store.Get(key)
+			require.NoError(t, err, "%q", key)
+			require.Nil(t, val)
+
+			require.ErrorIs(t, store.Set(key, []byte("doe"), 0), ErrInvalidKey, "%q", key)
+			require.NoError(t, store.Delete(key), "%q", key)
+		}
+
+		// A valid non-ASCII key is unaffected.
+		require.NoError(t, store.Set("sess-\u00e9", []byte("doe"), 0))
+		val, err := store.Get("sess-\u00e9")
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), val)
+	})
+
 	// An unqualified table belongs to the connection's current schema, so storages
 	// that differ only in search_path must not end up on one shared public table.
 	t.Run("Table_FollowsSearchPath", func(t *testing.T) {
