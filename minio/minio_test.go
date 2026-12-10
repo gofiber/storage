@@ -3,11 +3,13 @@ package minio
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -268,6 +270,57 @@ func Test_SetWithContext(t *testing.T) {
 
 	err := testStore.SetWithContext(ctx, key, val, 0)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func Test_Set_Concurrent(t *testing.T) {
+	t.Parallel()
+
+	// the server holds every put until both are in flight, so it only answers if Set does not serialize them
+	var contentTypes sync.Map
+	arrived := make(chan struct{}, 2)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		contentTypes.Store(r.URL.Path, r.Header.Get("Content-Type"))
+		arrived <- struct{}{}
+		<-release
+		w.Header().Set("ETag", `"0"`)
+	}))
+	defer srv.Close()
+
+	client, err := miniogo.New(strings.TrimPrefix(srv.URL, "http://"), &miniogo.Options{
+		Creds:  credentials.NewStaticV4("key", "secret", ""),
+		Region: "us-east-1",
+	})
+	require.NoError(t, err)
+	store := &Storage{minio: client, cfg: Config{Bucket: "fiber"}}
+
+	vals := map[string]string{"john": "doe", "jane": "<html></html>"}
+	done := make(chan error, len(vals))
+	for key, val := range vals {
+		go func() { done <- store.Set(key, []byte(val), time.Hour) }()
+	}
+
+	concurrent := true
+	for range vals {
+		select {
+		case <-arrived:
+		case <-time.After(5 * time.Second):
+			concurrent = false
+		}
+	}
+	close(release)
+	for range vals {
+		require.NoError(t, <-done)
+	}
+	require.True(t, concurrent, "a put waited for another one to finish")
+
+	// each put carries the content type of its own value, and the configured options are left as they were
+	for key, val := range vals {
+		contentType, _ := contentTypes.Load("/fiber/" + key)
+		require.Equal(t, http.DetectContentType([]byte(val)), contentType)
+	}
+	require.Empty(t, store.cfg.PutObjectOptions.ContentType)
 }
 
 func Test_Set_Empty_Key(t *testing.T) {

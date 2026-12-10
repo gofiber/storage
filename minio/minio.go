@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -20,7 +19,6 @@ import (
 type Storage struct {
 	minio *minio.Client
 	cfg   Config
-	mu    sync.Mutex
 }
 
 // maxPresize bounds how far Get trusts Content-Length for its up-front allocation.
@@ -155,11 +153,9 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	// create Reader
 	file := bytes.NewReader(val)
 
-	// set content type
-	s.mu.Lock()
-	s.cfg.PutObjectOptions.ContentType = http.DetectContentType(val)
-
+	// set content type on a per-call copy, so the shared config is only read and puts need no lock
 	opts := s.cfg.PutObjectOptions
+	opts.ContentType = http.DetectContentType(val)
 	// Copied per call so a deadline never leaks into another call; a configured exp in any spelling maps to the
 	// same header and would override (or, with exp 0, invent) the deadline, so it is dropped.
 	opts.UserMetadata = make(map[string]string, len(s.cfg.PutObjectOptions.UserMetadata)+1)
@@ -180,7 +176,6 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 
 	// put object
 	_, err := s.minio.PutObject(ctx, s.cfg.Bucket, key, file, file.Size(), opts)
-	s.mu.Unlock()
 
 	return err
 }
