@@ -9,8 +9,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
+	"github.com/valkey-io/valkey-go"
 
 	testredis "github.com/gofiber/storage/testhelpers/redis"
 )
@@ -620,6 +622,52 @@ func Test_Valkey_Get_ReturnsCopy(t *testing.T) {
 		val, err = testStore.Get("john")
 		require.NoError(t, err)
 		require.Equal(t, []byte("doe"), val, "CacheTTL %v", ttl)
+		require.NoError(t, testStore.Close())
+	}
+}
+
+// recordingClient keeps the commands it is handed instead of sending them, the way the real client
+// keeps a command that is still queued when ctx ends, and a cached key, after the call returned.
+type recordingClient struct {
+	valkey.Client
+	sent [][]string
+}
+
+func (c *recordingClient) Do(_ context.Context, cmd valkey.Completed) valkey.ValkeyResult {
+	c.sent = append(c.sent, cmd.Commands())
+	return valkey.ValkeyResult{}
+}
+
+func (c *recordingClient) DoCache(_ context.Context, cmd valkey.Cacheable, _ time.Duration) valkey.ValkeyResult {
+	c.sent = append(c.sent, cmd.Commands())
+	return valkey.ValkeyResult{}
+}
+
+func Test_Valkey_Commands_Copy_Key(t *testing.T) {
+	// Nothing listens there: ForceSingleClient still returns a client, and only its command builder is used.
+	offline, err := valkey.NewClient(valkey.ClientOption{InitAddress: []string{"127.0.0.1:1"}, ForceSingleClient: true})
+	require.Error(t, err)
+	require.NotNil(t, offline)
+	defer offline.Close()
+
+	for _, ttl := range []time.Duration{0, time.Minute} {
+		client := &recordingClient{Client: offline}
+		testStore := NewFromConnection(client, Config{CacheTTL: ttl})
+
+		// Fiber passes keys that point into a request buffer, which it reuses once the call returned.
+		buf := []byte("victim")
+		key := unsafe.String(&buf[0], len(buf))
+
+		require.NoError(t, testStore.Set(key, []byte("doe"), 0))
+		require.NoError(t, testStore.Set(key, []byte("doe"), time.Minute))
+		require.NoError(t, testStore.Delete(key))
+		_, _ = testStore.Get(key)
+		copy(buf, "attack")
+
+		require.Len(t, client.sent, 4, "CacheTTL %v", ttl)
+		for _, cmd := range client.sent {
+			require.Equal(t, "victim", cmd[1], "CacheTTL %v: %v", ttl, cmd)
+		}
 		require.NoError(t, testStore.Close())
 	}
 }

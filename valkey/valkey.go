@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -139,6 +140,9 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 	if len(key) <= 0 {
 		return nil, nil
 	}
+	// Copy key: the client keeps it in its cache and in a command still queued when ctx ends,
+	// and Fiber's pooled buffers may be reused once the call returns.
+	key = strings.Clone(key)
 	var res valkey.ValkeyResult
 	if s.cacheTTL > 0 {
 		res = s.db.DoCache(ctx, s.db.B().Get().Key(key).Cache(), s.cacheTTL)
@@ -169,6 +173,9 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	if len(key) <= 0 || len(val) <= 0 {
 		return nil
 	}
+	// Copy key: a command still queued when ctx ends is written after the call returned, and
+	// Fiber's pooled buffers may be reused by then. string(val) already copies the value.
+	key = strings.Clone(key)
 	if exp <= 0 {
 		return s.db.Do(ctx, s.db.B().Set().Key(key).Value(string(val)).Build()).Error()
 	}
@@ -198,6 +205,8 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 	if len(key) <= 0 {
 		return nil
 	}
+	// Copy key, as in SetWithContext: the command may be written after the call returned.
+	key = strings.Clone(key)
 	return s.db.Do(ctx, s.db.B().Del().Key(key).Build()).Error()
 }
 
