@@ -192,7 +192,7 @@ var ConfigDefault = Config{
 ### Using an Existing LevelDB Database
 LevelDB lets a single process hold a directory, so an application that already keeps a `*leveldb.DB` open cannot have the storage open the same path again. Pass the open database instead. Only the `GCInterval` and `ReadOnly` options are read.
 
-The database stays yours to close: `Close` on a storage built this way stops the garbage collector but leaves the database open, so the rest of your application keeps working. The storage itself is closed: any operation on it afterwards returns `ErrClosed`.
+The database stays yours to close: `Close` on a storage built this way stops the garbage collector but leaves the database open, so the rest of your application keeps working. The storage itself is closed: any operation on it afterwards returns `ErrClosed`. `Close` returns once the calls in flight on the database have finished, so close the storage before the database, as the example below does.
 
 Storages built on the same database share one write-order lock and one collector cursor, so each one's collector coordinates with the others' writes and a `Reset` by any of them rewinds them all. Closing the storage that opened the database closes the database itself: the others then report `ErrClosed` rather than reaching a closed handle.
 

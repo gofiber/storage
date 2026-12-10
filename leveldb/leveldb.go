@@ -91,7 +91,7 @@ type Storage struct {
 	closed atomic.Bool
 
 	// shared carries everything that belongs to the database rather than to one storage:
-	// the write-order lock, the collector's cursor, and whether the database is closed.
+	// the lifetime and write-order locks, the collector's cursor, and whether the database is closed.
 	shared *dbState
 }
 
@@ -99,6 +99,11 @@ type Storage struct {
 // Splitting it across storages would let one storage's collector delete a key another
 // just refreshed, or resume a sweep into a keyspace another storage just reset.
 type dbState struct {
+	// life keeps the database open while it is in use: every call into it holds life for
+	// reading and Close holds it for writing. goleveldb leaves that ordering to its caller.
+	// Taken before mu, and separate from it so a Get does not wait on the collector's deletes.
+	life sync.RWMutex
+
 	// mu orders the collector's delete against writers, so a key a Set just refreshed survives.
 	mu sync.RWMutex
 
@@ -222,6 +227,9 @@ func newStorage(db *leveldb.DB, ownsDB bool, cfg Config) *Storage {
 
 // Get value by key
 func (s *Storage) Get(key string) ([]byte, error) {
+	s.shared.life.RLock()
+	defer s.shared.life.RUnlock()
+
 	if s.isClosed() {
 		return nil, ErrClosed
 	}
@@ -268,6 +276,9 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 
 // Set key with value
 func (s *Storage) Set(key string, value []byte, exp time.Duration) error {
+	s.shared.life.RLock()
+	defer s.shared.life.RUnlock()
+
 	if s.isClosed() {
 		return ErrClosed
 	}
@@ -293,12 +304,6 @@ func (s *Storage) Set(key string, value []byte, exp time.Duration) error {
 	s.shared.mu.RLock()
 	defer s.shared.mu.RUnlock()
 
-	// Re-checked under the lock: the latch may have been set between the check above and here,
-	// and a write that slipped through would reach a database being closed.
-	if s.isClosed() {
-		return ErrClosed
-	}
-
 	return s.db.Put([]byte(key), encode(value, expireAt), nil)
 }
 
@@ -312,6 +317,9 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, value []byte, 
 
 // Delete key by key
 func (s *Storage) Delete(key string) error {
+	s.shared.life.RLock()
+	defer s.shared.life.RUnlock()
+
 	if s.isClosed() {
 		return ErrClosed
 	}
@@ -336,6 +344,9 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 
 // Reset all keys
 func (s *Storage) Reset() error {
+	s.shared.life.RLock()
+	defer s.shared.life.RUnlock()
+
 	if s.isClosed() {
 		return ErrClosed
 	}
@@ -392,13 +403,19 @@ func (s *Storage) isClosed() bool {
 	return s.closed.Load() || s.shared.closed.Load()
 }
 
-// Close the storage, and the database unless it came from NewFromConnection. Safe to call more than once; a failed close is reported once.
+// Close the storage, and the database unless it came from NewFromConnection, once the calls in flight have returned.
+// Safe to call more than once; a failed close is reported once.
 func (s *Storage) Close() error {
 	s.stopOnce.Do(func() {
 		// Wait for the collector so it no longer writes to a database being closed.
 		close(s.done)
 		<-s.stopped
 	})
+
+	// Waits for the calls in flight, a sibling's collector included, and holds off later ones
+	// until the latches are set: goleveldb panics in a call that overlaps its Close.
+	s.shared.life.Lock()
+	defer s.shared.life.Unlock()
 
 	// Idempotent: only the first Close releases the shared state and closes the database.
 	if !s.closed.CompareAndSwap(false, true) {
@@ -637,6 +654,9 @@ func (s *Storage) storeCursor(cursor []byte, epoch uint64) {
 
 // expiredCandidates lists keys a snapshot shows expired after the given key, with the last one examined and whether it reached the end.
 func (s *Storage) expiredCandidates(after []byte) (candidates [][]byte, last []byte, reachedEnd bool) {
+	s.shared.life.RLock()
+	defer s.shared.life.RUnlock()
+
 	s.shared.mu.RLock()
 	defer s.shared.mu.RUnlock()
 
@@ -686,6 +706,9 @@ func (s *Storage) expiredCandidates(after []byte) (candidates [][]byte, last []b
 
 // deleteIfStillExpired re-reads each key, deletes the still-expired ones and reports whether to continue.
 func (s *Storage) deleteIfStillExpired(keys [][]byte) bool {
+	s.shared.life.RLock()
+	defer s.shared.life.RUnlock()
+
 	s.shared.mu.Lock()
 	defer s.shared.mu.Unlock()
 

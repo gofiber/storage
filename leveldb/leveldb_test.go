@@ -8,11 +8,13 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/syndtr/goleveldb/leveldb"
+	"github.com/syndtr/goleveldb/leveldb/comparer"
 	"github.com/syndtr/goleveldb/leveldb/opt"
 )
 
@@ -1282,4 +1284,91 @@ func Test_BorrowedHandleClosed_ErrorsAreReported(t *testing.T) {
 
 	// An iterator over a closed handle fails; the error surfaces instead of reporting a clean reset.
 	require.ErrorIs(t, store.Reset(), leveldb.ErrClosed)
+}
+
+// gatedComparer parks the first comparison made after it is armed, which holds the call
+// that made it inside goleveldb until release is closed.
+type gatedComparer struct {
+	comparer.Comparer
+
+	armed   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c *gatedComparer) Compare(a, b []byte) int {
+	if c.armed.CompareAndSwap(true, false) {
+		close(c.entered)
+		<-c.release
+	}
+	return c.Comparer.Compare(a, b)
+}
+
+// Close must wait for the calls in flight: goleveldb panics in a Get or an iterator that overlaps
+// its Close. A borrowed handle counts too, since its owner closes it once Close returns.
+func Test_Close_WaitsForOperationsInFlight(t *testing.T) {
+	tests := []struct {
+		name    string
+		ownsDB  bool
+		sibling bool
+	}{
+		{name: "borrowed handle"},
+		{name: "owned handle", ownsDB: true},
+		{name: "sibling on an owned handle", ownsDB: true, sibling: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gate := &gatedComparer{
+				Comparer: comparer.DefaultComparer,
+				entered:  make(chan struct{}),
+				release:  make(chan struct{}),
+			}
+			db, err := leveldb.OpenFile(t.TempDir(), &opt.Options{Comparer: gate})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+
+			closer := newStorage(db, tt.ownsDB, Config{GCInterval: time.Hour})
+			reader := closer
+			if tt.sibling {
+				reader = NewFromConnection(db, Config{GCInterval: time.Hour})
+				t.Cleanup(func() { require.NoError(t, reader.Close()) })
+			}
+			require.NoError(t, closer.Set("john", []byte("doe"), 0))
+
+			// Park a Get inside the database, past the closed check.
+			var (
+				value  []byte
+				getErr error
+				got    = make(chan struct{})
+			)
+			gate.armed.Store(true)
+			go func() {
+				defer close(got)
+				value, getErr = reader.Get("john")
+			}()
+			<-gate.entered
+
+			closeErr := make(chan error, 1)
+			go func() { closeErr <- closer.Close() }()
+
+			select {
+			case <-closeErr:
+				close(gate.release)
+				<-got
+				t.Fatal("Close returned with a call still in flight")
+			case <-time.After(100 * time.Millisecond):
+			}
+
+			// The call finishes on an open database, and only then does Close go through.
+			close(gate.release)
+			<-got
+			require.NoError(t, getErr)
+			require.Equal(t, []byte("doe"), value)
+			require.NoError(t, <-closeErr)
+
+			_, err = reader.Get("john")
+			require.ErrorIs(t, err, ErrClosed)
+		})
+	}
 }
