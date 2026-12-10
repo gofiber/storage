@@ -74,10 +74,7 @@ type Config struct {
 	// If MaxOpenConns is greater than 0 but less than the new MaxIdleConns,
 	// then the new MaxIdleConns will be reduced to match the MaxOpenConns limit.
 	//
-	// If n <= 0, no idle connections are retained.
-	//
-	// The default max idle connections is currently 2. This may change in
-	// a future release.
+	// Default is 100
 	maxIdleConns int
 
 	// The maximum number of open connections to the database.
@@ -86,15 +83,14 @@ type Config struct {
 	// MaxIdleConns, then MaxIdleConns will be reduced to match the new
 	// MaxOpenConns limit.
 	//
-	// If n <= 0, then there is no limit on the number of open connections.
-	// The default is 0 (unlimited).
+	// Default is 100
 	maxOpenConns int
 
 	// The maximum amount of time a connection may be reused.
 	//
 	// Expired connections may be closed lazily before reuse.
 	//
-	// If d <= 0, connections are reused forever.
+	// Default is 1 * time.Second
 	connMaxLifetime time.Duration
 }
 
@@ -141,6 +137,16 @@ func configDefault(config ...Config) Config {
 	}
 	if cfg.GCInterval <= 0 {
 		cfg.GCInterval = ConfigDefault.GCInterval
+	}
+	// The pool settings are unexported, so a Config built by the caller never carries them.
+	if cfg.maxOpenConns <= 0 {
+		cfg.maxOpenConns = ConfigDefault.maxOpenConns
+	}
+	if cfg.maxIdleConns <= 0 {
+		cfg.maxIdleConns = ConfigDefault.maxIdleConns
+	}
+	if cfg.connMaxLifetime <= 0 {
+		cfg.connMaxLifetime = ConfigDefault.connMaxLifetime
 	}
 	return cfg
 }

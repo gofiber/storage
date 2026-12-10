@@ -33,6 +33,8 @@ func (s *Storage) Conn() *sql.DB
 ```
 **Note:** Expirations are stored with a one-second granularity and rounded up, so an entry is never dropped before its expiration but may outlive it by up to a second.
 
+**Note:** A storage that creates its own pool opens at most 100 connections to the server and reuses each for up to a second; a call that finds all of them busy waits for one, or for its context to end. For other limits, pass your own `*sql.DB` to `NewFromConnection`.
+
 ### Installation
 MSSQL is tested on the 2 last [Go versions](https://golang.org/dl/) with support for modules. So make sure to initialize one first if you didn't do that yet:
 ```bash

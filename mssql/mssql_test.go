@@ -517,6 +517,11 @@ func Test_MSSQL_ConfigDefault_Overrides(t *testing.T) {
 	require.Equal(t, ConfigDefault.Database, cfg.Database)
 	require.Equal(t, ConfigDefault.Table, cfg.Table)
 	require.Equal(t, ConfigDefault.SslMode, cfg.SslMode)
+
+	// A Config built outside the package cannot set the pool limits, so they fall back too.
+	require.Equal(t, ConfigDefault.maxOpenConns, cfg.maxOpenConns)
+	require.Equal(t, ConfigDefault.maxIdleConns, cfg.maxIdleConns)
+	require.Equal(t, ConfigDefault.connMaxLifetime, cfg.connMaxLifetime)
 }
 
 func Test_MSSQL_ValidateTableName(t *testing.T) {

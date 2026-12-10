@@ -115,5 +115,15 @@ func configDefault(config ...Config) Config {
 	if cfg.GCInterval <= 0 {
 		cfg.GCInterval = ConfigDefault.GCInterval
 	}
+	// The pool settings are unexported, so a Config built by the caller never carries them.
+	if cfg.maxOpenConns <= 0 {
+		cfg.maxOpenConns = ConfigDefault.maxOpenConns
+	}
+	if cfg.maxIdleConns <= 0 {
+		cfg.maxIdleConns = ConfigDefault.maxIdleConns
+	}
+	if cfg.connMaxLifetime <= 0 {
+		cfg.connMaxLifetime = ConfigDefault.connMaxLifetime
+	}
 	return cfg
 }

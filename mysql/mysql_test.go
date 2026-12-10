@@ -543,6 +543,11 @@ func Test_MYSQL_ConfigDefault(t *testing.T) {
 	require.Equal(t, ConfigDefault.Table, cfg.Table)
 	require.Equal(t, ConfigDefault.GCInterval, cfg.GCInterval)
 
+	// A Config built outside the package cannot set the pool limits, so they fall back too.
+	require.Equal(t, ConfigDefault.maxOpenConns, cfg.maxOpenConns)
+	require.Equal(t, ConfigDefault.maxIdleConns, cfg.maxIdleConns)
+	require.Equal(t, ConfigDefault.connMaxLifetime, cfg.connMaxLifetime)
+
 	cfg = configDefault(Config{Host: "h", Port: 1, Database: "d", Table: "t", GCInterval: time.Minute})
 	require.Equal(t, "h", cfg.Host)
 	require.Equal(t, 1, cfg.Port)
