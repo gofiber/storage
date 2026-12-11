@@ -1038,6 +1038,24 @@ func Test_Redis_Increment(t *testing.T) {
 	}
 }
 
+// Counts and deltas beyond 2^53 stay exact, which a Lua number would round.
+func Test_Redis_Increment_LargeValues(t *testing.T) {
+	testStore := newTestStore(t)
+	defer testStore.Close()
+	ctx := context.Background()
+
+	const big = int64(1<<53 + 1)
+	count, _, err := testStore.IncrementWithContext(ctx, "delta", big, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, big, count)
+	require.Equal(t, "9007199254740993", testStore.Conn().Get(ctx, "delta").Val())
+
+	require.NoError(t, testStore.Conn().Set(ctx, "count", "9007199254740992", time.Minute).Err())
+	count, _, err = testStore.IncrementWithContext(ctx, "count", 1, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, big, count)
+}
+
 func Test_Redis_Increment_Expires(t *testing.T) {
 	testStore := newTestStore(t)
 	defer testStore.Close()
