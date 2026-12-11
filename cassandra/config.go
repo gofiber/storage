@@ -22,7 +22,7 @@ type Config struct {
 	Consistency gocql.Consistency
 	// Optional. PoolConfig.HostSelectionPolicy = gocql.TokenAwareHostPolicy(gocql.RoundRobinHostPolicy())
 	// PoolConfig is the Cassandra connection pool configuration. gocql does not support one
-	// HostSelectionPolicy in several sessions, so give each storage a policy of its own.
+	// HostSelectionPolicy in several sessions, so give each storage, and each retry of New, a policy of its own.
 	PoolConfig *gocql.PoolConfig
 	// Optional. Default is false
 	// SslOpts is the SSL options for the Cassandra cluster.
