@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -978,4 +979,153 @@ func Test_Redis_Cluster_DatabaseIsNotIgnored(t *testing.T) {
 		require.ErrorContains(t, store.Set("john", []byte("doe"), 0), "DB index is out of range")
 		require.NoError(t, store.Close())
 	}
+}
+
+func Test_Redis_Increment(t *testing.T) {
+	testStore := newTestStore(t)
+	defer testStore.Close()
+	ctx := context.Background()
+	db := testStore.Conn()
+
+	count, ttl, err := testStore.IncrementWithContext(ctx, "n", -1, time.Minute)
+	require.NoError(t, err)
+	require.Zero(t, count, "a negative delta starts no counter")
+	require.Zero(t, ttl)
+	require.Zero(t, db.Exists(ctx, "n").Val())
+
+	count, ttl, err = testStore.IncrementWithContext(ctx, "n", 2, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), count)
+	require.Equal(t, time.Minute, ttl)
+
+	count, ttl, err = testStore.IncrementWithContext(ctx, "n", -1, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count, "a negative delta credits a live counter")
+	require.LessOrEqual(t, ttl, time.Minute, "a live counter keeps its expiry")
+	require.Positive(t, ttl)
+
+	count, _, err = testStore.IncrementWithContext(ctx, "n", -1, time.Hour)
+	require.NoError(t, err)
+	require.Zero(t, count, "a counter credited back to 0 stays live")
+	count, ttl, err = testStore.IncrementWithContext(ctx, "n", 1, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+	require.LessOrEqual(t, ttl, time.Minute, "counting up from 0 does not reset the expiry")
+
+	// A value without an expiry is no counter: a positive delta replaces it, a negative one keeps it.
+	require.NoError(t, testStore.Set("plain", []byte("41"), 0))
+	count, _, err = testStore.IncrementWithContext(ctx, "plain", -1, time.Minute)
+	require.NoError(t, err)
+	require.Zero(t, count)
+	require.Equal(t, "41", db.Get(ctx, "plain").Val())
+	count, ttl, err = testStore.IncrementWithContext(ctx, "plain", 1, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+	require.Equal(t, time.Minute, ttl)
+
+	require.NoError(t, testStore.Set("text", []byte("doe"), time.Minute))
+	_, _, err = testStore.IncrementWithContext(ctx, "text", 1, time.Minute)
+	require.ErrorContains(t, err, "not an integer", "a live value that is no integer is Redis's error")
+
+	count, ttl, err = testStore.IncrementWithContext(ctx, "", 1, time.Minute)
+	require.NoError(t, err, "an empty key is ignored")
+	require.Zero(t, count)
+	require.Zero(t, ttl)
+
+	for _, exp := range []time.Duration{0, -time.Second} {
+		_, _, err = testStore.IncrementWithContext(ctx, "n", 1, exp)
+		require.ErrorIs(t, err, errIncrementExpiration)
+	}
+}
+
+func Test_Redis_Increment_Expires(t *testing.T) {
+	testStore := newTestStore(t)
+	defer testStore.Close()
+	ctx := context.Background()
+
+	for range 3 {
+		_, _, err := testStore.IncrementWithContext(ctx, "n", 1, 300*time.Millisecond)
+		require.NoError(t, err)
+	}
+	time.Sleep(400 * time.Millisecond)
+	count, ttl, err := testStore.IncrementWithContext(ctx, "n", 1, 300*time.Millisecond)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count, "an expired counter starts over")
+	require.Equal(t, 300*time.Millisecond, ttl)
+
+	count, ttl, err = testStore.IncrementWithContext(ctx, "sub", 1, time.Microsecond)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+	require.Equal(t, time.Millisecond, ttl, "a sub-millisecond expiry rounds up to 1ms; PEXPIRE 0 would delete the key")
+}
+
+func Test_Redis_Increment_ContextCanceled(t *testing.T) {
+	testStore := newTestStore(t)
+	defer testStore.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, err := testStore.IncrementWithContext(ctx, "n", 1, time.Minute)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func Test_Redis_Increment_Closed(t *testing.T) {
+	testStore := newTestStore(t)
+	require.NoError(t, testStore.Close())
+	_, _, err := testStore.IncrementWithContext(context.Background(), "n", 1, time.Minute)
+	require.ErrorIs(t, err, ErrClosed)
+}
+
+// Increments from several clients, as several application instances hold, are never lost: each caller
+// sees a distinct count, and the counter ends at their total.
+func Test_Redis_Increment_ConcurrentClients(t *testing.T) {
+	const clients, workers, perWorker = 3, 16, 25
+	cfg := newConfigFromContainer(t)
+	stores := make([]*Storage, clients)
+	for i := range stores {
+		store := New(cfg)
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		stores[i] = store
+	}
+
+	total := clients * workers * perWorker
+	seen := make([]bool, total+1)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, store := range stores {
+		for range workers {
+			wg.Go(func() {
+				for range perWorker {
+					count, _, err := store.IncrementWithContext(context.Background(), "shared", 1, time.Minute)
+					if err != nil || count < 1 || count > int64(total) {
+						t.Errorf("increment: count %d, err %v", count, err)
+						return
+					}
+					mu.Lock()
+					if seen[count] {
+						t.Errorf("count %d returned twice", count)
+					}
+					seen[count] = true
+					mu.Unlock()
+				}
+			})
+		}
+	}
+	wg.Wait()
+	require.Equal(t, fmt.Sprint(total), stores[0].Conn().Get(context.Background(), "shared").Val())
+}
+
+func Benchmark_Redis_Increment(b *testing.B) {
+	testStore := newTestStore(b)
+	defer testStore.Close()
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	var err error
+	for b.Loop() {
+		_, _, err = testStore.IncrementWithContext(ctx, "n", 1, time.Minute)
+	}
+
+	require.NoError(b, err)
 }

@@ -207,6 +207,64 @@ func (s *Storage) Delete(key string) error {
 	return s.DeleteWithContext(context.Background(), key)
 }
 
+// errIncrementExpiration is returned by IncrementWithContext for an expiration that is not positive.
+var errIncrementExpiration = errors.New("redis: increment needs a positive expiration")
+
+// incrementScript adds ARGV[1] to the counter under KEYS[1] in one step on the
+// server, so concurrent callers on any number of clients never lose an
+// increment. A key without a value (PTTL -2) or without an expiry (-1) holds no
+// live counter: a delta below 1 then stores nothing, and any other replaces it
+// with a counter that INCRBY starts at the delta and PEXPIRE gives the expiry
+// ARGV[2], in milliseconds. A live counter keeps its expiry: the expiry is only
+// set when this call created the counter, never because the count happens to
+// equal the delta again. It returns the count and the milliseconds left.
+var incrementScript = redis.NewScript(`
+local ttl = redis.call('PTTL', KEYS[1])
+local delta = tonumber(ARGV[1])
+if ttl < 0 then
+  if delta < 1 then
+    return {0, 0}
+  end
+  if ttl == -1 then
+    redis.call('DEL', KEYS[1])
+  end
+end
+local count = redis.call('INCRBY', KEYS[1], delta)
+if ttl < 0 then
+  ttl = tonumber(ARGV[2])
+  redis.call('PEXPIRE', KEYS[1], ttl)
+end
+return {count, ttl}
+`)
+
+// IncrementWithContext atomically adds delta to the counter under key and
+// returns the new count and the time left until the counter expires, the
+// optional fiber.IncrementStorage capability. A key without a live counter
+// starts one at delta that expires after exp, which must be positive, unless
+// delta is below 1: then nothing is stored and 0 and 0 are returned. The expiry
+// of a live counter never changes, and Redis keeps it, so every client sharing
+// the server sees the same window. A key holding a value that is not an integer
+// returns the error Redis gives. An empty key is ignored.
+func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
+	if s.closed.Load() {
+		return 0, 0, ErrClosed
+	}
+	if len(key) == 0 {
+		return 0, 0, nil
+	}
+	if exp <= 0 {
+		return 0, 0, errIncrementExpiration
+	}
+	res, err := incrementScript.Run(ctx, s.db, []string{key}, delta, max(exp.Milliseconds(), 1)).Int64Slice()
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(res) != 2 {
+		return 0, 0, fmt.Errorf("redis: unexpected increment reply %v", res)
+	}
+	return res[0], time.Duration(res[1]) * time.Millisecond, nil
+}
+
 // ResetWithContext all keys with context
 func (s *Storage) ResetWithContext(ctx context.Context) error {
 	if s.closed.Load() {
