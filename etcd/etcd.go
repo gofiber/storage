@@ -118,8 +118,6 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 // revokeTimeout bounds a revoke, so an unresponsive server cannot hang the caller.
 const revokeTimeout = 5 * time.Second
 
-// revoke drops a lease left without a key, best effort. Leases granted here hold one key; a lease another
-// writer attached to more keys deletes those keys too.
 // revokeUnlessHeld revokes the lease of a Put that returned an error, unless key is on it: a Put can take effect and
 // still report an error, when its deadline passes after the commit for one, and revoking the lease would then
 // delete the entry. If that cannot be told, the lease is left to expire with its TTL.
@@ -134,6 +132,8 @@ func (s *Storage) revokeUnlessHeld(ctx context.Context, key string, id clientv3.
 	_, _ = s.db.Revoke(ctx, id)
 }
 
+// revoke drops a lease left without a key, best effort. Leases granted here hold one key; a lease another
+// writer attached to more keys deletes those keys too.
 func (s *Storage) revoke(ctx context.Context, id clientv3.LeaseID) {
 	if id == clientv3.NoLease {
 		return
