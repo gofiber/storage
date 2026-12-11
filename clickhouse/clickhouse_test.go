@@ -430,6 +430,16 @@ func Test_Delete_Distributed(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, value)
 	}
+
+	// Every key is deleted now, so another Reset writes no tombstone.
+	countRows := func() uint64 {
+		var rows uint64
+		require.NoError(t, local.session.QueryRow(context.Background(), "SELECT count() FROM kv_local").Scan(&rows))
+		return rows
+	}
+	rows := countRows()
+	require.NoError(t, client.Reset())
+	require.Equal(t, rows, countRows())
 }
 
 // TRUNCATE on a Distributed table leaves its local tables alone, so Reset and Clean end every key with a tombstone.
