@@ -23,6 +23,10 @@ var ErrClosed = errors.New("surrealdb: storage is closed")
 // ErrInvalidKey is returned by Set for a key a record ID cannot hold.
 var ErrInvalidKey = errors.New("surrealdb: key must be valid UTF-8")
 
+// errPageRefused ends a pass in which every record of a full page was being written, as reading it again would
+// find the same records and the pages after it would stay.
+var errPageRefused = errors.New("surrealdb: every record of a page was being written")
+
 // Storage interface that is implemented by storage providers
 type Storage struct {
 	db       *surrealdb.DB
@@ -527,7 +531,8 @@ func (s *Storage) cleanupExpired(ctx context.Context) {
 }
 
 // deletePages reads the IDs selectQuery lists a page at a time and deletes each page with deleteQuery, both with
-// vars bound, until a page is short, nothing of a page could be deleted, or maxPages pages are done, unless zero.
+// vars bound, until a page is short or maxPages pages are done, unless zero. A full page of which nothing could be
+// deleted ends it with errPageRefused.
 // Without a deadline on ctx each statement gets a call timeout of its own, so the whole may take longer.
 func (s *Storage) deletePages(ctx context.Context, selectQuery, deleteQuery string, vars map[string]any, maxPages int) error {
 	for page := 0; maxPages == 0 || page < maxPages; page++ {
@@ -539,9 +544,11 @@ func (s *Storage) deletePages(ctx context.Context, selectQuery, deleteQuery stri
 		if err != nil {
 			return err
 		}
-		// A short page was the last; one of which nothing could be deleted would only be read again.
-		if len(ids) < pageSize || deleted == 0 {
+		if len(ids) < pageSize {
 			return nil
+		}
+		if deleted == 0 {
+			return errPageRefused
 		}
 	}
 	return nil
