@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -579,6 +580,161 @@ func Test_Badger_Garbage_Collector_Reclaims_Below_The_Base_Level(t *testing.T) {
 	require.Len(t, result, 200)
 }
 
+func Test_Badger_Garbage_Collector_Keeps_Deletions_When_The_Last_Level_Empties(t *testing.T) {
+	dir := t.TempDir()
+
+	store := New(Config{
+		Database:      dir,
+		BadgerOptions: testOptions(dir).WithBaseLevelSize(1 << 20).WithBaseTableSize(64 << 10),
+		GCInterval:    time.Hour,
+	})
+	defer store.Close() //nolint:errcheck // best effort cleanup
+
+	cache := func(from, to int, exp time.Duration) {
+		for i := from; i < to; i++ {
+			page := make([]byte, 200)
+			_, _ = rand.Read(page) // incompressible, so the level outgrows BaseLevelSize
+			require.NoError(t, store.Set(fmt.Sprintf("page%04d", i), page, exp))
+		}
+	}
+	collect := func() {
+		store.vlogWritten.Store(store.vlogFileSize) // as after a value-log file's worth of large values
+		store.collect()
+	}
+
+	// Beyond BaseLevelSize on the last level, so the next flush compacts into the level above it.
+	cache(1000, 7000, time.Minute)
+	collect()
+	levels := store.db.Levels()
+	require.False(t, levels[len(levels)-1].IsBaseLevel, "the LSM must span more than one level")
+
+	// Several tables above the last level, which replace every page below; those in the middle of the key space
+	// go down first and empty it once everything has expired, before the tables at either end, one holding the
+	// session, have moved.
+	cache(0, 8000, time.Second)
+	require.NoError(t, store.Set("session", []byte("user"), 0))
+	require.Eventually(t, func() bool {
+		first, err1 := store.Get("page0000")
+		second, err2 := store.Get("page7999")
+		return err1 == nil && err2 == nil && first == nil && second == nil
+	}, 6*time.Second, 50*time.Millisecond)
+	collect()
+	levels = store.db.Levels()
+	for _, level := range levels[:len(levels)-1] {
+		require.Zero(t, level.NumTables, "level %d is left above an empty last level", level.Level)
+	}
+
+	// Compacted past a level still holding the session, the deletion would be dropped and the session return.
+	require.NoError(t, store.Delete("session"))
+	collect()
+	result, err := store.Get("session")
+	require.NoError(t, err)
+	require.Nil(t, result, "a deleted key came back")
+}
+
+// newFlattenUnderWrites returns a storage with several MiB on its last level and four writers that fill a memtable
+// every few milliseconds, each putting a table on level 0 again, and a function that stops them.
+func newFlattenUnderWrites(t *testing.T) (*Storage, func()) {
+	t.Helper()
+
+	dir := t.TempDir()
+	store := New(Config{
+		Database: dir,
+		BadgerOptions: testOptions(dir).WithValueThreshold(1 << 10).WithValueLogFileSize(1 << 20).
+			WithMemTableSize(256 << 10).WithBaseTableSize(64 << 10).WithBaseLevelSize(256 << 10),
+		GCInterval: time.Hour,
+	})
+	t.Cleanup(func() { _ = store.Close() }) //nolint:errcheck // best effort cleanup
+
+	// Moving level 0 down into this takes longer than the writers take to fill a memtable.
+	val := make([]byte, 512)
+	for i := range 8 << 11 {
+		_, _ = rand.Read(val) // incompressible
+		require.NoError(t, store.Set(fmt.Sprintf("old%05d", i), val, time.Hour))
+	}
+	store.vlogWritten.Store(store.vlogFileSize)
+	store.collect()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Go(func() {
+			val := make([]byte, 512)
+			_, _ = rand.Read(val)
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err := store.Set(fmt.Sprintf("new%d-%09d", w, i), val, time.Minute); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	var once sync.Once
+	stopWriters := func() {
+		once.Do(func() {
+			close(stop)
+			wg.Wait()
+		})
+	}
+	t.Cleanup(stopWriters)
+
+	return store, stopWriters
+}
+
+func Test_Badger_Garbage_Collector_Flatten_Ends_Under_Writes(t *testing.T) {
+	store, stopWriters := newFlattenUnderWrites(t)
+	store.flattenWindow = 200 * time.Millisecond
+
+	// Flatten moves the uppermost level down first and returns once a single level holds data, which never
+	// happens while each memtable the writers fill puts a table on level 0.
+	store.vlogWritten.Store(store.vlogFileSize)
+	collected := make(chan struct{})
+	go func() {
+		store.collect()
+		close(collected)
+	}()
+
+	select {
+	case <-collected:
+	case <-time.After(10 * time.Second):
+		stopWriters()
+		<-collected
+		t.Fatal("Flatten ran on for as long as writes arrived")
+	}
+}
+
+func Test_Badger_Garbage_Collector_Flatten_Ends_When_Close_Waits(t *testing.T) {
+	store, stopWriters := newFlattenUnderWrites(t)
+	require.Equal(t, maxFlattenWindow, store.flattenWindow)
+
+	store.vlogWritten.Store(store.vlogFileSize)
+	collected := make(chan struct{})
+	go func() {
+		store.collect()
+		close(collected)
+	}()
+	time.Sleep(300 * time.Millisecond)
+
+	// What Close does before anything else: it stops the collector and waits for it, while writes still arrive.
+	store.stopOnce.Do(func() {
+		close(store.done)
+		<-store.stopped
+	})
+
+	select {
+	case <-collected:
+	case <-time.After(maxFlattenWindow / 2):
+		stopWriters()
+		<-collected
+		t.Fatal("Close waited out the window while Flatten ran under writes")
+	}
+}
+
 func Test_Badger_Garbage_Collector_Does_Not_Flush_A_Fresh_Store(t *testing.T) {
 	dir := t.TempDir()
 
@@ -603,6 +759,10 @@ func (h *logHook) Infof(format string, _ ...any) {
 	if strings.HasPrefix(format, h.prefix) {
 		h.once.Do(h.fn)
 	}
+}
+
+func (h *logHook) Errorf(format string, args ...any) {
+	h.Infof(format, args...)
 }
 
 func Test_Badger_Reset_Waits_For_Flatten(t *testing.T) {
@@ -725,6 +885,112 @@ func Test_Badger_Close_Waits_For_Reset(t *testing.T) {
 	require.True(t, store.isClosed())
 }
 
+func Test_Badger_Close_Waits_For_Operations(t *testing.T) {
+	store := newTestStore(t)
+
+	// Held as by a Get, Set or Delete inside its transaction.
+	store.inUse.RLock()
+	closeErr := make(chan error, 1)
+	go func() { closeErr <- store.Close() }()
+	time.Sleep(50 * time.Millisecond)
+	require.False(t, store.isClosed(), "Close latched during an operation")
+	store.inUse.RUnlock()
+
+	require.NoError(t, <-closeErr)
+	require.True(t, store.isClosed())
+	require.ErrorIs(t, store.Set("key", []byte("value"), 0), ErrClosed)
+}
+
+func Test_Badger_Close_During_Operations(t *testing.T) {
+	for range 20 {
+		dir := t.TempDir()
+		store := New(Config{Database: dir, BadgerOptions: testOptions(dir), GCInterval: time.Hour})
+
+		// Badger panics when closed under a transaction, which would take the test binary down.
+		errs := make(chan error, 8)
+		for i := range 8 {
+			go func() {
+				key := fmt.Sprintf("key%d", i)
+				for {
+					if _, err := store.Get(key); err != nil {
+						errs <- err
+						return
+					}
+					if err := store.Set(key, []byte("value"), time.Minute); err != nil {
+						errs <- err
+						return
+					}
+					if i == 0 {
+						if err := store.Delete(key); err != nil {
+							errs <- err
+							return
+						}
+					}
+				}
+			}()
+		}
+		time.Sleep(5 * time.Millisecond)
+
+		require.NoError(t, store.Close())
+		for range 8 {
+			require.ErrorIs(t, <-errs, ErrClosed)
+		}
+	}
+}
+
+func Test_Badger_Close_And_Reset_During_Operations(t *testing.T) {
+	for range 10 {
+		dir := t.TempDir()
+		// Values in the value log and a busy collector, so rewrites, flushes and DropAll all meet the operations.
+		store := New(Config{
+			Database:      dir,
+			BadgerOptions: testOptions(dir).WithValueThreshold(1 << 10).WithValueLogFileSize(1 << 20),
+			GCInterval:    10 * time.Millisecond,
+		})
+
+		val := bytes.Repeat([]byte("x"), 2<<10)
+		errs := make(chan error, 9)
+		for i := range 8 {
+			go func() {
+				key := fmt.Sprintf("key%d", i)
+				for {
+					if err := store.Set(key, val, time.Minute); err != nil {
+						errs <- err
+						return
+					}
+					if result, err := store.Get(key); err != nil {
+						errs <- err
+						return
+					} else if result != nil && !bytes.Equal(result, val) {
+						errs <- fmt.Errorf("key%d read another value", i)
+						return
+					}
+					if i%2 == 0 {
+						if err := store.Delete(key); err != nil {
+							errs <- err
+							return
+						}
+					}
+				}
+			}()
+		}
+		go func() {
+			for {
+				if err := store.Reset(); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+		time.Sleep(50 * time.Millisecond)
+
+		require.NoError(t, store.Close())
+		for range 9 {
+			require.ErrorIs(t, <-errs, ErrClosed)
+		}
+	}
+}
+
 func Test_Badger_Garbage_Collector_Flush_Keeps_Writes_Working(t *testing.T) {
 	dir := t.TempDir()
 
@@ -774,6 +1040,167 @@ func Test_Badger_Garbage_Collector_Flush_Keeps_Writes_Working(t *testing.T) {
 	for err := range errs {
 		require.NoError(t, err)
 	}
+}
+
+// newLostValueStore returns a storage whose "lost" key points into a value-log file that is gone: what a Get
+// that has looked its key up finds once a rewrite or a DropAll has deleted the file.
+func newLostValueStore(t *testing.T, opts func(badger.Options) badger.Options) *Storage {
+	t.Helper()
+	return newLostValueStoreOf(t, 64<<10, opts)
+}
+
+// newLostValueStoreOf is newLostValueStore with a "lost" value of the given size.
+func newLostValueStoreOf(t *testing.T, size int, opts func(badger.Options) badger.Options) *Storage {
+	t.Helper()
+
+	dir := t.TempDir()
+	cfg := Config{
+		Database:      dir,
+		BadgerOptions: opts(testOptions(dir).WithValueThreshold(1 << 10).WithValueLogFileSize(1 << 20)),
+		GCInterval:    time.Hour,
+	}
+
+	// More than a value-log file's worth, so the first file is no longer the one Badger writes to.
+	store := New(cfg)
+	require.NoError(t, store.Set("lost", bytes.Repeat([]byte("v"), size), 0))
+	for i := range 20 {
+		require.NoError(t, store.Set(fmt.Sprintf("key%d", i), make([]byte, 64<<10), 0))
+	}
+	require.NoError(t, store.Close())
+	require.NoError(t, os.Remove(filepath.Join(dir, "000001.vlog")))
+
+	store = New(cfg)
+	t.Cleanup(func() { _ = store.Close() }) //nolint:errcheck // best effort cleanup
+
+	return store
+}
+
+func Test_Badger_Get_Unreadable_Value(t *testing.T) {
+	// testOptions has no logger, like the storage's default: Badger dereferences a nil one when the read fails.
+	store := newLostValueStore(t, func(opts badger.Options) badger.Options { return opts })
+
+	result, err := store.Get("lost")
+	require.ErrorIs(t, err, ErrValueUnreadable)
+	require.Nil(t, result)
+
+	result, err = store.Get("key19")
+	require.NoError(t, err)
+	require.Len(t, result, 64<<10)
+}
+
+func Test_Badger_Get_Unreadable_Small_Value(t *testing.T) {
+	// ValueSize only estimates the header of a value-log entry, and puts a one-byte value at zero or below.
+	store := newLostValueStoreOf(t, 1, func(opts badger.Options) badger.Options { return opts.WithValueThreshold(1) })
+
+	result, err := store.Get("lost")
+	require.ErrorIs(t, err, ErrValueUnreadable)
+	require.Nil(t, result)
+}
+
+func Test_Badger_Get_Empty_Value_Is_Not_Unreadable(t *testing.T) {
+	// Set ignores empty values, but Conn() can write one: held inline, or with a ValueThreshold of zero in the value
+	// log, with an expiration or without. Either way it reads back as empty.
+	for _, threshold := range []int64{1 << 10, 0} {
+		dir := t.TempDir()
+		store := New(Config{Database: dir, BadgerOptions: testOptions(dir).WithValueThreshold(threshold)})
+		require.NoError(t, store.Conn().Update(func(txn *badger.Txn) error {
+			if err := txn.Set([]byte("empty"), nil); err != nil {
+				return err
+			}
+			return txn.SetEntry(badger.NewEntry([]byte("empty-expiring"), nil).WithTTL(time.Hour))
+		}))
+
+		for _, key := range []string{"empty", "empty-expiring"} {
+			result, err := store.Get(key)
+			require.NoError(t, err, "threshold %d, %s", threshold, key)
+			require.Empty(t, result)
+		}
+		require.NoError(t, store.Close())
+	}
+}
+
+func Test_Badger_Get_Retries_A_Moved_Value(t *testing.T) {
+	var store *Storage
+	moved := bytes.Repeat([]byte("x"), 64<<10)
+	// Badger logs the failed read while Get is still running. By then a rewrite has written the value to a newer
+	// file, which the Set stands in for.
+	hook := &logHook{prefix: "Unable to read"}
+	hook.fn = func() {
+		_ = store.Set("lost", moved, 0) //nolint:errcheck // a failure shows in the Get
+	}
+	store = newLostValueStore(t, func(opts badger.Options) badger.Options { return opts.WithLogger(hook) })
+
+	result, err := store.Get("lost")
+	require.NoError(t, err)
+	require.Equal(t, moved, result, "Get reported a live key as missing")
+}
+
+func Test_Badger_Reset_Waits_For_Get(t *testing.T) {
+	var store *Storage
+	var resetDone, resetDuringGet atomic.Bool
+	hook := &logHook{prefix: "Unable to read"}
+	hook.fn = func() {
+		go func() {
+			_ = store.Reset() //nolint:errcheck // only its timing matters
+			resetDone.Store(true)
+		}()
+		time.Sleep(100 * time.Millisecond)
+		resetDuringGet.Store(resetDone.Load())
+	}
+	store = newLostValueStore(t, func(opts badger.Options) badger.Options { return opts.WithLogger(hook) })
+
+	_, _ = store.Get("lost") //nolint:errcheck // only its timing matters
+
+	require.Eventually(t, resetDone.Load, 5*time.Second, 10*time.Millisecond, "Badger never logged a failed read")
+	// DropAll numbers the value-log files from 1 again, so the pointer a Get holds could read another key's value.
+	require.False(t, resetDuringGet.Load(), "Reset ran during a Get")
+}
+
+func Test_Badger_Get_During_Value_Log_Rewrite(t *testing.T) {
+	dir := t.TempDir()
+
+	store := New(Config{
+		Database:      dir,
+		BadgerOptions: testOptions(dir).WithValueThreshold(1 << 10).WithValueLogFileSize(1 << 20),
+		GCInterval:    50 * time.Millisecond,
+	})
+	defer store.Close() //nolint:errcheck // best effort cleanup
+
+	live := bytes.Repeat([]byte("x"), 2<<10)
+	for i := range 64 {
+		require.NoError(t, store.Set(fmt.Sprintf("live%d", i), live, 0))
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	var failed atomic.Int64
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for i := 0; time.Now().Before(deadline); i++ {
+				if result, err := store.Get(fmt.Sprintf("live%d", i%64)); err != nil || !bytes.Equal(result, live) {
+					failed.Add(1)
+				}
+			}
+		})
+	}
+	// Short-lived keys fill value-log files with garbage, and a live key saved again now and then leaves each file
+	// something to move, so the collector keeps rewriting files the readers have pointers into.
+	for w := range 2 {
+		wg.Go(func() {
+			for i := 0; time.Now().Before(deadline); i++ {
+				key := fmt.Sprintf("garbage%d-%d", w, i)
+				if store.Set(key, live, 0) != nil || store.Delete(key) != nil {
+					failed.Add(1)
+				}
+				if i%50 == 0 && store.Set(fmt.Sprintf("live%d", i/50%64), live, 0) != nil {
+					failed.Add(1)
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	require.Zero(t, failed.Load(), "Get of a live key failed while the collector rewrote value-log files")
 }
 
 func Test_Badger_Config_Defaults(t *testing.T) {

@@ -709,3 +709,184 @@ func Test_SQLite3_Close_BorrowedHandleClosed(t *testing.T) {
 	require.NoError(t, store.Close())
 	require.NoError(t, store.Close())
 }
+
+// tableIndexes returns the names of the indexes on table, leaving out the primary key's own.
+func tableIndexes(t *testing.T, db *sql.DB, table string) []string {
+	t.Helper()
+
+	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL;`, table)
+	require.NoError(t, err)
+	defer rows.Close() //nolint:errcheck // read to the end below
+
+	var names []string
+	for rows.Next() {
+		var name string
+		require.NoError(t, rows.Scan(&name))
+		names = append(names, name)
+	}
+	require.NoError(t, rows.Err())
+
+	return names
+}
+
+// gcPlan returns how SQLite runs the storage's garbage collection statement.
+func gcPlan(t *testing.T, store *Storage) string {
+	t.Helper()
+
+	var id, parent, notUsed int
+	var detail string
+	require.NoError(t, store.Conn().QueryRow("EXPLAIN QUERY PLAN "+store.sqlGC, time.Now().Unix()).Scan(&id, &parent, &notUsed, &detail))
+
+	return detail
+}
+
+func Test_SQLite3_Expiry_Index_Per_Table(t *testing.T) {
+	// SQLite names indexes per database file, so under one name for all tables only the first table
+	// of a file got an index and garbage collection read every row of the others.
+	path := filepath.Join(t.TempDir(), "fiber.sqlite3")
+
+	// Each table is opened twice: a restart must not index it again.
+	for _, table := range []string{"sessions", "cache", "sessions", "cache"} {
+		store := New(Config{Database: path, Table: table})
+
+		require.Contains(t, gcPlan(t, store), "USING INDEX", "garbage collection of table %s", table)
+		require.Len(t, tableIndexes(t, store.Conn(), table), 1, "indexes of table %s", table)
+		require.NoError(t, store.Close())
+	}
+}
+
+func Test_SQLite3_Expiry_Index_Migration(t *testing.T) {
+	// A file as earlier versions left it: the index is called e and belongs to the table created first.
+	db := openTempDB(t)
+	for _, query := range []string{
+		fmt.Sprintf(initQuery[0], "sessions"),
+		`CREATE INDEX IF NOT EXISTS e ON sessions (e);`,
+		fmt.Sprintf(initQuery[0], "cache"),
+		`CREATE INDEX IF NOT EXISTS e ON cache (e);`,
+		`INSERT INTO cache (k, v, e) VALUES ('john', 'doe', 0);`,
+	} {
+		_, err := db.Exec(query)
+		require.NoError(t, err)
+	}
+	require.Equal(t, []string{"e"}, tableIndexes(t, db, "sessions"))
+	require.Empty(t, tableIndexes(t, db, "cache"))
+
+	// The table that owns the old index keeps it and gets no second one, the other gets its own.
+	for table, index := range map[string]string{"sessions": "e", "cache": "idx_cache_e"} {
+		store := NewFromConnection(db, Config{Table: table})
+
+		require.Equal(t, []string{index}, tableIndexes(t, db, table))
+		require.Contains(t, gcPlan(t, store), "USING INDEX "+index)
+		require.NoError(t, store.Close())
+	}
+
+	store := NewFromConnection(db, Config{Table: "cache"})
+	defer store.Close() //nolint:errcheck // best effort cleanup
+
+	val, err := store.Get("john")
+	require.NoError(t, err)
+	require.Equal(t, []byte("doe"), val)
+}
+
+// A partial index on e cannot serve the collector's delete, so the table still gets a full one.
+func Test_SQLite3_Expiry_Index_Ignores_Partial(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "partial.sqlite3")
+	db, err := sql.Open("sqlite3", path)
+	require.NoError(t, err)
+	_, err = db.Exec(`CREATE TABLE fiber_storage (k VARCHAR(64) PRIMARY KEY NOT NULL DEFAULT '', v BLOB NOT NULL, e BIGINT NOT NULL DEFAULT '0');
+		CREATE INDEX e_partial ON fiber_storage (e) WHERE e > 100;`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	store := New(Config{Database: path})
+	defer store.Close() //nolint:errcheck // best effort cleanup
+
+	var n int
+	require.NoError(t, store.Conn().QueryRow(`SELECT COUNT(*) FROM pragma_index_list('fiber_storage') WHERE name = 'idx_fiber_storage_e'`).Scan(&n))
+	require.Equal(t, 1, n)
+}
+
+// The switch to queued reads waits for the reads already outside the queue, but a caller whose context ends
+// meanwhile returns instead of holding the write queue until those reads are done.
+func Test_SQLite3_QueueReads_Honours_Context(t *testing.T) {
+	store := New(Config{Database: "file:" + filepath.Join(t.TempDir(), "drain.sqlite3") + "?_journal_mode=WAL"})
+	defer store.Close() //nolint:errcheck // best effort cleanup
+	require.True(t, store.walReads)
+
+	// Stands for a Get outside the queue that has not consumed its row yet.
+	require.True(t, store.skipQueue())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- store.queueReads(ctx) }()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(5 * time.Second):
+		t.Fatal("queueReads did not return when its context ended")
+	}
+	require.False(t, store.skipQueue(), "a read after the switch queues")
+
+	// Once the read is done, the switch completes.
+	store.unqueued.RUnlock()
+	require.NoError(t, store.queueReads(context.Background()))
+}
+
+func Test_SQLite3_WAL_Shared_Cache(t *testing.T) {
+	// Connections that share a cache lock tables among themselves even in WAL mode, so reads cannot stay outside the queue.
+	for name, open := range map[string]func(t *testing.T, dsn string) *Storage{
+		"New": func(_ *testing.T, dsn string) *Storage { return New(Config{Database: dsn}) },
+		"NewFromConnection": func(t *testing.T, dsn string) *Storage {
+			db, err := sql.Open("sqlite3", dsn)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+			return NewFromConnection(db)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := open(t, "file:"+filepath.Join(t.TempDir(), "fiber.sqlite3")+"?cache=shared&_journal_mode=WAL")
+			defer store.Close() //nolint:errcheck // best effort cleanup
+			require.True(t, store.walReads)
+			require.NoError(t, store.Set("john", []byte("doe"), 0))
+
+			const readers = 8
+			stop := make(chan struct{})
+			getErrs := make(chan error, readers)
+
+			var wg sync.WaitGroup
+			for range readers {
+				wg.Go(func() {
+					for {
+						select {
+						case <-stop:
+							return
+						default:
+						}
+						if val, err := store.Get("john"); err != nil || string(val) != "doe" {
+							getErrs <- fmt.Errorf("get john: %q, %w", val, err)
+							return
+						}
+					}
+				})
+			}
+
+			var setErr error
+			for range 2000 {
+				if setErr = store.Set("jane", []byte("doe"), 0); setErr != nil {
+					break
+				}
+			}
+			delErr := store.Delete("jane")
+			close(stop)
+			wg.Wait()
+			close(getErrs)
+
+			require.NoError(t, setErr)
+			require.NoError(t, delErr)
+			for err := range getErrs {
+				require.NoError(t, err)
+			}
+		})
+	}
+}

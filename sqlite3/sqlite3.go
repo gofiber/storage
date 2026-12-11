@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
+	sqlite3driver "github.com/mattn/go-sqlite3"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -33,6 +33,11 @@ type Storage struct {
 	queue *semaphore.Weighted
 	// In WAL mode a read never waits for the writer, so Get skips the queue.
 	walReads bool
+	// Unless the connections share a cache (cache=shared): those lock tables among themselves in every journal
+	// mode. Only SQLITE_LOCKED_SHAREDCACHE tells, so the first one sets sharedCache and Get queues from then on.
+	// A Get outside the queue holds unqueued shared, so whoever takes it exclusively has waited for those under way.
+	unqueued    sync.RWMutex
+	sharedCache atomic.Bool
 
 	sqlSelect string
 	sqlInsert string
@@ -49,8 +54,13 @@ var (
 			v  BLOB NOT NULL,
 			e  BIGINT NOT NULL DEFAULT '0'
 		);`,
-		`CREATE INDEX IF NOT EXISTS e ON %s (e);`,
 	}
+	// Counts the table's indexes that lead with e, whatever their name: earlier versions called the index e.
+	// A partial index cannot serve the collector's delete, so it does not count.
+	expiryIndexQuery = `SELECT COUNT(*) FROM pragma_index_list(?) AS l, pragma_index_info(l.name) AS i
+		WHERE l.partial = 0 AND i.seqno = 0 AND i.name = 'e';`
+	// SQLite names indexes per database file, not per table, so the name carries the table's.
+	createExpiryIndexQuery = `CREATE INDEX IF NOT EXISTS idx_%[1]s_e ON %[1]s (e);`
 )
 
 // New creates a new storage
@@ -132,6 +142,19 @@ func newStorage(db *sql.DB, ownsDB bool, cfg Config) *Storage {
 		}
 	}
 
+	// Garbage collection deletes by e, so without an index on it every run reads the whole table.
+	var indexes int
+	if err := db.QueryRow(expiryIndexQuery, cfg.Table).Scan(&indexes); err != nil {
+		closeOwned()
+		panic(err)
+	}
+	if indexes == 0 {
+		if _, err := db.Exec(fmt.Sprintf(createExpiryIndexQuery, cfg.Table)); err != nil {
+			closeOwned()
+			panic(err)
+		}
+	}
+
 	var journalMode string
 	if err := db.QueryRow("PRAGMA journal_mode").Scan(&journalMode); err != nil {
 		closeOwned()
@@ -173,14 +196,26 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		data       = []byte{}
 		exp  int64 = 0
 	)
-	if !s.walReads {
+	skipped := s.skipQueue()
+	if !skipped {
 		if err := s.queue.Acquire(ctx, 1); err != nil {
 			return nil, err
 		}
 		// Released after Scan: the read lock on the file is held until the row is consumed.
 		defer s.queue.Release(1)
 	}
-	if err := s.db.QueryRowContext(ctx, s.sqlSelect, key).Scan(&data, &exp); err != nil {
+	err := s.db.QueryRowContext(ctx, s.sqlSelect, key).Scan(&data, &exp)
+	if skipped {
+		s.unqueued.RUnlock()
+		if isSharedCacheLock(err) {
+			// A write holds the table: wait for it in the queue, as every later read will.
+			if err := s.queueReads(ctx); err != nil {
+				return nil, err
+			}
+			return s.GetWithContext(ctx, key)
+		}
+	}
+	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
@@ -260,7 +295,55 @@ func (s *Storage) write(ctx context.Context, query string, args ...any) error {
 	}
 	defer s.queue.Release(writeWeight)
 	_, err := s.db.ExecContext(ctx, query, args...)
+	if s.walReads && isSharedCacheLock(err) {
+		// A read outside the queue holds the table: run again once those are done, with the later ones queued behind.
+		if err := s.queueReads(ctx); err != nil {
+			return err
+		}
+		_, err = s.db.ExecContext(ctx, query, args...)
+	}
 	return err
+}
+
+// skipQueue reports whether a read may run outside the queue; if so, the caller holds unqueued shared and
+// releases it once the row is consumed.
+func (s *Storage) skipQueue() bool {
+	if !s.walReads || s.sharedCache.Load() {
+		return false
+	}
+	s.unqueued.RLock()
+	// queueReads sets the flag before it takes the lock, so a read that got the lock after that queues instead.
+	if s.sharedCache.Load() {
+		s.unqueued.RUnlock()
+		return false
+	}
+	return true
+}
+
+// queueReads ends the skipping for good and returns once the reads that were outside the queue are done, or with
+// ctx's error if it ends first: those reads go on, and the next caller waits for them again.
+func (s *Storage) queueReads(ctx context.Context) error {
+	s.sharedCache.Store(true)
+	drained := make(chan struct{})
+	go func() {
+		// Taking the lock exclusively waits for the reads that hold it shared; it ends when the slowest one does.
+		s.unqueued.Lock()
+		s.unqueued.Unlock() //nolint:staticcheck // the empty critical section is the wait
+		close(drained)
+	}()
+	select {
+	case <-drained:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// isSharedCacheLock reports SQLITE_LOCKED_SHAREDCACHE, the conflict between connections that share a cache:
+// unlike SQLITE_BUSY it is returned at once, without the busy timeout.
+func isSharedCacheLock(err error) bool {
+	sqliteErr, ok := errors.AsType[sqlite3driver.Error](err)
+	return ok && sqliteErr.ExtendedCode == sqlite3driver.ErrLockedSharedCache
 }
 
 // Reset all entries, including unexpired ones

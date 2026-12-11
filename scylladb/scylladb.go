@@ -8,12 +8,19 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/gocql/gocql"
 )
 
 // ErrClosed is returned by every operation attempted after Close; a borrowed session stays open, so the latch is the only signal.
 var ErrClosed = errors.New("scylladb: storage is closed")
+
+// ErrInvalidKey is returned by Set for a key the text key column cannot store.
+var ErrInvalidKey = errors.New("scylladb: key must be valid UTF-8 and at most 65535 bytes long")
+
+// maxKeyLen is the most a partition key can hold: its length is stored in 16 bits.
+const maxKeyLen = 65535
 
 // Storage interface that is implemented by storage providers
 type Storage struct {
@@ -27,6 +34,9 @@ type Storage struct {
 	resetQuery  string
 
 	ownsSession bool
+
+	// consistency is the level of every data statement; nil leaves the level the session was opened with.
+	consistency *gocql.Consistency
 }
 
 var (
@@ -42,6 +52,11 @@ var (
 	deleteQuery         = `DELETE FROM %s.%s WHERE key = ?`
 	resetQuery          = `TRUNCATE %s.%s`
 )
+
+// isValidKey reports whether the text key column can hold key; ScyllaDB answers any other with an error, a lookup included.
+func isValidKey(key string) bool {
+	return key != "" && len(key) <= maxKeyLen && utf8.ValidString(key)
+}
 
 // validateIdentifier checks name is safe to interpolate: CQL cannot bind a keyspace or table as a placeholder.
 func validateIdentifier(name, identifierType string) error {
@@ -60,6 +75,11 @@ func validateIdentifier(name, identifierType string) error {
 		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
 			return fmt.Errorf("scylladb: invalid %s name %q: can only contain letters, numbers, and underscores", identifierType, name)
 		}
+	}
+	// The names are not quoted, so CQL folds them to lower case: a name with upper-case letters would be created
+	// as another name than the one the schema check reads, such as a keyspace a session was bound to.
+	if name != strings.ToLower(name) {
+		return fmt.Errorf("scylladb: invalid %s name %q: must be lower case", identifierType, name)
 	}
 
 	return nil
@@ -85,6 +105,7 @@ func NewFromConnection(session *gocql.Session, config ...Config) *Storage {
 func New(config ...Config) *Storage {
 	var err error
 	var session *gocql.Session
+	var consistency *gocql.Consistency
 
 	// Set default config
 	cfg := configDefault(config...)
@@ -129,6 +150,12 @@ func New(config ...Config) *Storage {
 	} else {
 		// Set session if provided
 		session = cfg.Session
+
+		// The session carries its owner's level, so a level configured here is set on each statement.
+		if cfg.Consistency != "" {
+			level := gocql.ParseConsistency(cfg.Consistency)
+			consistency = &level
+		}
 	}
 
 	// A caller-supplied session stays theirs to close, even when initialization fails.
@@ -157,6 +184,7 @@ func New(config ...Config) *Storage {
 	store := &Storage{
 		session:     session,
 		ownsSession: ownsSession,
+		consistency: consistency,
 		tableName:   cfg.Table,
 		selectQuery: fmt.Sprintf(selectQuery, cfg.Keyspace, cfg.Table),
 		insertQuery: fmt.Sprintf(insertQuery, cfg.Keyspace, cfg.Table),
@@ -206,13 +234,26 @@ func (s *Storage) checkSchema(keyspace string) {
 	}
 }
 
+// query builds a data statement at the configured consistency level.
+func (s *Storage) query(ctx context.Context, stmt string, values ...any) *gocql.Query {
+	q := s.session.Query(stmt, values...).WithContext(ctx)
+	if s.consistency != nil {
+		q.SetConsistency(*s.consistency)
+	}
+	return q
+}
+
 // GetWithContext retrieves a value by key with context
 func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error) {
 	if s.closed.Load() {
 		return nil, ErrClosed
 	}
+	// A key the column cannot hold was never stored, so it is a miss rather than the server's error.
+	if !isValidKey(key) {
+		return nil, nil
+	}
 	var value []byte
-	if err := s.session.Query(s.selectQuery, key).WithContext(ctx).Scan(&value); err != nil {
+	if err := s.query(ctx, s.selectQuery, key).Scan(&value); err != nil {
 		if errors.Is(err, gocql.ErrNotFound) {
 			return nil, nil
 		}
@@ -238,6 +279,10 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, value []byte, 
 	if len(key) == 0 || len(value) == 0 {
 		return nil
 	}
+	// Refused here is only what ScyllaDB refuses for the text column: bytes that are not UTF-8, or too many.
+	if !isValidKey(key) {
+		return ErrInvalidKey
+	}
 
 	var expiration int
 	if expire > 0 {
@@ -248,7 +293,7 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, value []byte, 
 		}
 		expiration = int(min(secs, maxTTLSeconds))
 	}
-	return s.session.Query(s.insertQuery, key, value, expiration).WithContext(ctx).Exec()
+	return s.query(ctx, s.insertQuery, key, value, expiration).Exec()
 }
 
 // Set sets a value by key
@@ -261,7 +306,10 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 	if s.closed.Load() {
 		return ErrClosed
 	}
-	return s.session.Query(s.deleteQuery, key).WithContext(ctx).Exec()
+	if !isValidKey(key) {
+		return nil
+	}
+	return s.query(ctx, s.deleteQuery, key).Exec()
 }
 
 // Delete removes a value by key
@@ -274,7 +322,7 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 	if s.closed.Load() {
 		return ErrClosed
 	}
-	return s.session.Query(s.resetQuery).WithContext(ctx).Exec()
+	return s.query(ctx, s.resetQuery).Exec()
 }
 
 // Reset resets all values

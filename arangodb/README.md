@@ -35,6 +35,8 @@ func (s *Storage) Conn() driver.Client
 ```
 **Note:** Expirations are stored with a one-second granularity and rounded up, so an entry is never dropped before its expiration but may outlive it by up to a second.
 
+**Note:** The keys `.` and `..` cannot be addressed through the driver's document API, so `Get` and `Delete` treat them as missing and `Set` returns `ErrInvalidKey`. An entry stored under one of them by an earlier version is removed only by its expiration or by `Reset`.
+
 ### Installation
 ArangoDB is tested on the 2 last (1.14/1.15) [Go versions](https://golang.org/dl/) with support for modules. So make sure to initialize one first if you didn't do that yet:
 ```bash

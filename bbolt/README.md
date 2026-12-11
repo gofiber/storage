@@ -40,6 +40,8 @@ func (s *Storage) Conn() *bbolt.DB
 
 **Note:** Bbolt has no notion of key expiration, so the `exp` argument of `Set` is ignored and stored entries live until they are deleted or the storage is reset.
 
+**Note:** `New` opens the database with bbolt's `NoFreelistSync` option and the hashmap free list, so that the cost of a write does not grow with the space deleted entries left behind in the file. bbolt rebuilds the free list by scanning the file when `New` opens it for writing, which takes longer the more entries it holds, and scans it again under the write lock whenever a commit fails (a full disk, for instance). No migration is needed: a file written by an earlier version opens as it is, and a file written by this one opens with bbolt's default options too.
+
 **Note:** Bbolt has no native context support, so the context methods run the operation to completion. They do honour a context that is already cancelled or past its deadline, returning the context error without touching the storage.
 
 ### Installation
@@ -118,6 +120,8 @@ var ConfigDefault = Config{
 ### Using an Existing Bbolt Database
 bbolt takes an exclusive lock on its file, so an application that already keeps a `*bbolt.DB` open cannot have the storage open the same file again. Pass the open database instead. Only the `Bucket`, `Reset` and `ReadOnly` options are read: a database opened with `bbolt.Options{ReadOnly: true}` makes the storage read-only on its own, so it needs no extra config, and setting `ReadOnly` yourself makes the storage read-only over a writable handle too.
 
+Open the database with `NoFreelistSync: true` and `FreelistType: bbolt.FreelistMapType`, as `New` does. With the default `bbolt.Options` every `Set` and `Delete` writes the list of all free pages to the file, and that list grows by 8 bytes for each page deleted entries leave behind: 2 MB per write once 1 GB of entries has been deleted.
+
 The database stays yours to close: `Close` on a storage built this way leaves it open, so the rest of your application keeps working. The storage itself is closed: any operation on it afterwards returns `ErrClosed`.
 
 ```go
@@ -127,7 +131,10 @@ import (
 )
 
 func main() {
-    conn, err := bbolt.Open("fiber.db", 0o666, nil)
+    conn, err := bbolt.Open("fiber.db", 0o666, &bbolt.Options{
+        NoFreelistSync: true,
+        FreelistType:   bbolt.FreelistMapType,
+    })
     if err != nil {
         panic(err)
     }

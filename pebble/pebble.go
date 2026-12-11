@@ -21,6 +21,11 @@ const collectBatchSize = 1000
 // collectScanLimit bounds one pass, so the read lock is not held across a whole keyspace.
 const collectScanLimit = 10000
 
+// collectLockBudget bounds one hold of the exclusive lock while expired keys are re-read and deleted.
+// A re-read decodes the whole entry, which takes milliseconds for a large value, and every Get, Set
+// and Delete waits for as long as the lock is held.
+const collectLockBudget = 5 * time.Millisecond
+
 // ErrClosed is returned after Close, since Pebble panics when a closed database is used.
 var ErrClosed = errors.New("pebble: storage is closed")
 
@@ -37,7 +42,7 @@ type Storage struct {
 	// write-order lock, the collector's cursor, and whether the database itself is closed.
 	shared *dbState
 
-	// closed latches this storage alone, guarded by shared.mu like the rest of the state.
+	// closed latches this storage alone, guarded by shared.life like dbClosed.
 	closed bool
 }
 
@@ -46,14 +51,19 @@ type Storage struct {
 // refreshed, resume a sweep into a keyspace another storage just reset, or — since Pebble
 // panics rather than errors on a closed database — reach a handle a sibling already closed.
 type dbState struct {
-	// mu keeps operations off a database Close is tearing down and orders the collector's
-	// delete against writers, across every storage on the handle.
+	// life keeps operations off a database Close is tearing down, across every storage on the
+	// handle: each call into the database holds it for reading and Close holds it for writing.
+	// Taken before mu, and separate from it so a Get or Delete does not wait on the collector.
+	life sync.RWMutex
+
+	// mu orders the collector's delete against writers, so a key a Set just refreshed survives,
+	// keeps Reset apart from both, and guards the collector's cursor.
 	mu sync.RWMutex
 
 	refs int
 
 	// dbClosed reports that the database itself was closed, by whichever storage owned it.
-	// Read under mu, so an operation either completes before the close or sees this flag.
+	// Read under life, so an operation either completes before the close or sees this flag.
 	dbClosed bool
 
 	// gcCursor and gcEpoch are shared: a Reset by any storage on the handle must rewind
@@ -97,7 +107,7 @@ func releaseDBState(db *pebble.DB) {
 }
 
 // isClosedLocked reports whether this storage, or the database under it, has been closed.
-// Callers hold shared.mu, so the answer cannot go stale before they use the database.
+// Callers hold shared.life, so the answer cannot go stale before they use the database.
 func (s *Storage) isClosedLocked() bool {
 	return s.closed || s.shared.dbClosed
 }
@@ -231,6 +241,9 @@ func (s *Storage) storeCursor(cursor []byte, epoch uint64) {
 
 // expiredCandidates lists keys a snapshot shows expired after the given key, capped so the read lock never spans a whole keyspace.
 func (s *Storage) expiredCandidates(after []byte) (candidates [][]byte, last []byte, reachedEnd bool) {
+	s.shared.life.RLock()
+	defer s.shared.life.RUnlock()
+
 	s.shared.mu.RLock()
 	defer s.shared.mu.RUnlock()
 
@@ -281,12 +294,31 @@ func (s *Storage) expiredCandidates(after []byte) (candidates [][]byte, last []b
 }
 
 // deleteIfStillExpired re-reads each key, deletes the still-expired ones and reports whether to continue.
+// The lock is given up whenever collectLockBudget is spent, so other operations wait for one hold and not for the whole batch.
 func (s *Storage) deleteIfStillExpired(keys [][]byte) bool {
+	for len(keys) > 0 {
+		handled, ok := s.deleteWithinBudget(keys)
+		if !ok {
+			return false
+		}
+		keys = keys[handled:]
+	}
+
+	return true
+}
+
+// deleteWithinBudget takes the exclusive lock once and works through keys until collectLockBudget is spent,
+// reporting how many it handled and whether to continue. Each key is re-read and deleted under the same hold,
+// so one a Set refreshed in between is still kept.
+func (s *Storage) deleteWithinBudget(keys [][]byte) (handled int, ok bool) {
+	s.shared.life.RLock()
+	defer s.shared.life.RUnlock()
+
 	s.shared.mu.Lock()
 	defer s.shared.mu.Unlock()
 
 	if s.isClosedLocked() {
-		return false
+		return 0, false
 	}
 
 	batch := s.db.NewBatch()
@@ -294,29 +326,36 @@ func (s *Storage) deleteIfStillExpired(keys [][]byte) bool {
 		_ = batch.Close()
 	}()
 
-	now := time.Now().Unix()
+	start := time.Now()
+	now := start.Unix()
 	for _, key := range keys {
+		// Always one key, however long its read takes, so the sweep advances.
+		if handled > 0 && time.Since(start) >= collectLockBudget {
+			break
+		}
+		handled++
+
 		value, closer, err := s.db.Get(key)
 		if err != nil {
 			continue
 		}
 		stillExpired := expired(value, now)
 		if err := closer.Close(); err != nil {
-			return false
+			return handled, false
 		}
 		if !stillExpired {
 			continue
 		}
 		if err := batch.Delete(key, nil); err != nil {
-			return false
+			return handled, false
 		}
 	}
 
 	if batch.Empty() {
-		return true
+		return handled, true
 	}
 
-	return batch.Commit(s.writeOptions) == nil
+	return handled, batch.Commit(s.writeOptions) == nil
 }
 
 // expired reports whether a value is past its expiration; an undecodable one counts as not expired so Get can report it instead.
@@ -340,8 +379,8 @@ func (s *Storage) Get(key string) ([]byte, error) {
 	if len(key) <= 0 {
 		return nil, nil
 	}
-	s.shared.mu.RLock()
-	defer s.shared.mu.RUnlock()
+	s.shared.life.RLock()
+	defer s.shared.life.RUnlock()
 
 	if s.isClosedLocked() {
 		return nil, ErrClosed
@@ -410,12 +449,16 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 		return err
 	}
 
-	s.shared.mu.RLock()
-	defer s.shared.mu.RUnlock()
+	s.shared.life.RLock()
+	defer s.shared.life.RUnlock()
 
 	if s.isClosedLocked() {
 		return ErrClosed
 	}
+
+	// Ordered against the collector, whose delete would otherwise drop the entry this refreshes.
+	s.shared.mu.RLock()
+	defer s.shared.mu.RUnlock()
 
 	return s.db.Set([]byte(key), jsonString, s.writeOptions)
 }
@@ -434,8 +477,8 @@ func (s *Storage) Delete(key string) error {
 		return nil
 	}
 
-	s.shared.mu.RLock()
-	defer s.shared.mu.RUnlock()
+	s.shared.life.RLock()
+	defer s.shared.life.RUnlock()
 
 	if s.isClosedLocked() {
 		return ErrClosed
@@ -453,6 +496,9 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 }
 
 func (s *Storage) Reset() (err error) {
+	s.shared.life.RLock()
+	defer s.shared.life.RUnlock()
+
 	// Exclusive: a Set holding the read lock alongside this would be erased part way through.
 	s.shared.mu.Lock()
 	defer s.shared.mu.Unlock()
@@ -533,8 +579,10 @@ func (s *Storage) Close() error {
 		<-s.stopped
 	})
 
-	s.shared.mu.Lock()
-	defer s.shared.mu.Unlock()
+	// Waits for the calls in flight, a sibling's collector included, and holds off later ones
+	// until the latches are set: Pebble panics in a call that reaches a closed database.
+	s.shared.life.Lock()
+	defer s.shared.life.Unlock()
 
 	if s.closed {
 		return nil

@@ -4,10 +4,12 @@ package coherence
  * Copyright © 2023, 2025 Oracle and/or its affiliates.
  */
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -29,6 +31,9 @@ type Storage struct {
 	session     *coh.Session
 	namedCache  coh.NamedCache[string, []byte]
 	ownsSession bool
+	// nearCache reports that the cache has a near cache, which keeps the keys and values it is handed: without
+	// one the client only serializes them, and decodes a fresh value for every Get.
+	nearCache bool
 }
 
 // Config defines configuration options for Coherence connection.
@@ -191,6 +196,7 @@ func newCoherenceStorage(session *coh.Session, cacheName string, nearCacheTimeou
 	return &Storage{
 		session:    session,
 		namedCache: nc,
+		nearCache:  nearCacheTimeout != 0,
 	}, nil
 }
 
@@ -198,12 +204,22 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 	if s.closed.Load() {
 		return nil, ErrClosed
 	}
+	// Copy the key for a near cache: it keeps the key as the key of the entry it fills on a miss, and Fiber's
+	// pooled buffers may be reused once the call returns.
+	if s.nearCache {
+		key = strings.Clone(key)
+	}
 	v, err := s.namedCache.Get(ctx, key)
 	if err != nil {
 		return nil, err
 	}
 	if v == nil {
 		return nil, nil
+	}
+	// Copy the value of a near cache: it answers every Get of the key with the slice it holds, which a caller may
+	// write to.
+	if s.nearCache {
+		return bytes.Clone(*v), nil
 	}
 	return *v, nil
 }
@@ -215,6 +231,11 @@ func (s *Storage) Get(key string) ([]byte, error) {
 func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
 	if s.closed.Load() {
 		return ErrClosed
+	}
+	// Copy the key and the value for a near cache: against a protocol v0 proxy it keeps both when it updates its
+	// entry, as it keeps the key on Get.
+	if s.nearCache {
+		key, val = strings.Clone(key), bytes.Clone(val)
 	}
 	_, err := s.namedCache.PutWithExpiry(ctx, key, val, exp)
 	return err

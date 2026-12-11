@@ -2,20 +2,25 @@ package azureblob
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/azure/azurite"
@@ -205,6 +210,24 @@ func Test_AzureBlob_Override(t *testing.T) {
 
 	err = testStore.Set(key, val, 0)
 	require.NoError(t, err)
+}
+
+func Test_AzureBlob_BackslashKey_KeepsForwardSlashEntry(t *testing.T) {
+	testStore := newTestStore(t)
+	defer testStore.Close()
+
+	require.NoError(t, testStore.Set("docs/intro", []byte("page"), 0))
+
+	// The service names the blob of a backslash key with a forward slash, so the write must not happen.
+	require.ErrorIs(t, testStore.Set(`docs\intro`, []byte("other"), 0), ErrInvalidKey)
+	result, err := testStore.Get(`docs\intro`)
+	require.NoError(t, err)
+	require.Nil(t, result)
+	require.NoError(t, testStore.Delete(`docs\intro`))
+
+	result, err = testStore.Get("docs/intro")
+	require.NoError(t, err)
+	require.Equal(t, []byte("page"), result)
 }
 
 func Test_AzureBlob_Get_NotExist(t *testing.T) {
@@ -576,6 +599,43 @@ func Test_AzureBlob_New_InvalidKey(t *testing.T) {
 	}), "base64")
 }
 
+// Close releases the idle connections of the client New made, instead of leaving them open until they time out.
+func Test_AzureBlob_Close_Releases_Idle_Connections(t *testing.T) {
+	closed := make(chan struct{}, 16)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+		w.Header().Set("x-ms-error-code", string(bloberror.BlobNotFound))
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			closed <- struct{}{}
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	store := New(Config{
+		Account:     fakeAccount,
+		Container:   "box",
+		Endpoint:    srv.URL + "/" + fakeAccount,
+		Credentials: Credentials{Account: fakeAccount, Key: fakeKey},
+	})
+	val, err := store.Get("john")
+	require.NoError(t, err)
+	require.Nil(t, val)
+
+	require.NoError(t, store.Close())
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the idle connection is still open after Close")
+	}
+}
+
 func Test_AzureBlob_New_InvalidEndpoint(t *testing.T) {
 	// The client accepts an endpoint that is not a URL; creating the container on it fails.
 	require.Panics(t, func() {
@@ -691,6 +751,95 @@ func Test_AzureBlob_EmptyKey(t *testing.T) {
 
 	// Empty keys are short-circuited before any request is sent.
 	require.Zero(t, requests.Load())
+}
+
+func Test_AzureBlob_BackslashKey(t *testing.T) {
+	var requests atomic.Int32
+
+	store := newFakeStore(t, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusCreated)
+	})
+
+	// The service stores a backslash as a forward slash, so each of these would share the blob of another key.
+	ctx := context.Background()
+	for _, key := range []string{`docs\intro`, `\docs/intro`, `docs/intro\`, `\`} {
+		val, err := store.Get(key)
+		require.NoError(t, err)
+		require.Nil(t, val)
+		require.ErrorIs(t, store.Set(key, []byte("doe"), 0), ErrInvalidKey)
+		require.NoError(t, store.Delete(key))
+
+		val, err = store.GetWithContext(ctx, key)
+		require.NoError(t, err)
+		require.Nil(t, val)
+		require.ErrorIs(t, store.SetWithContext(ctx, key, []byte("doe"), 0), ErrInvalidKey)
+		require.NoError(t, store.DeleteWithContext(ctx, key))
+	}
+
+	// Such keys are refused before any request is sent.
+	require.Zero(t, requests.Load())
+
+	// The forward-slash key is still stored.
+	require.NoError(t, store.Set("docs/intro", []byte("doe"), 0))
+	require.EqualValues(t, 1, requests.Load())
+}
+
+// A burst of calls must not close the connections it opened, or the next one dials them anew.
+func Test_AzureBlob_Concurrency_ReusesConnections(t *testing.T) {
+	const (
+		callers = 64
+		bursts  = 10
+	)
+
+	// A stand-in for the blob service that answers a burst of gets only once all of it has arrived.
+	var (
+		accepted atomic.Int64
+		arrived  sync.WaitGroup
+	)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// the container New creates
+		if r.URL.Query().Get("restype") == "container" {
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+
+		arrived.Done()
+		arrived.Wait()
+		_, _ = io.WriteString(w, "doe")
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			accepted.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	store := New(Config{
+		Account:     fakeAccount,
+		Container:   "fake",
+		Endpoint:    srv.URL + "/" + fakeAccount,
+		Credentials: Credentials{Account: fakeAccount, Key: fakeKey},
+	})
+	defer store.Close()
+
+	for range bursts {
+		arrived.Add(callers)
+
+		var wg sync.WaitGroup
+		for range callers {
+			wg.Go(func() {
+				result, err := store.Get("john")
+				assert.NoError(t, err)
+				assert.Equal(t, []byte("doe"), result)
+			})
+		}
+		wg.Wait()
+	}
+
+	// net/http may dial anew while a connection is on its way back into the pool, but not for every call of a burst.
+	require.LessOrEqual(t, accepted.Load(), int64(2*callers))
 }
 
 func Test_AzureBlob_RequestContext(t *testing.T) {
@@ -825,4 +974,94 @@ func Test_AzureBlob_Reset_DeletesAllListed(t *testing.T) {
 
 	require.NoError(t, store.Reset())
 	require.Equal(t, []string{"/" + fakeAccount + "/fake/john1", "/" + fakeAccount + "/fake/john2"}, deleted)
+}
+
+func Test_AzureBlob_Errors_OmitURL(t *testing.T) {
+	const key = "secret-session-id"
+
+	// The request URL names the account, the container and the key.
+	requireNoURL := func(t *testing.T, err error) {
+		t.Helper()
+
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), key)
+		require.NotContains(t, err.Error(), fakeAccount)
+		require.NotContains(t, err.Error(), "://")
+	}
+
+	t.Run("service error", func(t *testing.T) {
+		store := newFakeStore(t, func(w http.ResponseWriter, r *http.Request) {
+			// Like Azure's AuthenticationErrorDetail, the body quotes the resource.
+			w.Header().Set("x-ms-error-code", string(bloberror.AuthenticationFailed))
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?><Error><Code>AuthenticationFailed</Code><Message>%s</Message></Error>`, r.URL.Path)
+		})
+
+		_, getErr := store.Get(key)
+		for _, err := range []error{getErr, store.Set(key, []byte("doe"), 0), store.Delete(key), store.Reset()} {
+			requireNoURL(t, err)
+			require.ErrorContains(t, err, "403 AuthenticationFailed")
+			// The client's error is still there for callers that inspect it.
+			require.True(t, bloberror.HasCode(err, bloberror.AuthenticationFailed))
+		}
+	})
+
+	t.Run("service error without code", func(t *testing.T) {
+		store := newFakeStore(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+		})
+
+		_, err := store.Get(key)
+		requireNoURL(t, err)
+		require.EqualError(t, err, "azureblob: get failed: 502 Bad Gateway")
+	})
+
+	t.Run("transport error", func(t *testing.T) {
+		store := &Storage{client: newFakeClient(t, closedEndpoint(t)), container: "fake"}
+
+		_, getErr := store.Get(key)
+		for _, err := range []error{getErr, store.Set(key, []byte("doe"), 0), store.Delete(key), store.Reset()} {
+			requireNoURL(t, err)
+			require.ErrorContains(t, err, "connection refused")
+
+			var urlErr *url.Error
+			require.ErrorAs(t, err, &urlErr)
+		}
+	})
+
+	t.Run("lookup error", func(t *testing.T) {
+		// With the default endpoint the account is part of the host name.
+		host := fakeAccount + ".blob.core.windows.net"
+		dnsErr := &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+
+		err := withoutURL("get", &url.Error{
+			Op:  "Get",
+			URL: "https://" + host + "/fake/" + key,
+			Err: &net.OpError{Op: "dial", Net: "tcp", Err: dnsErr},
+		})
+		requireNoURL(t, err)
+		require.EqualError(t, err, "azureblob: get failed: lookup: no such host")
+		require.ErrorIs(t, err, dnsErr)
+	})
+
+	t.Run("certificate host error", func(t *testing.T) {
+		// A certificate for another name quotes the host the client asked for, which holds the account.
+		host := fakeAccount + ".blob.core.windows.net"
+		hostErr := x509.HostnameError{Certificate: &x509.Certificate{DNSNames: []string{"other.example"}}, Host: host}
+
+		err := withoutURL("get", &url.Error{
+			Op:  "Get",
+			URL: "https://" + host + "/fake/" + key,
+			Err: &tls.CertificateVerificationError{Err: hostErr},
+		})
+		requireNoURL(t, err)
+		require.EqualError(t, err, "azureblob: get failed: tls: the certificate is not valid for the endpoint's host")
+		var gotHostErr x509.HostnameError
+		require.ErrorAs(t, err, &gotHostErr)
+	})
+
+	t.Run("other errors", func(t *testing.T) {
+		require.NoError(t, withoutURL("get", nil))
+		require.Same(t, io.ErrUnexpectedEOF, withoutURL("get", io.ErrUnexpectedEOF))
+	})
 }

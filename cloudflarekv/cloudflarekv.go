@@ -15,7 +15,10 @@ import (
 )
 
 // ErrInvalidKey is returned by Set for the key names Workers KV cannot store.
-var ErrInvalidKey = errors.New(`cloudflarekv: key must not be "." or ".."`)
+var ErrInvalidKey = errors.New(`cloudflarekv: key must not be ".", ".." or longer than 512 bytes`)
+
+// maxKeyLength is the longest key, in bytes, that Workers KV accepts.
+const maxKeyLength = 512
 
 // minExpirationTTL is the shortest expiration_ttl Workers KV accepts.
 const minExpirationTTL = 60 * time.Second
@@ -93,14 +96,43 @@ func newStorage(api APIInterface, cfg Config) *Storage {
 	return storage
 }
 
-// isValidKey rejects the names Workers KV cannot store; as a URL segment, "." and ".." would address the namespace itself.
+// isValidKey rejects the names Workers KV cannot store; as a URL segment, "." and ".." would address the namespace itself,
+// and a key over maxKeyLength is refused with an error that is not the 404 of a missing key.
 func isValidKey(key string) bool {
-	return key != "" && key != "." && key != ".."
+	return key != "" && key != "." && key != ".." && len(key) <= maxKeyLength
 }
 
 // expirationTTL rounds exp up to whole seconds and to the service minimum, so an entry never expires early.
 func expirationTTL(exp time.Duration) int {
 	return int(math.Ceil(max(exp, minExpirationTTL).Seconds()))
+}
+
+// requestFailed logs and returns the error of a request made in op, without the request URL.
+func requestFailed(op string, err error) error {
+	err = withoutURL(err)
+	log.Printf("Error occur in %s: %v", op, err)
+	return err
+}
+
+// requestError replaces the text of a transport error and keeps the error itself in the chain.
+type requestError struct {
+	msg string
+	err error
+}
+
+func (e *requestError) Error() string { return e.msg }
+func (e *requestError) Unwrap() error { return e.err }
+
+// withoutURL drops the request URL from the text of a transport error: it names the key (often a session ID or
+// token), the account and the namespace. errors.Is and errors.As still see the original error, *url.Error included.
+func withoutURL(err error) error {
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		return &requestError{
+			msg: fmt.Sprintf("cloudflarekv: %s request failed: %v", urlErr.Op, withoutURL(urlErr.Err)),
+			err: err,
+		}
+	}
+	return err
 }
 
 // requestContext bounds calls without a deadline; cloudflare-go's shared rate limiter would otherwise queue them indefinitely.
@@ -126,8 +158,7 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		if _, ok := errors.AsType[*cloudflare.NotFoundError](err); ok {
 			return nil, nil
 		}
-		log.Printf("Error occur in GetWorkersKV: %v", err)
-		return nil, err
+		return nil, requestFailed("GetWorkersKV", err)
 	}
 
 	return resp, nil
@@ -162,8 +193,7 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	}
 
 	if err != nil {
-		log.Printf("Error occur in Set: %v", err)
-		return err
+		return requestFailed("Set", err)
 	}
 
 	return nil
@@ -187,8 +217,7 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 	})
 
 	if err != nil {
-		log.Printf("Error occur in DeleteWorkersKVEntry: %v", err)
-		return err
+		return requestFailed("DeleteWorkersKVEntry", err)
 	}
 
 	return nil
@@ -213,8 +242,7 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 		cancel()
 
 		if err != nil {
-			log.Printf("Error occur in ListWorkersKVKeys: %v", err)
-			return err
+			return requestFailed("ListWorkersKVKeys", err)
 		}
 
 		keys = make([]string, 0, len(resp.Result))
@@ -233,8 +261,7 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 			cancel()
 
 			if err != nil {
-				log.Printf("Error occur in DeleteWorker: %v", err)
-				return err
+				return requestFailed("DeleteWorker", err)
 			}
 		}
 

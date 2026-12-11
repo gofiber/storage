@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -309,6 +310,134 @@ func Test_MSSQL_Non_UTF8(t *testing.T) {
 	require.Equal(t, val, result)
 }
 
+// Keys are compared byte for byte: bytes that are not valid UTF-8, letter case and trailing spaces all count.
+func Test_MSSQL_Key_Bytes(t *testing.T) {
+	store := NewFromConnection(adminDB(t), Config{Table: "fiber_key_bytes", Reset: true})
+	defer store.Close() //nolint:errcheck // best effort cleanup
+
+	pairs := [][2]string{
+		{"john\xe8", "john\xe9"},
+		{"john", "John"},
+		{"john", "john "},
+		{"caf\u00e9", "caf\u00e8"},
+	}
+	for _, pair := range pairs {
+		require.NoError(t, store.Reset())
+		require.NoError(t, store.Set(pair[0], []byte("doe"), 0))
+
+		result, err := store.Get(pair[0])
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), result, "%q", pair[0])
+
+		result, err = store.Get(pair[1])
+		require.NoError(t, err)
+		require.Nil(t, result, "%q must not find the entry of %q", pair[1], pair[0])
+
+		// Deleting the other key leaves the entry, and a Set of it stores a second one.
+		require.NoError(t, store.Delete(pair[1]))
+		require.NoError(t, store.Set(pair[1], []byte("other"), 0))
+		result, err = store.Get(pair[0])
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), result, "%q", pair[0])
+	}
+}
+
+// The key column holds maxKeyLen bytes, so a longer key is refused instead of being cut off by the server.
+func Test_MSSQL_Key_Too_Long(t *testing.T) {
+	store := NewFromConnection(adminDB(t), Config{Table: "fiber_key_length", Reset: true})
+	defer store.Close() //nolint:errcheck // best effort cleanup
+
+	longest := strings.Repeat("k", maxKeyLen)
+	require.NoError(t, store.Set(longest, []byte("doe"), 0))
+	result, err := store.Get(longest)
+	require.NoError(t, err)
+	require.Equal(t, []byte("doe"), result)
+
+	require.ErrorIs(t, store.Set(longest+"k", []byte("doe"), 0), ErrInvalidKey)
+	result, err = store.Get(longest + "k")
+	require.NoError(t, err)
+	require.Nil(t, result)
+}
+
+// SQL Server pads the shorter of two binary values with zero bytes before comparing them, so a key ending in
+// NUL would address the entry of the same key without it: such a key is refused and reads as missing.
+func Test_MSSQL_Key_Trailing_NUL(t *testing.T) {
+	store := NewFromConnection(adminDB(t), Config{Table: "fiber_key_trailing_nul", Reset: true})
+	defer store.Close() //nolint:errcheck // best effort cleanup
+
+	require.NoError(t, store.Set("x", []byte("doe"), 0))
+
+	for _, key := range []string{"x\x00", "x\x00\x00", "\x00"} {
+		require.ErrorIs(t, store.Set(key, []byte("other"), 0), ErrInvalidKey, "%q", key)
+
+		result, err := store.Get(key)
+		require.NoError(t, err)
+		require.Nil(t, result, "%q", key)
+
+		require.NoError(t, store.Delete(key))
+	}
+
+	result, err := store.Get("x")
+	require.NoError(t, err)
+	require.Equal(t, []byte("doe"), result)
+
+	// A NUL byte elsewhere is significant.
+	require.NoError(t, store.Set("x\x00y", []byte("inner"), 0))
+	result, err = store.Get("x\x00y")
+	require.NoError(t, err)
+	require.Equal(t, []byte("inner"), result)
+}
+
+// A table an earlier version created has a VARCHAR(64) key column; New turns it into VARBINARY(256) and keeps the entries.
+func Test_MSSQL_Key_Column_Migration(t *testing.T) {
+	admin := adminDB(t)
+	createTable(t, admin, "fiber_old_keys", `k VARCHAR(64) PRIMARY KEY NOT NULL DEFAULT '',
+		v VARBINARY(MAX) NOT NULL,
+		e BIGINT NOT NULL DEFAULT '0'`)
+	_, err := admin.Exec(`INSERT INTO fiber_old_keys (k, v, e) VALUES ('session:abc', 0x646f65, 0)`)
+	require.NoError(t, err)
+
+	// Opened twice: the second start finds the column migrated.
+	for range 2 {
+		store := NewFromConnection(admin, Config{Table: "fiber_old_keys"})
+
+		result, err := store.Get("session:abc")
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), result)
+
+		require.NoError(t, store.Set("Session:ABC", []byte("other"), 0))
+		result, err = store.Get("session:abc")
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), result)
+		require.NoError(t, store.Close())
+
+		var (
+			typ    string
+			length int
+		)
+		require.NoError(t, admin.QueryRow(`SELECT TYPE_NAME(system_type_id), max_length FROM sys.columns
+			WHERE object_id = OBJECT_ID('fiber_old_keys') AND name = 'k'`).Scan(&typ, &length))
+		require.Equal(t, "varbinary", typ)
+		require.Equal(t, maxKeyLen, length)
+
+		var primaryKeys int
+		require.NoError(t, admin.QueryRow(`SELECT COUNT(*) FROM sys.key_constraints
+			WHERE parent_object_id = OBJECT_ID('fiber_old_keys') AND type = 'PK'`).Scan(&primaryKeys))
+		require.Equal(t, 1, primaryKeys)
+	}
+}
+
+// A key column widened by hand beyond maxKeyLen bytes would be cut off by the conversion, so New refuses it.
+func Test_MSSQL_Key_Column_Migration_TooWide(t *testing.T) {
+	admin := adminDB(t)
+	createTable(t, admin, "fiber_wide_keys", `k VARCHAR(300) PRIMARY KEY NOT NULL,
+		v VARBINARY(MAX) NOT NULL,
+		e BIGINT NOT NULL DEFAULT '0'`)
+
+	err := panicError(t, func() { NewFromConnection(admin, Config{Table: "fiber_wide_keys"}) })
+	require.ErrorContains(t, err, "more than 256")
+}
+
 func Test_SslRequiredMode(t *testing.T) {
 	defer func() {
 		if recover() == nil {
@@ -519,6 +648,11 @@ func Test_MSSQL_ConfigDefault_Overrides(t *testing.T) {
 	require.Equal(t, ConfigDefault.SslMode, cfg.SslMode)
 }
 
+func Test_MSSQL_New_LimitsItsPool(t *testing.T) {
+	// testStore's Config is the caller's, which cannot set the pool, so New limits the pool it opens itself.
+	require.Equal(t, maxOpenConns, testStore.db.Stats().MaxOpenConnections)
+}
+
 func Test_MSSQL_ValidateTableName(t *testing.T) {
 	for _, name := range []string{"fiber_storage", "_t", "T1", "a_b_C_9"} {
 		require.NoError(t, validateTableName(name), name)
@@ -549,6 +683,44 @@ func Test_MSSQL_NewFromConnection_InvalidTableName(t *testing.T) {
 
 	// The handle is the caller's, so a refused config must leave it open.
 	require.NoError(t, db.Ping())
+}
+
+// A port in the DSN overrides the instance name, so a named instance must not be given the default one.
+func Test_MSSQL_ConfigDefault_Instance(t *testing.T) {
+	cfg := configDefault(Config{Instance: "SQLEXPRESS"})
+	require.Zero(t, cfg.Port)
+
+	cfg = configDefault(Config{Instance: "SQLEXPRESS", Port: 1500})
+	require.Equal(t, 1500, cfg.Port)
+}
+
+// A named instance without a port is located through SQL Server Browser instead of being dialled on the default port.
+func Test_MSSQL_New_InstanceLookup(t *testing.T) {
+	browser, err := net.ListenPacket("udp", "127.0.0.1:1434")
+	if err != nil {
+		t.Skipf("cannot bind the SQL Server Browser port: %v", err)
+	}
+	t.Cleanup(func() { _ = browser.Close() })
+
+	port := closedPort(t)
+	go func() {
+		info := fmt.Sprintf("ServerName;HOST;InstanceName;SQLEXPRESS;IsClustered;No;Version;16.0.1000.6;tcp;%d;;", port)
+		reply := append([]byte{5, byte(len(info)), byte(len(info) >> 8)}, info...)
+		buf := make([]byte, 64)
+		for {
+			_, peer, err := browser.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = browser.WriteTo(reply, peer)
+		}
+	}()
+
+	// The instance's port is closed, so the dial error names the port the lookup returned.
+	err = panicError(t, func() { New(Config{Instance: "SQLEXPRESS"}) })
+	var dialErr *net.OpError
+	require.ErrorAs(t, err, &dialErr)
+	require.Equal(t, fmt.Sprintf("127.0.0.1:%d", port), dialErr.Addr.String())
 }
 
 func Test_MSSQL_New_UnreachableServer(t *testing.T) {
@@ -727,7 +899,8 @@ func Test_MSSQL_Get_Expired_Row(t *testing.T) {
 	defer store.Close() //nolint:errcheck // best effort cleanup
 
 	// A row whose deadline already passed is still in the table (no sweep ran) but reads as absent.
-	_, err := store.Conn().Exec(`INSERT INTO fiber_expired_row (k, v, e) VALUES ('old', 0x01, @p1)`, time.Now().Add(-time.Minute).Unix())
+	// Keys are bytes in the table, as the driver binds them.
+	_, err := store.Conn().Exec(`INSERT INTO fiber_expired_row (k, v, e) VALUES (@p1, 0x01, @p2)`, []byte("old"), time.Now().Add(-time.Minute).Unix())
 	require.NoError(t, err)
 
 	val, err := store.Get("old")
@@ -735,7 +908,7 @@ func Test_MSSQL_Get_Expired_Row(t *testing.T) {
 	require.Nil(t, val)
 
 	var n int
-	require.NoError(t, store.Conn().QueryRow(`SELECT COUNT(*) FROM fiber_expired_row WHERE k = 'old'`).Scan(&n))
+	require.NoError(t, store.Conn().QueryRow(`SELECT COUNT(*) FROM fiber_expired_row WHERE k = @p1`, []byte("old")).Scan(&n))
 	require.Equal(t, 1, n)
 }
 
@@ -748,13 +921,14 @@ func Test_MSSQL_GC_Ticker(t *testing.T) {
 	defer store.Close() //nolint:errcheck // best effort cleanup
 
 	// The deadline of this row has passed already, so the first sweep has something to collect.
-	_, err := store.Conn().Exec(`INSERT INTO fiber_gc_ticker (k, v, e) VALUES ('expired', 0x01, @p1)`, time.Now().Add(-time.Minute).Unix())
+	// Keys are bytes in the table, as the driver binds them.
+	_, err := store.Conn().Exec(`INSERT INTO fiber_gc_ticker (k, v, e) VALUES (@p1, 0x01, @p2)`, []byte("expired"), time.Now().Add(-time.Minute).Unix())
 	require.NoError(t, err)
 	require.NoError(t, store.Set("forever", []byte("doe"), 0))
 
 	count := func(key string) (int, error) {
 		var n int
-		err := store.Conn().QueryRow(`SELECT COUNT(*) FROM fiber_gc_ticker WHERE k = @p1`, key).Scan(&n)
+		err := store.Conn().QueryRow(`SELECT COUNT(*) FROM fiber_gc_ticker WHERE k = @p1`, []byte(key)).Scan(&n)
 		return n, err
 	}
 
@@ -779,4 +953,20 @@ func Test_MSSQL_Close_OwnedHandle(t *testing.T) {
 	// A handle the storage opened itself is released by Close, and closing again stays quiet.
 	require.ErrorContains(t, db.Ping(), "closed")
 	require.NoError(t, store.Close())
+}
+
+func Test_MSSQL_Expiry_Index_Per_Table(t *testing.T) {
+	// The shared testStore's table owns an index named e, which used to keep every other table of the database from getting its own.
+	admin := adminDB(t)
+	t.Cleanup(func() { _, _ = admin.Exec("DROP TABLE IF EXISTS fiber_second_table") })
+
+	// Opened twice: a restart must find the index instead of creating it again.
+	for i := 0; i < 2; i++ {
+		store := NewFromConnection(admin, Config{Table: "fiber_second_table", Reset: i == 0})
+		require.NoError(t, store.Close())
+
+		var n int
+		require.NoError(t, admin.QueryRow(`SELECT COUNT(*) FROM sys.indexes WHERE name = 'e' AND object_id = OBJECT_ID('fiber_second_table')`).Scan(&n))
+		require.Equal(t, 1, n)
+	}
 }

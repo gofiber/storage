@@ -1314,3 +1314,73 @@ func testInvalidateOnStreamGone(t *testing.T, base Config) {
 	owned.invalidateOnStreamGone(kv, jetstream.ErrStreamNotFound)
 	require.NotNil(t, owned.kv)
 }
+
+// stubWatchKV serves Watch from a prepared watcher; Keys calls nothing else on the bucket.
+type stubWatchKV struct {
+	jetstream.KeyValue
+	watcher jetstream.KeyWatcher
+}
+
+func (kv stubWatchKV) Watch(context.Context, string, ...jetstream.WatchOpt) (jetstream.KeyWatcher, error) {
+	return kv.watcher, nil
+}
+
+type stubWatcher struct {
+	updates chan jetstream.KeyValueEntry
+	stopped chan struct{}
+}
+
+func (w *stubWatcher) Updates() <-chan jetstream.KeyValueEntry { return w.updates }
+
+func (w *stubWatcher) Stop() error {
+	close(w.stopped)
+	return nil
+}
+
+type stubEntry struct {
+	jetstream.KeyValueEntry
+	key   string
+	value []byte
+}
+
+func (e stubEntry) Key() string   { return e.key }
+func (e stubEntry) Value() []byte { return e.value }
+
+// Test_Storage_Nats_Keys_ReleasesWatcher checks that an update following the end-of-replay marker,
+// a write made while the keys were being listed, does not leave the watcher blocked on delivering it.
+func Test_Storage_Nats_Keys_ReleasesWatcher(t *testing.T) {
+	var value bytes.Buffer
+	require.NoError(t, gob.NewEncoder(&value).Encode(entry{Data: []byte("v")}))
+
+	w := &stubWatcher{updates: make(chan jetstream.KeyValueEntry), stopped: make(chan struct{})}
+	released := make(chan struct{})
+
+	// Delivers the way the jetstream watcher does: blocking sends from the subscription's callback,
+	// with Stop noticed only between two deliveries and the channel closed once the last one returned.
+	go func() {
+		defer close(released)
+		defer close(w.updates)
+
+		w.updates <- stubEntry{key: "replayed", value: value.Bytes()}
+		w.updates <- nil
+		for {
+			w.updates <- stubEntry{key: "late", value: value.Bytes()}
+			select {
+			case <-w.stopped:
+				return
+			default:
+			}
+		}
+	}()
+
+	s := &Storage{ownsNC: true, kv: stubWatchKV{watcher: w}}
+	keys, err := s.Keys()
+	require.NoError(t, err)
+	require.Equal(t, []string{"replayed"}, keys)
+
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Keys returned with the watcher still blocked on an update")
+	}
+}

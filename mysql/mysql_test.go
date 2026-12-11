@@ -113,6 +113,14 @@ func Test_MYSQL_New(t *testing.T) {
 	defer newConfigStore.Close()
 }
 
+func Test_MYSQL_New_LimitsItsPool(t *testing.T) {
+	testStore := newTestStore(t)
+	defer testStore.Close()
+
+	// The Config is the caller's, which cannot set the pool, so New limits the pool it opens itself.
+	require.Equal(t, maxOpenConns, testStore.db.Stats().MaxOpenConnections)
+}
+
 func Test_MYSQL_GC(t *testing.T) {
 	testVal := []byte("doe")
 

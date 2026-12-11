@@ -39,6 +39,8 @@ func (s *Storage) Conn() *Session
 
 **Note:** `Set` and `Delete` return once their row is written: the insert sets `wait_for_async_insert = 1` and `insert_distributed_sync = 1`, so a user profile that pins either setting to another value makes them fail, and on a `Distributed` table an unreachable shard fails them instead of queuing the row. With `async_insert` on (the default on ClickHouse 26.7) each call waits for the async flush, up to 200 ms by default on each server it writes to; turning `async_insert` off for the user avoids that wait.
 
+**Note:** `Reset` and `Clean` run `TRUNCATE TABLE`, except on a `Distributed` table, where it would leave the local tables untouched: there every key that is not deleted already gets the same row `Delete` writes, so no entry is returned any more but the rows stay until the local tables are truncated (`TRUNCATE TABLE ... ON CLUSTER ...`). The engine is read from `system.tables` on start-up; `Engine` decides only when the table is not listed there, and `New` returns any other error of that lookup.
+
 ### Installation
 
 Clickhouse is supported on the last version of Go:

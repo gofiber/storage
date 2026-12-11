@@ -3,10 +3,12 @@ package leveldb
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,6 +42,15 @@ var ErrCorruptEnvelope = errors.New("leveldb: entry is missing its value")
 // ErrReadOnly is returned by every write attempted on a storage opened with Config.ReadOnly.
 var ErrReadOnly = errors.New("leveldb: storage is read-only")
 
+// maxRawKeyLen is the longest key stored as given. goleveldb copies whole keys into the index
+// of each table and reads that index on every lookup in the table's range, so keys of a
+// caller-chosen length grow the indexes past the block cache and slow every Get beside them.
+const maxRawKeyLen = 64
+
+// digestKeyPrefix marks a key stored under its SHA-256. The leading NUL keeps it clear of
+// the text keys this driver mostly holds.
+const digestKeyPrefix = "\x00FS-sha256:"
+
 // envelopeKind describes how an entry read from the database is encoded.
 type envelopeKind int
 
@@ -63,6 +74,11 @@ const collectBatchSize = 1000
 
 // collectScanLimit bounds one pass, so the read lock is not held across a whole keyspace.
 const collectScanLimit = 10000
+
+// collectLockBudget bounds one hold of the exclusive lock while expired keys are re-read and deleted.
+// A re-read can take milliseconds, as with long keys whose table index outgrew the block cache, and
+// every Set waits for as long as the lock is held.
+const collectLockBudget = 5 * time.Millisecond
 
 // item is the JSON envelope earlier builds wrote. Entries in it are still read,
 // but nothing writes it any more: see encode for why.
@@ -91,7 +107,7 @@ type Storage struct {
 	closed atomic.Bool
 
 	// shared carries everything that belongs to the database rather than to one storage:
-	// the write-order lock, the collector's cursor, and whether the database is closed.
+	// the lifetime and write-order locks, the collector's cursor, and whether the database is closed.
 	shared *dbState
 }
 
@@ -99,6 +115,11 @@ type Storage struct {
 // Splitting it across storages would let one storage's collector delete a key another
 // just refreshed, or resume a sweep into a keyspace another storage just reset.
 type dbState struct {
+	// life keeps the database open while it is in use: every call into it holds life for
+	// reading and Close holds it for writing. goleveldb leaves that ordering to its caller.
+	// Taken before mu, and separate from it so a Get does not wait on the collector's deletes.
+	life sync.RWMutex
+
 	// mu orders the collector's delete against writers, so a key a Set just refreshed survives.
 	mu sync.RWMutex
 
@@ -222,6 +243,9 @@ func newStorage(db *leveldb.DB, ownsDB bool, cfg Config) *Storage {
 
 // Get value by key
 func (s *Storage) Get(key string) ([]byte, error) {
+	s.shared.life.RLock()
+	defer s.shared.life.RUnlock()
+
 	if s.isClosed() {
 		return nil, ErrClosed
 	}
@@ -229,7 +253,16 @@ func (s *Storage) Get(key string) ([]byte, error) {
 		return nil, nil
 	}
 
-	data, err := s.db.Get([]byte(key), nil)
+	var (
+		data []byte
+		err  error
+	)
+	if isRawKey(key) {
+		// Converted in the call, which goleveldb does not keep, so the key is not copied.
+		data, err = s.db.Get([]byte(key), nil)
+	} else {
+		data, err = s.db.Get(digestKey(key), nil)
+	}
 	if err != nil {
 		if errors.Is(err, leveldb.ErrNotFound) {
 			return nil, nil
@@ -268,6 +301,9 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 
 // Set key with value
 func (s *Storage) Set(key string, value []byte, exp time.Duration) error {
+	s.shared.life.RLock()
+	defer s.shared.life.RUnlock()
+
 	if s.isClosed() {
 		return ErrClosed
 	}
@@ -293,13 +329,7 @@ func (s *Storage) Set(key string, value []byte, exp time.Duration) error {
 	s.shared.mu.RLock()
 	defer s.shared.mu.RUnlock()
 
-	// Re-checked under the lock: the latch may have been set between the check above and here,
-	// and a write that slipped through would reach a database being closed.
-	if s.isClosed() {
-		return ErrClosed
-	}
-
-	return s.db.Put([]byte(key), encode(value, expireAt), nil)
+	return s.db.Put(storedKey(key), encode(value, expireAt), nil)
 }
 
 // SetWithContext sets key with value, aborting if ctx is already done.
@@ -312,6 +342,9 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, value []byte, 
 
 // Delete key by key
 func (s *Storage) Delete(key string) error {
+	s.shared.life.RLock()
+	defer s.shared.life.RUnlock()
+
 	if s.isClosed() {
 		return ErrClosed
 	}
@@ -323,7 +356,7 @@ func (s *Storage) Delete(key string) error {
 		return ErrReadOnly
 	}
 
-	return s.db.Delete([]byte(key), nil)
+	return s.db.Delete(storedKey(key), nil)
 }
 
 // DeleteWithContext deletes key by key, aborting if ctx is already done.
@@ -336,6 +369,9 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 
 // Reset all keys
 func (s *Storage) Reset() error {
+	s.shared.life.RLock()
+	defer s.shared.life.RUnlock()
+
 	if s.isClosed() {
 		return ErrClosed
 	}
@@ -392,13 +428,19 @@ func (s *Storage) isClosed() bool {
 	return s.closed.Load() || s.shared.closed.Load()
 }
 
-// Close the storage, and the database unless it came from NewFromConnection. Safe to call more than once; a failed close is reported once.
+// Close the storage, and the database unless it came from NewFromConnection, once the calls in flight have returned.
+// Safe to call more than once; a failed close is reported once.
 func (s *Storage) Close() error {
 	s.stopOnce.Do(func() {
 		// Wait for the collector so it no longer writes to a database being closed.
 		close(s.done)
 		<-s.stopped
 	})
+
+	// Waits for the calls in flight, a sibling's collector included, and holds off later ones
+	// until the latches are set: goleveldb panics in a call that overlaps its Close.
+	s.shared.life.Lock()
+	defer s.shared.life.Unlock()
 
 	// Idempotent: only the first Close releases the shared state and closes the database.
 	if !s.closed.CompareAndSwap(false, true) {
@@ -424,6 +466,29 @@ func (s *Storage) Close() error {
 // Return database client
 func (s *Storage) Conn() *leveldb.DB {
 	return s.db
+}
+
+// storedKey returns the key an entry is kept under: the key itself, or the marked digest of
+// one longer than maxRawKeyLen. A key that opens with the marker is digested as well, so it
+// cannot spell the digest of another.
+func storedKey(key string) []byte {
+	if isRawKey(key) {
+		return []byte(key)
+	}
+	return digestKey(key)
+}
+
+// isRawKey reports whether an entry is kept under key itself.
+func isRawKey(key string) bool {
+	return len(key) <= maxRawKeyLen && !strings.HasPrefix(key, digestKeyPrefix)
+}
+
+// digestKey returns the marked digest of key, in one allocation.
+func digestKey(key string) []byte {
+	sum := sha256.Sum256([]byte(key))
+	stored := make([]byte, 0, len(digestKeyPrefix)+len(sum))
+	stored = append(stored, digestKeyPrefix...)
+	return append(stored, sum[:]...)
 }
 
 // encode frames value with its deadline: magic, version, deadline, payload.
@@ -637,6 +702,9 @@ func (s *Storage) storeCursor(cursor []byte, epoch uint64) {
 
 // expiredCandidates lists keys a snapshot shows expired after the given key, with the last one examined and whether it reached the end.
 func (s *Storage) expiredCandidates(after []byte) (candidates [][]byte, last []byte, reachedEnd bool) {
+	s.shared.life.RLock()
+	defer s.shared.life.RUnlock()
+
 	s.shared.mu.RLock()
 	defer s.shared.mu.RUnlock()
 
@@ -685,18 +753,43 @@ func (s *Storage) expiredCandidates(after []byte) (candidates [][]byte, last []b
 }
 
 // deleteIfStillExpired re-reads each key, deletes the still-expired ones and reports whether to continue.
+// The lock is given up whenever collectLockBudget is spent, so a writer waits for one hold and not for the whole batch.
 func (s *Storage) deleteIfStillExpired(keys [][]byte) bool {
+	for len(keys) > 0 {
+		handled, ok := s.deleteWithinBudget(keys)
+		if !ok {
+			return false
+		}
+		keys = keys[handled:]
+	}
+
+	return true
+}
+
+// deleteWithinBudget takes the exclusive lock once and works through keys until collectLockBudget is spent,
+// reporting how many it handled and whether to continue. Each key is re-read and deleted under the same hold,
+// so one a Set refreshed in between is still kept.
+func (s *Storage) deleteWithinBudget(keys [][]byte) (handled int, ok bool) {
+	s.shared.life.RLock()
+	defer s.shared.life.RUnlock()
+
 	s.shared.mu.Lock()
 	defer s.shared.mu.Unlock()
 
 	if s.isClosed() {
-		return false
+		return 0, false
 	}
 
 	batch := new(leveldb.Batch)
 	now := time.Now()
 
 	for _, key := range keys {
+		// Always one key, however long its read takes, so the sweep advances.
+		if handled > 0 && time.Since(now) >= collectLockBudget {
+			break
+		}
+		handled++
+
 		value, err := s.db.Get(key, nil)
 		if err != nil {
 			continue
@@ -708,5 +801,5 @@ func (s *Storage) deleteIfStillExpired(keys [][]byte) bool {
 		batch.Delete(key)
 	}
 
-	return batch.Len() == 0 || s.db.Write(batch, nil) == nil
+	return handled, batch.Len() == 0 || s.db.Write(batch, nil) == nil
 }

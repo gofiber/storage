@@ -100,6 +100,22 @@ const resetDataString = `
   TRUNCATE TABLE {table:Identifier}
 `
 
+// A Distributed table holds no rows of its own, and its TRUNCATE leaves the local tables alone. Reset ends every
+// key there the way Delete ends one, skipping keys whose newest row is a tombstone already, so that repeated
+// Resets do not grow the table: the tombstones are forwarded to the local tables like any other insert. The
+// initiator runs the SELECT and sends the rows through the table, so that every replica of a shard gets them even
+// where the server would otherwise run the INSERT ... SELECT on one replica of each shard.
+const resetDistributedString = `
+  INSERT INTO {table:Identifier} (key, value, expiration, version)
+  SETTINGS insert_distributed_sync = 1, parallel_distributed_insert_select = 0
+  SELECT key, '', toDateTime(1), toUnixTimestamp64Nano(now64(9)) FROM {table:Identifier}
+  GROUP BY key HAVING argMax(expiration, version) != toDateTime(1)
+`
+
+const tableEngineString = `
+  SELECT engine FROM system.tables WHERE database = currentDatabase() AND name = {table:String}
+`
+
 // Rows are never updated in place: a key's entry is its row with the highest version.
 const selectDataString = `
 	SELECT value, expiration FROM {table:Identifier} WHERE key = {key:String} ORDER BY version DESC LIMIT 1

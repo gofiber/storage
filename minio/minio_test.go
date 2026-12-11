@@ -3,16 +3,21 @@ package minio
 import (
 	"bytes"
 	"context"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	miniogo "github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/minio"
@@ -268,6 +273,116 @@ func Test_SetWithContext(t *testing.T) {
 
 	err := testStore.SetWithContext(ctx, key, val, 0)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func Test_Set_Concurrent(t *testing.T) {
+	t.Parallel()
+
+	// the server holds every put until both are in flight, so it only answers if Set does not serialize them
+	var contentTypes sync.Map
+	arrived := make(chan struct{}, 2)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		contentTypes.Store(r.URL.Path, r.Header.Get("Content-Type"))
+		arrived <- struct{}{}
+		<-release
+		w.Header().Set("ETag", `"0"`)
+	}))
+	defer srv.Close()
+
+	client, err := miniogo.New(strings.TrimPrefix(srv.URL, "http://"), &miniogo.Options{
+		Creds:  credentials.NewStaticV4("key", "secret", ""),
+		Region: "us-east-1",
+	})
+	require.NoError(t, err)
+	store := &Storage{minio: client, cfg: Config{Bucket: "fiber"}}
+
+	vals := map[string]string{"john": "doe", "jane": "<html></html>"}
+	done := make(chan error, len(vals))
+	for key, val := range vals {
+		go func() { done <- store.Set(key, []byte(val), time.Hour) }()
+	}
+
+	concurrent := true
+	for range vals {
+		select {
+		case <-arrived:
+		case <-time.After(5 * time.Second):
+			concurrent = false
+		}
+	}
+	close(release)
+	for range vals {
+		require.NoError(t, <-done)
+	}
+	require.True(t, concurrent, "a put waited for another one to finish")
+
+	// each put carries the content type of its own value, and the configured options are left as they were
+	for key, val := range vals {
+		contentType, _ := contentTypes.Load("/fiber/" + key)
+		require.Equal(t, http.DetectContentType([]byte(val)), contentType)
+	}
+	require.Empty(t, store.cfg.PutObjectOptions.ContentType)
+}
+
+// A burst of calls must not close the connections it opened, or the next one dials them anew.
+func Test_Minio_Concurrency_ReusesConnections(t *testing.T) {
+	const (
+		callers = 64
+		bursts  = 10
+	)
+
+	// A stand-in for MinIO that answers a burst of gets only once all of it has arrived; counting the connections
+	// needs no container.
+	var (
+		accepted atomic.Int64
+		arrived  sync.WaitGroup
+	)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+		w.Header().Set("ETag", `"0"`)
+		// the bucket check New makes
+		if strings.Trim(r.URL.Path, "/") == "fiber" {
+			return
+		}
+
+		arrived.Done()
+		arrived.Wait()
+		_, _ = io.WriteString(w, "doe")
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			accepted.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	store := New(Config{
+		Bucket:      "fiber",
+		Endpoint:    strings.TrimPrefix(srv.URL, "http://"),
+		Region:      "us-east-1",
+		Credentials: Credentials{AccessKeyID: "key", SecretAccessKey: "secret"},
+	})
+	defer store.Close()
+
+	for range bursts {
+		arrived.Add(callers)
+
+		var wg sync.WaitGroup
+		for range callers {
+			wg.Go(func() {
+				result, err := store.Get("john")
+				assert.NoError(t, err)
+				assert.Equal(t, []byte("doe"), result)
+			})
+		}
+		wg.Wait()
+	}
+
+	// net/http may dial anew while a connection is on its way back into the pool, but not for every call of a burst.
+	require.LessOrEqual(t, accepted.Load(), int64(2*callers))
 }
 
 func Test_Set_Empty_Key(t *testing.T) {

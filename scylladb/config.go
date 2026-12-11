@@ -14,7 +14,7 @@ type Config struct {
 
 	// Keyspace name
 	//
-	// Optional. Default is "fiber"
+	// Optional. Default is the keyspace of Session if it has one, otherwise "fiber"
 	Keyspace string
 
 	// Hosts are an array of network addresses for establishing initial connections.
@@ -43,9 +43,9 @@ type Config struct {
 	// Optional. Default is "fiber_storage"
 	Table string
 
-	// Level of the consistency
+	// Level of the consistency, also for the statements sent on Session
 	//
-	// Optional. Default is "LOCAL_ONE"
+	// Optional. Default is the level Session was opened with if it is set, "LOCAL_ONE" otherwise
 	Consistency string
 
 	// SslOpts configures TLS use.
@@ -79,6 +79,13 @@ var ConfigDefault = Config{
 	DisableInitialHostLookup: false,
 }
 
+// sessionKeyspace returns the keyspace session is bound to; gocql only exposes it through a query.
+func sessionKeyspace(session *gocql.Session) string {
+	query := session.Query("")
+	defer query.Release()
+	return query.Keyspace()
+}
+
 // configDefault helps to set a default config
 func configDefault(config ...Config) Config {
 	// Return default config if nothing provided
@@ -101,9 +108,20 @@ func configDefault(config ...Config) Config {
 	}
 	if len(strings.TrimSpace(cfg.Keyspace)) == 0 {
 		cfg.Keyspace = ConfigDefault.Keyspace
+		// A borrowed session's keyspace is the namespace its owner chose; the statements are
+		// qualified, so defaulting past it would put the data in a keyspace shared with others.
+		if cfg.Session != nil {
+			if keyspace := sessionKeyspace(cfg.Session); keyspace != "" {
+				cfg.Keyspace = keyspace
+			}
+		}
 	}
 	if len(strings.TrimSpace(cfg.Consistency)) == 0 {
-		cfg.Consistency = ConfigDefault.Consistency
+		// A borrowed session keeps the level it was opened with unless one is asked for.
+		cfg.Consistency = ""
+		if cfg.Session == nil {
+			cfg.Consistency = ConfigDefault.Consistency
+		}
 	}
 	return cfg
 }

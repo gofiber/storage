@@ -7,13 +7,17 @@ import (
 	"math"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/syndtr/goleveldb/leveldb"
+	"github.com/syndtr/goleveldb/leveldb/comparer"
 	"github.com/syndtr/goleveldb/leveldb/opt"
+	"github.com/syndtr/goleveldb/leveldb/util"
 )
 
 func removeAllFiles(dir string) error {
@@ -1282,4 +1286,217 @@ func Test_BorrowedHandleClosed_ErrorsAreReported(t *testing.T) {
 
 	// An iterator over a closed handle fails; the error surfaces instead of reporting a clean reset.
 	require.ErrorIs(t, store.Reset(), leveldb.ErrClosed)
+}
+
+// gatedComparer parks the first comparison made after it is armed, which holds the call
+// that made it inside goleveldb until release is closed.
+type gatedComparer struct {
+	comparer.Comparer
+
+	armed   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c *gatedComparer) Compare(a, b []byte) int {
+	if c.armed.CompareAndSwap(true, false) {
+		close(c.entered)
+		<-c.release
+	}
+	return c.Comparer.Compare(a, b)
+}
+
+// Close must wait for the calls in flight: goleveldb panics in a Get or an iterator that overlaps
+// its Close. A borrowed handle counts too, since its owner closes it once Close returns.
+func Test_Close_WaitsForOperationsInFlight(t *testing.T) {
+	tests := []struct {
+		name    string
+		ownsDB  bool
+		sibling bool
+	}{
+		{name: "borrowed handle"},
+		{name: "owned handle", ownsDB: true},
+		{name: "sibling on an owned handle", ownsDB: true, sibling: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gate := &gatedComparer{
+				Comparer: comparer.DefaultComparer,
+				entered:  make(chan struct{}),
+				release:  make(chan struct{}),
+			}
+			db, err := leveldb.OpenFile(t.TempDir(), &opt.Options{Comparer: gate})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+
+			closer := newStorage(db, tt.ownsDB, Config{GCInterval: time.Hour})
+			reader := closer
+			if tt.sibling {
+				reader = NewFromConnection(db, Config{GCInterval: time.Hour})
+				t.Cleanup(func() { require.NoError(t, reader.Close()) })
+			}
+			require.NoError(t, closer.Set("john", []byte("doe"), 0))
+
+			// Park a Get inside the database, past the closed check.
+			var (
+				value  []byte
+				getErr error
+				got    = make(chan struct{})
+			)
+			gate.armed.Store(true)
+			go func() {
+				defer close(got)
+				value, getErr = reader.Get("john")
+			}()
+			<-gate.entered
+
+			closeErr := make(chan error, 1)
+			go func() { closeErr <- closer.Close() }()
+
+			select {
+			case <-closeErr:
+				close(gate.release)
+				<-got
+				t.Fatal("Close returned with a call still in flight")
+			case <-time.After(100 * time.Millisecond):
+			}
+
+			// The call finishes on an open database, and only then does Close go through.
+			close(gate.release)
+			<-got
+			require.NoError(t, getErr)
+			require.Equal(t, []byte("doe"), value)
+			require.NoError(t, <-closeErr)
+
+			_, err = reader.Get("john")
+			require.ErrorIs(t, err, ErrClosed)
+		})
+	}
+}
+
+func Test_deleteIfStillExpired_YieldsToWriters(t *testing.T) {
+	// Long keys make a table's index outgrow this block cache, so LevelDB loads the index again for
+	// every point read and each re-read of a candidate takes about a millisecond.
+	store := New(Config{Path: t.TempDir(), GCInterval: time.Hour, CacheSize: 1})
+	defer func() {
+		require.NoError(t, store.Close())
+	}()
+
+	batch := new(leveldb.Batch)
+	candidates := make([][]byte, collectBatchSize)
+	padding := strings.Repeat("k", 3000)
+	expired := encode([]byte("v"), time.Now().Add(-time.Minute).UnixNano())
+	for i := range candidates {
+		candidates[i] = []byte(fmt.Sprintf("%06d%s", i, padding))
+		batch.Put(candidates[i], expired)
+	}
+	require.NoError(t, store.Conn().Write(batch, nil))
+	// Out of the memtable and into a table.
+	require.NoError(t, store.Conn().CompactRange(util.Range{}))
+
+	done := make(chan bool, 1)
+	begin := time.Now()
+	go func() {
+		done <- store.deleteIfStillExpired(candidates)
+	}()
+
+	var longest time.Duration
+	for deleting := true; deleting; {
+		select {
+		case ok := <-done:
+			require.True(t, ok)
+			deleting = false
+		default:
+		}
+
+		start := time.Now()
+		require.NoError(t, store.Set("writer", []byte("doe"), time.Hour))
+		longest = max(longest, time.Since(start))
+	}
+	elapsed := time.Since(begin)
+
+	require.Equal(t, 1, countKeys(t, store.Conn()))
+	// Under one hold of the lock for the whole batch, a Set waits for as long as the batch takes.
+	require.Less(t, longest, elapsed/2, "a Set waited %s of the %s the batch took", longest, elapsed)
+}
+
+func Test_LongKeys_AreStoredUnderDigest(t *testing.T) {
+	store := newTestStorage(t)
+
+	short := strings.Repeat("k", 64)
+	long := short + "k"
+	longer := long + "k"
+
+	require.NoError(t, store.Set(short, []byte("short"), 0))
+	require.NoError(t, store.Set(long, []byte("long"), 0))
+	require.NoError(t, store.Set(longer, []byte("longer"), time.Hour))
+
+	// A key within the bound is stored as given, as it always was.
+	_, err := store.Conn().Get([]byte(short), nil)
+	require.NoError(t, err)
+
+	// Nothing longer reaches the database, whose table indexes hold whole keys.
+	iter := store.Conn().NewIterator(nil, nil)
+	defer iter.Release()
+	var stored []string
+	for iter.Next() {
+		require.LessOrEqual(t, len(iter.Key()), len(short))
+		stored = append(stored, string(iter.Key()))
+	}
+	require.NoError(t, iter.Error())
+	require.Len(t, stored, 3)
+
+	for key, want := range map[string]string{short: "short", long: "long", longer: "longer"} {
+		value, err := store.Get(key)
+		require.NoError(t, err)
+		require.Equal(t, []byte(want), value)
+	}
+
+	// A digest is not a second name for the entry: asked for as a key, it misses, and
+	// setting or deleting it leaves the long key's entry alone.
+	for _, key := range stored {
+		if key == short {
+			continue
+		}
+		value, err := store.Get(key)
+		require.NoError(t, err)
+		require.Nil(t, value)
+
+		require.NoError(t, store.Set(key, []byte("forged"), 0))
+		require.NoError(t, store.Delete(key))
+	}
+	value, err := store.Get(long)
+	require.NoError(t, err)
+	require.Equal(t, []byte("long"), value)
+
+	require.NoError(t, store.Delete(long))
+	value, err = store.Get(long)
+	require.NoError(t, err)
+	require.Nil(t, value)
+	value, err = store.Get(longer)
+	require.NoError(t, err)
+	require.Equal(t, []byte("longer"), value)
+	require.Equal(t, 2, countKeys(t, store.Conn()))
+}
+
+func Test_LongKeys_ExpireAndAreCollected(t *testing.T) {
+	store := newTestStorage(t)
+
+	long := strings.Repeat("k", 4096)
+	require.NoError(t, store.Set(long, []byte("doe"), 50*time.Millisecond))
+	require.NoError(t, store.Set(long+"x", []byte("roe"), 0))
+
+	time.Sleep(100 * time.Millisecond)
+
+	value, err := store.Get(long)
+	require.NoError(t, err)
+	require.Nil(t, value)
+
+	store.collect()
+	require.Equal(t, 1, countKeys(t, store.Conn()))
+
+	value, err = store.Get(long + "x")
+	require.NoError(t, err)
+	require.Equal(t, []byte("roe"), value)
 }

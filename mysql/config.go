@@ -57,29 +57,27 @@ type Config struct {
 	//
 	// Optional. Default is 10 * time.Second
 	GCInterval time.Duration
-
-	////////////////////////////////////
-	// Adaptor related config options //
-	////////////////////////////////////
-
-	maxIdleConns    int
-	maxOpenConns    int
-	connMaxLifetime time.Duration
 }
+
+// The pool New opens is set up with these; one passed through Config.Db or NewFromConnection is left as it is.
+// A connection is replaced after three minutes, before the five minutes after which some middleboxes drop idle
+// ones, as the driver's documentation recommends, rather than redialled every second under load.
+const (
+	maxOpenConns    = 100
+	maxIdleConns    = 100
+	connMaxLifetime = 3 * time.Minute
+)
 
 // ConfigDefault is the default config
 var ConfigDefault = Config{
-	Db:              nil,
-	ConnectionURI:   "",
-	Host:            "127.0.0.1",
-	Port:            3306,
-	Database:        "fiber",
-	Table:           "fiber_storage",
-	Reset:           false,
-	GCInterval:      10 * time.Second,
-	maxOpenConns:    100,
-	maxIdleConns:    100,
-	connMaxLifetime: 1 * time.Second,
+	Db:            nil,
+	ConnectionURI: "",
+	Host:          "127.0.0.1",
+	Port:          3306,
+	Database:      "fiber",
+	Table:         "fiber_storage",
+	Reset:         false,
+	GCInterval:    10 * time.Second,
 }
 
 func (c Config) dsn() string {

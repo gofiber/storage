@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -20,7 +19,6 @@ import (
 type Storage struct {
 	minio *minio.Client
 	cfg   Config
-	mu    sync.Mutex
 }
 
 // maxPresize bounds how far Get trusts Content-Length for its up-front allocation.
@@ -48,17 +46,44 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 	// Set MaxRetry
 	minio.MaxRetry = cfg.MaxRetry
 
+	transport, err := newTransport(cfg.Secure)
+	if err != nil {
+		panic(err)
+	}
+
 	// Minio instance
 	minioClient, err := minio.New(cfg.Endpoint, &minio.Options{
-		Creds:  credentials.NewStaticV4(cfg.Credentials.AccessKeyID, cfg.Credentials.SecretAccessKey, cfg.Token),
-		Secure: cfg.Secure,
-		Region: cfg.Region,
+		Creds:     credentials.NewStaticV4(cfg.Credentials.AccessKeyID, cfg.Credentials.SecretAccessKey, cfg.Token),
+		Secure:    cfg.Secure,
+		Region:    cfg.Region,
+		Transport: transport,
 	})
 	if err != nil {
 		panic(err)
 	}
 
 	return newStorage(ctx, minioClient, cfg)
+}
+
+// maxConns is the most connections a storage opens to the server, as many as the AWS SDK opens to a host by default.
+const maxConns = 2048
+
+// newTransport returns minio-go's default transport with an idle pool as large as the connections it may open. The
+// library keeps 16 idle connections to a host and opens as many as there are calls: all calls of a storage go to one
+// host, so every burst of concurrent calls would close all but 16 of the connections it opened and the next burst
+// dial them again, each closed connection holding its local port in TIME_WAIT until none is left to dial from. Here
+// at most maxConns are opened, further calls wait for a free one, and idle ones still close after the idle timeout.
+func newTransport(secure bool) (*http.Transport, error) {
+	tr, err := minio.DefaultTransport(secure)
+	if err != nil {
+		return nil, err
+	}
+
+	tr.MaxConnsPerHost = maxConns
+	tr.MaxIdleConnsPerHost = maxConns
+	tr.MaxIdleConns = max(tr.MaxIdleConns, maxConns)
+
+	return tr, nil
 }
 
 // NewFromConnection creates a minio storage on an existing client, using context.Background()
@@ -155,11 +180,9 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	// create Reader
 	file := bytes.NewReader(val)
 
-	// set content type
-	s.mu.Lock()
-	s.cfg.PutObjectOptions.ContentType = http.DetectContentType(val)
-
+	// set content type on a per-call copy, so the shared config is only read and puts need no lock
 	opts := s.cfg.PutObjectOptions
+	opts.ContentType = http.DetectContentType(val)
 	// Copied per call so a deadline never leaks into another call; a configured exp in any spelling maps to the
 	// same header and would override (or, with exp 0, invent) the deadline, so it is dropped.
 	opts.UserMetadata = make(map[string]string, len(s.cfg.PutObjectOptions.UserMetadata)+1)
@@ -180,7 +203,6 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 
 	// put object
 	_, err := s.minio.PutObject(ctx, s.cfg.Bucket, key, file, file.Size(), opts)
-	s.mu.Unlock()
 
 	return err
 }

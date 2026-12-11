@@ -35,7 +35,7 @@ func (s *Storage) Close() error
 func (s *Storage) Conn() *ristretto.Cache
 ```
 
-**Note:** `Set` calls Ristretto's `Wait` before returning, so a `Get` that follows a `Set` no longer races the cache's background writer. `Wait` drains the write buffer; it does not guarantee the entry was admitted. Ristretto is a cache with an admission policy, so an entry may be rejected on write or evicted later and a `Get` can still report a miss — read-after-write here is best-effort, not a guarantee, and this driver should not be used where a value must be readable once stored. Set `SkipWaitForWrite: true` to keep Ristretto's buffered write behaviour instead, which is roughly 3x faster on `Set` but makes a `Get` straight after a `Set` racy.
+**Note:** `Set` calls Ristretto's `Wait` before returning, so a `Get` that follows a `Set` no longer races the cache's background writer. `Wait` drains the write buffer; it does not guarantee the entry was admitted. Ristretto is a cache with an admission policy, so an entry may be rejected on write or evicted later and a `Get` can still report a miss — read-after-write here is best-effort, not a guarantee, and this driver should not be used where a value must be readable once stored. Set `SkipWaitForWrite: true` to wait only when the key is new, which is faster on a `Set` that overwrites. A new key has to wait, because Ristretto discards a second `Set` of a key whose first one is still buffered. Since a `Set` that waits needs Ristretto's write goroutine, which is also the one that runs the cache's `OnEvict` and `OnReject` callbacks, a `Set` from one of them blocks: for a new key in either mode, and for any key without `SkipWaitForWrite`. Store such a fallback from a goroutine of your own instead.
 
 **Note:** `MaxCost` is a byte budget: each entry costs the length of its value plus `DefaultCost` (which used to be the entry's whole cost), and Ristretto charges another 56 bytes per entry, so a new entry close to or larger than `MaxCost` is never stored, and `Set` returns nil as for any dropped write. Ristretto's own bookkeeping takes roughly 150 more bytes per entry that are not charged, so a cache of very small values can use a few times `MaxCost`.
 
@@ -87,9 +87,9 @@ type Config struct {
 	// DefaultCost is charged per entry on top of the length of its value.
 	DefaultCost int64
 
-	// SkipWaitForWrite makes Set return as soon as the write is buffered. It is
-	// faster, and Ristretto's own design, but a Get straight after a Set can
-	// miss. Leave it off for the read-after-write the storage interface implies.
+	// SkipWaitForWrite makes Set of a key the cache already holds return without
+	// waiting for the write buffer, which is faster. Set of a new key still waits:
+	// Ristretto discards a second Set of a key whose first one is still buffered.
 	//
 	// Optional. Default is false
 	SkipWaitForWrite bool
@@ -114,6 +114,8 @@ The cache stays yours to close: `Close` on a storage built this way leaves it op
 Storages built on the same cache share one operation lock, so each one's `Reset` excludes the others' operations the same way it excludes its own. Closing the storage that created the cache closes the cache itself: the others then report `ErrClosed`, since a closed Ristretto cache drops operations in silence rather than reporting them.
 
 > **Warning:** `Reset` clears the entire shared cache, not just this storage's entries.
+
+> **Warning:** Ristretto keeps two hashes of a key instead of the key, and reads a second (conflict) hash of zero as "matches whatever entry is in the slot". The storage renames the keys that Ristretto's default `KeyToHash` gives a conflict hash of zero; a cache configured with its own `KeyToHash` must never return a conflict hash of zero for a string key.
 
 ```go
 import (

@@ -3,6 +3,7 @@ package firestore
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
@@ -13,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
+	"unsafe"
 
 	"cloud.google.com/go/firestore/apiv1/firestorepb"
 	"github.com/stretchr/testify/require"
@@ -433,8 +436,13 @@ func (f *fakeFirestore) putDoc(collection, key string, fields map[string]*firest
 // putEntry stores a document shaped like the ones Set writes for a key with an
 // expiry.
 func (f *fakeFirestore) putEntry(collection, key string, val []byte, exp time.Time) {
-	f.putDoc(collection, key, map[string]*firestorepb.Value{
-		"k":      {ValueType: &firestorepb.Value_StringValue{StringValue: key}},
+	f.putEntryAs(collection, key, key, val, exp)
+}
+
+// putEntryAs stores a document under id whose k field is k.
+func (f *fakeFirestore) putEntryAs(collection, id, k string, val []byte, exp time.Time) {
+	f.putDoc(collection, id, map[string]*firestorepb.Value{
+		"k":      {ValueType: &firestorepb.Value_StringValue{StringValue: k}},
 		"v":      {ValueType: &firestorepb.Value_BytesValue{BytesValue: val}},
 		"exp_at": {ValueType: &firestorepb.Value_TimestampValue{TimestampValue: timestamppb.New(exp)}},
 	})
@@ -806,6 +814,35 @@ func Test_Firestore_Fake_Get_ExpiredDeleteFailureIsLogged(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 }
 
+// The expired-document delete runs after Get has returned, when Fiber may already have reused the key's memory.
+func Test_Firestore_Fake_Get_ExpiredDeleteCopiesKey(t *testing.T) {
+	fake, cfg := startFakeFirestore(t)
+	fake.putEntry(cfg.Collection, "first-key", []byte("doe"), time.Now().Add(-time.Minute))
+	fake.setCommitErr(status.Error(codes.PermissionDenied, "denied"))
+
+	out := captureLog(t)
+
+	store := New(cfg)
+	defer store.Close()
+
+	// The key is a view into a buffer that the next request overwrites, here with bytes that are not UTF-8.
+	buf := []byte("first-key")
+	val, err := store.Get(unsafe.String(unsafe.SliceData(buf), len(buf)))
+	require.NoError(t, err)
+	require.Nil(t, val)
+	copy(buf, "\xffther-key")
+
+	require.Eventually(t, func() bool {
+		return strings.Contains(out.String(), "failed to delete expired document")
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Contains(t, out.String(), "failed to delete expired document first-key")
+
+	// The delete was sent, and for the key that expired: the client refuses a document ID that is not UTF-8.
+	commits := fake.commitRequests()
+	require.Len(t, commits, 1)
+	require.Equal(t, docName(cfg.Collection, "first-key"), commits[0].GetWrites()[0].GetDelete())
+}
+
 func Test_Firestore_Fake_Get_ExpiredDeleteLosingToSetIsSilent(t *testing.T) {
 	fake, cfg := startFakeFirestore(t)
 	fake.putEntry(cfg.Collection, "stale-rewritten", []byte("doe"), time.Now().Add(-time.Minute))
@@ -1083,4 +1120,81 @@ func Test_Firestore_LoadCredentialsFromFile_InvalidJSON(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorContains(t, err, "invalid JSON in credentials file")
 	require.Empty(t, got)
+}
+
+// An earlier version stored every key as its own document ID, so a key that spells the hashed ID of another
+// key named that document before the upgrade. It does not belong to the other key.
+func Test_Firestore_Fake_Get_Ignores_Legacy_Document_Under_Hashed_ID(t *testing.T) {
+	fake, cfg := startFakeFirestore(t)
+
+	store := New(cfg)
+	defer store.Close()
+
+	for _, key := range []string{"a/b", "\xff"} {
+		id := documentID(key)
+		require.NotEqual(t, key, id)
+		// What the earlier version wrote for Set(id, ...): the key in k is the document's own ID.
+		fake.putEntry(cfg.Collection, id, []byte("legacy"), time.Now().Add(time.Hour))
+
+		val, err := store.Get(key)
+		require.NoError(t, err)
+		require.Nil(t, val, "%q read the document an earlier version stored for %q", key, id)
+
+		// The fake keeps no writes: store what Set sent, as the server would.
+		require.NoError(t, store.Set(key, []byte("doe"), 0))
+		commits := fake.commitRequests()
+		k := commits[len(commits)-1].GetWrites()[0].GetUpdate().GetFields()["k"].GetStringValue()
+		fake.putEntryAs(cfg.Collection, id, k, []byte("doe"), time.Now().Add(time.Hour))
+		val, err = store.Get(key)
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), val, "%q", key)
+	}
+}
+
+func Test_Firestore_Fake_KeysStayInCollection(t *testing.T) {
+	fake, cfg := startFakeFirestore(t)
+
+	store := New(cfg)
+	defer store.Close()
+
+	seen := make(map[string]string)
+	// roundTrip stores, reads and deletes key and returns the ID of the document all three used.
+	roundTrip := func(key string) string {
+		require.NoError(t, store.Set(key, []byte("doe"), 0))
+		commits := fake.commitRequests()
+		name := commits[len(commits)-1].GetWrites()[0].GetUpdate().GetName()
+		id := strings.TrimPrefix(name, docName(cfg.Collection, ""))
+		require.NotContains(t, id, "/", "%q is stored outside the collection", key)
+		require.NotContains(t, seen, id, "%q and %q share a document", key, seen[id])
+		seen[id] = key
+		// The k field keeps the key, in base64 if it cannot be a string field.
+		k := commits[len(commits)-1].GetWrites()[0].GetUpdate().GetFields()["k"].GetStringValue()
+		if utf8.ValidString(key) {
+			require.Equal(t, key, k)
+		} else {
+			require.Equal(t, "_fiber_base64_"+base64.StdEncoding.EncodeToString([]byte(key)), k)
+		}
+
+		fake.putEntryAs(cfg.Collection, id, k, []byte(key), time.Now().Add(time.Hour))
+		val, err := store.Get(key)
+		require.NoError(t, err)
+		require.Equal(t, []byte(key), val)
+
+		require.NoError(t, store.Delete(key))
+		commits = fake.commitRequests()
+		require.Equal(t, name, commits[len(commits)-1].GetWrites()[0].GetDelete())
+		return id
+	}
+
+	// A key Firestore accepts as a document ID stays as it is, so existing entries are still found.
+	for _, key := range []string{"john", "a.b", "...", "__x", "x__", "___", "_fiber", strings.Repeat("k", 1500)} {
+		require.Equal(t, key, roundTrip(key))
+	}
+
+	for _, key := range []string{
+		"a/b/c", "a/b", "/a", "a/", "a//b", "/", ".", "..", "____", "__x__", "\xff", strings.Repeat("k", 1501),
+	} {
+		// The derived ID is a key a client can send too, and must not name the same document.
+		roundTrip(roundTrip(key))
+	}
 }

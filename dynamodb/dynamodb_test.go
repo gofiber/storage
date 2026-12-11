@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1289,4 +1291,63 @@ func Test_DynamoDB_Reset_GivesUpOnUnprocessedItems(t *testing.T) {
 	err := store.Reset()
 	require.EqualError(t, err, fmt.Sprintf("dynamodb: reset left items unprocessed after %d attempts", batchWriteMaxAttempts))
 	require.Equal(t, batchWriteMaxAttempts, fake.calls("BatchWriteItem"))
+}
+
+// A burst of calls must not close the connections it opened, or the next one dials them anew.
+func Test_DynamoDB_Concurrency_ReusesConnections(t *testing.T) {
+	isolateAWSEnv(t)
+
+	const (
+		callers = 64
+		bursts  = 10
+	)
+
+	// A stand-in for DynamoDB that answers a burst of gets only once all of it has arrived.
+	var (
+		accepted atomic.Int64
+		arrived  sync.WaitGroup
+	)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+
+		if targetOperation(r) != "GetItem" {
+			writeJSON(w, tableDescription("ACTIVE"))
+			return
+		}
+
+		arrived.Done()
+		arrived.Wait()
+		writeOK(w)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			accepted.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	store := New(Config{
+		Table:       fakeTable,
+		Endpoint:    srv.URL,
+		Region:      "us-east-1",
+		Credentials: Credentials{AccessKey: "static-key", SecretAccessKey: "static-secret"},
+		MaxAttempts: 1,
+	})
+
+	for range bursts {
+		arrived.Add(callers)
+
+		var wg sync.WaitGroup
+		for range callers {
+			wg.Go(func() {
+				_, err := store.Get("john")
+				assert.NoError(t, err)
+			})
+		}
+		wg.Wait()
+	}
+
+	// net/http may dial anew while a connection is on its way back into the pool, but not for every call of a burst.
+	require.LessOrEqual(t, accepted.Load(), int64(2*callers))
 }

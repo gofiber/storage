@@ -37,6 +37,8 @@ func (s *Storage) GetSchemaInfo() *SchemaInfo
 
 **Note:** Aerospike has no native context support, so the context methods run the operation to completion. They do honour a context that is already cancelled or past its deadline, returning the context error without touching the storage.
 
+**Note:** `Close` waits for operations that are still running before it closes the client, and an operation that arrives meanwhile returns `ErrClosed`. The Aerospike client panics in a command that is running when the client is closed, so the two never overlap.
+
 **Note:** `Config.Expiration` is deprecated and no longer applied. The storage interface documents an expiration of zero as no expiration, and substituting a default here meant `Set(key, value, 0)` quietly stored an entry that expired. Pass the expiration you want to `Set`.
 
 **Note:** `Reset` deletes user data only. This driver keeps its schema bookkeeping in a separate Aerospike set, derived from `SetName` as `SetName + "_fiber_schema"`, so it is untouched by the scan `Reset` runs and no key name is reserved for it. A `SetName` long enough that the derived name would exceed Aerospike's 63-byte limit is truncated and given a digest of the full name, so any `SetName` the server accepts still yields a bookkeeping set it accepts. It reports any scan or delete that failed rather than logging and carrying on, so `New` with `Reset: true` fails loudly when the store could not actually be wiped instead of starting against stale keys.

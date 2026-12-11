@@ -7,8 +7,10 @@ import (
 	"context"
 	"crypto/tls"
 	"os"
+	"strconv"
 	"testing"
 	"time"
+	"unsafe"
 
 	coh "github.com/oracle/coherence-go-client/v2/coherence"
 	"github.com/stretchr/testify/require"
@@ -360,6 +362,71 @@ func Test_Coherence_Set_And_DeleteWithContext(t *testing.T) {
 	val, err = testStore.Get(key1)
 	require.NoError(t, err)
 	require.True(t, len(val) == 0)
+}
+
+// Test_Coherence_Near_Cache_Copies_Key ensures the near cache, which newTestConfig enables, does not keep the memory of
+// the key that filled it.
+func Test_Coherence_Near_Cache_Copies_Key(t *testing.T) {
+	testStore := newTestStore(t)
+	defer testStore.Close()
+
+	// a key over a buffer the caller reuses, as Fiber's request-scoped strings are
+	buf := []byte(key1)
+	key := unsafe.String(&buf[0], len(buf))
+
+	require.NoError(t, testStore.Set(key, value1, 0))
+	val, err := testStore.Get(key)
+	require.NoError(t, err)
+	require.Equal(t, value1, val)
+	copy(buf, key2)
+
+	// deleting key1 still removes its entry; the event that clears the near cache may arrive after Delete returned
+	require.NoError(t, testStore.Delete(key1))
+	copy(buf, key1)
+	require.Eventually(t, func() bool {
+		val, err := testStore.Get(key1)
+		return err == nil && val == nil
+	}, 2*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, testStore.Set(key, value1, 0))
+	val, err = testStore.Get(key)
+	require.NoError(t, err)
+	require.Equal(t, value1, val)
+	copy(buf, key2)
+
+	// enough entries for the near cache's map to grow, which hashes every key again
+	for i := range 16 {
+		other := "other" + strconv.Itoa(i)
+		require.NoError(t, testStore.Set(other, value2, 0))
+		_, err = testStore.Get(other)
+		require.NoError(t, err)
+	}
+
+	// the entry is still the one of key1
+	val, err = testStore.Get(key2)
+	require.NoError(t, err)
+	require.Nil(t, val)
+}
+
+// Test_Coherence_Near_Cache_Copies_Values ensures the near cache, which newTestConfig enables, shares no memory with
+// callers: neither with the value a Set was given nor with the result a Get returned.
+func Test_Coherence_Near_Cache_Copies_Values(t *testing.T) {
+	testStore := newTestStore(t)
+	defer testStore.Close()
+
+	val := []byte("value")
+	require.NoError(t, testStore.Set(key1, val, 0))
+	copy(val, "wiped")
+
+	result, err := testStore.Get(key1)
+	require.NoError(t, err)
+	require.Equal(t, []byte("value"), result)
+
+	// The second Get is answered by the near cache, which must not hand out what the first one returned.
+	clear(result)
+	again, err := testStore.Get(key1)
+	require.NoError(t, err)
+	require.Equal(t, []byte("value"), again)
 }
 
 // TestCoherenceWithScope ensures we can create multiple session stores with multiple scopes.

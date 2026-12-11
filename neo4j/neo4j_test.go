@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -410,17 +411,17 @@ func Test_Neo4jStore_New_ResetFails(t *testing.T) {
 	require.NoError(t, driver.VerifyConnectivity(context.Background()))
 }
 
-func Test_Neo4jStore_New_IndexFails(t *testing.T) {
+func Test_Neo4jStore_New_ConstraintFails(t *testing.T) {
 	driver := newTestDriver(t)
 
-	requirePanicContains(t, "Unable to create index on key", func() {
+	requirePanicContains(t, "Unable to create constraint on key", func() {
 		NewFromConnectionWithContext(context.Background(), driver, Config{Node: "bad name"})
 	})
 	require.NoError(t, driver.VerifyConnectivity(context.Background()))
 }
 
-func Test_Neo4jStore_New_OwnedDriver_IndexFails(t *testing.T) {
-	requirePanicContains(t, "Unable to create index on key", func() {
+func Test_Neo4jStore_New_OwnedDriver_ConstraintFails(t *testing.T) {
+	requirePanicContains(t, "Unable to create constraint on key", func() {
 		NewWithContext(context.Background(), Config{
 			URI:      testConfig.URI,
 			Username: testConfig.Username,
@@ -603,4 +604,195 @@ func Test_Neo4jStore_GC_RemovesExpired(t *testing.T) {
 	val, err := store.Get("future")
 	require.NoError(t, err)
 	require.Equal(t, []byte("doe"), val)
+}
+
+func Test_Neo4jStore_GC_KeepsConcurrentlyRefreshed(t *testing.T) {
+	ctx := context.Background()
+	driver := newTestDriver(t)
+	store := NewFromConnection(driver, Config{
+		Node:       "gc_race_store",
+		Reset:      true,
+		GCInterval: time.Hour,
+	})
+	defer store.Close()
+
+	_, err := neo4jdriver.ExecuteQuery(ctx, driver,
+		"CREATE (:gc_race_store { k: 'refreshed', v: $val, e: 1 }) FINISH",
+		map[string]any{"val": []byte("old")}, neo4jdriver.EagerResultTransformer)
+	require.NoError(t, err)
+
+	// A refresh of the expired entry that still holds the node's lock when the sweep reaches it.
+	session := driver.NewSession(ctx, neo4jdriver.SessionConfig{})
+	defer func() { require.NoError(t, session.Close(ctx)) }()
+	tx, err := session.BeginTransaction(ctx)
+	require.NoError(t, err)
+	res, err := tx.Run(ctx, store.cypherMerge, map[string]any{"key": "refreshed", "val": []byte("new"), "exp": int64(0)})
+	require.NoError(t, err)
+	_, err = res.Consume(ctx)
+	require.NoError(t, err)
+
+	swept := make(chan struct{})
+	go func() {
+		defer close(swept)
+		store.gc(ctx, time.Now())
+	}()
+	time.Sleep(time.Second)
+	require.NoError(t, tx.Commit(ctx))
+	<-swept
+
+	val, err := store.Get("refreshed")
+	require.NoError(t, err)
+	require.Equal(t, []byte("new"), val)
+}
+
+func Test_Neo4jStore_Set_Concurrent_OneNode(t *testing.T) {
+	ctx := context.Background()
+	driver := newTestDriver(t)
+	store := NewFromConnection(driver, Config{Node: "unique_store", Reset: true})
+	defer store.Close()
+
+	// A Set of an absent key that has not committed yet when the next Set of that key arrives.
+	session := driver.NewSession(ctx, neo4jdriver.SessionConfig{})
+	defer func() { require.NoError(t, session.Close(ctx)) }()
+	tx, err := session.BeginTransaction(ctx)
+	require.NoError(t, err)
+	res, err := tx.Run(ctx, store.cypherMerge, map[string]any{"key": "john", "val": []byte("first"), "exp": int64(0)})
+	require.NoError(t, err)
+	_, err = res.Consume(ctx)
+	require.NoError(t, err)
+
+	set := make(chan error, 1)
+	go func() { set <- store.Set("john", []byte("second"), 0) }()
+	time.Sleep(time.Second)
+	require.NoError(t, tx.Commit(ctx))
+	require.NoError(t, <-set)
+
+	// Without the constraint the second Set does not see the uncommitted node and creates its own.
+	counted, err := neo4jdriver.ExecuteQuery(ctx, driver,
+		"MATCH (n:unique_store { k: $key }) RETURN count(n) AS c",
+		map[string]any{"key": "john"}, neo4jdriver.EagerResultTransformer)
+	require.NoError(t, err)
+	c, _, err := neo4jdriver.GetRecordValue[int64](counted.Records[0], "c")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, c)
+
+	val, err := store.Get("john")
+	require.NoError(t, err)
+	require.Equal(t, []byte("second"), val)
+}
+
+func Test_Neo4jStore_New_ReplacesPlainIndex(t *testing.T) {
+	ctx := context.Background()
+	driver := newTestDriver(t)
+	// A label of its own: the schema outlives the test, and a second run must not find the constraint.
+	node := fmt.Sprintf("legacy_store_%d", time.Now().UnixNano())
+
+	// What an earlier version leaves behind: a plain index on the key, and a key stored twice.
+	_, err := neo4jdriver.ExecuteQuery(ctx, driver,
+		fmt.Sprintf("CREATE INDEX FOR (n:%s) ON (n.k)", node), nil, neo4jdriver.EagerResultTransformer)
+	require.NoError(t, err)
+	_, err = neo4jdriver.ExecuteQuery(ctx, driver,
+		fmt.Sprintf("CREATE (:%[1]s { k: 'john', v: $val, e: 0 }), (:%[1]s { k: 'john', v: $val, e: 0 }), (:%[1]s { k: 'jane', v: $val, e: 0 }) FINISH", node),
+		map[string]any{"val": []byte("doe")}, neo4jdriver.EagerResultTransformer)
+	require.NoError(t, err)
+
+	store := NewFromConnection(driver, Config{Node: node})
+	defer store.Close()
+
+	constraints, err := neo4jdriver.ExecuteQuery(ctx, driver,
+		"SHOW CONSTRAINTS YIELD name, labelsOrTypes, properties WHERE labelsOrTypes = [$node] AND properties = ['k'] RETURN name",
+		map[string]any{"node": node}, neo4jdriver.EagerResultTransformer)
+	require.NoError(t, err)
+	require.Len(t, constraints.Records, 1)
+
+	// One copy of the doubled key is left, and the other key is untouched.
+	for _, key := range []string{"john", "jane"} {
+		counted, err := neo4jdriver.ExecuteQuery(ctx, driver,
+			fmt.Sprintf("MATCH (n:%s { k: $key }) RETURN count(n) AS c", node),
+			map[string]any{"key": key}, neo4jdriver.EagerResultTransformer)
+		require.NoError(t, err)
+		c, _, err := neo4jdriver.GetRecordValue[int64](counted.Records[0], "c")
+		require.NoError(t, err)
+		require.EqualValues(t, 1, c, key)
+
+		val, err := store.Get(key)
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), val)
+	}
+}
+
+// Of the copies an earlier version left for one key, the live one stays, and of several live ones, the one that
+// expires last; the order the copies were created in does not decide.
+func Test_Neo4jStore_New_Dedupe_Keeps_Live_Copy(t *testing.T) {
+	ctx := context.Background()
+	driver := newTestDriver(t)
+	node := fmt.Sprintf("dedupe_store_%d", time.Now().UnixNano())
+
+	_, err := neo4jdriver.ExecuteQuery(ctx, driver,
+		fmt.Sprintf("CREATE INDEX FOR (n:%s) ON (n.k)", node), nil, neo4jdriver.EagerResultTransformer)
+	require.NoError(t, err)
+	past, soon := time.Now().Add(-time.Hour).Unix(), time.Now().Add(time.Hour).Unix()
+	for _, entry := range []struct {
+		key, val string
+		exp      int64
+	}{
+		{"john", "expired", past}, {"john", "live", 0},
+		{"jane", "soon", soon}, {"jane", "never", 0}, {"jane", "gone", past},
+	} {
+		_, err = neo4jdriver.ExecuteQuery(ctx, driver,
+			fmt.Sprintf("CREATE (:%s { k: $key, v: $val, e: $exp }) FINISH", node),
+			map[string]any{"key": entry.key, "val": []byte(entry.val), "exp": entry.exp}, neo4jdriver.EagerResultTransformer)
+		require.NoError(t, err)
+	}
+
+	store := NewFromConnection(driver, Config{Node: node})
+	defer store.Close()
+
+	for key, want := range map[string]string{"john": "live", "jane": "never"} {
+		val, err := store.Get(key)
+		require.NoError(t, err)
+		require.Equal(t, []byte(want), val, key)
+	}
+}
+
+// A Node given quoted, for a label that ends in a backtick, still finds the plain index an earlier version made.
+func Test_Neo4jStore_New_ReplacesPlainIndex_QuotedLabel(t *testing.T) {
+	ctx := context.Background()
+	driver := newTestDriver(t)
+	label := fmt.Sprintf("legacy_tick_%d`", time.Now().UnixNano())
+	node := "`" + strings.ReplaceAll(label, "`", "``") + "`"
+
+	_, err := neo4jdriver.ExecuteQuery(ctx, driver,
+		fmt.Sprintf("CREATE INDEX FOR (n:%s) ON (n.k)", node), nil, neo4jdriver.EagerResultTransformer)
+	require.NoError(t, err)
+
+	store := NewFromConnection(driver, Config{Node: node})
+	defer store.Close()
+
+	constraints, err := neo4jdriver.ExecuteQuery(ctx, driver,
+		"SHOW CONSTRAINTS YIELD labelsOrTypes, properties WHERE labelsOrTypes = [$label] AND properties = ['k'] RETURN count(*) AS c",
+		map[string]any{"label": label}, neo4jdriver.EagerResultTransformer)
+	require.NoError(t, err)
+	c, _, err := neo4jdriver.GetRecordValue[int64](constraints.Records[0], "c")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, c)
+}
+
+// Each Node gets a constraint of its own: a fixed name would leave every label after the first unindexed.
+func Test_Neo4jStore_New_ConstraintPerNode(t *testing.T) {
+	ctx := context.Background()
+	driver := newTestDriver(t)
+
+	for _, node := range []string{"constraint_store_a", "constraint_store_b"} {
+		store := NewFromConnection(driver, Config{Node: node})
+		require.NoError(t, store.Close())
+
+		constraints, err := neo4jdriver.ExecuteQuery(ctx, driver,
+			"SHOW CONSTRAINTS YIELD labelsOrTypes, properties WHERE labelsOrTypes = [$node] AND properties = ['k'] RETURN count(*) AS c",
+			map[string]any{"node": node}, neo4jdriver.EagerResultTransformer)
+		require.NoError(t, err)
+		c, _, err := neo4jdriver.GetRecordValue[int64](constraints.Records[0], "c")
+		require.NoError(t, err)
+		require.EqualValues(t, 1, c, node)
+	}
 }

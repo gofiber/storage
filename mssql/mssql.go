@@ -3,6 +3,7 @@ package mssql
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"net/url"
@@ -17,6 +18,19 @@ import (
 
 // ErrClosed is returned by every operation attempted after Close.
 var ErrClosed = errors.New("mssql: storage is closed")
+
+// ErrInvalidKey is returned by Set for a key the key column cannot hold: one longer than 256 bytes, or one that ends
+// with a NUL byte, which SQL Server cannot tell from the same key without it.
+var ErrInvalidKey = errors.New("mssql: key must be at most 256 bytes long and must not end with a NUL byte")
+
+// maxKeyLen is the width of the binary key column, which holds any key of the old VARCHAR(64) column.
+const maxKeyLen = 256
+
+// endsWithNUL reports a key that SQL Server cannot keep apart from the same key without its trailing NUL bytes:
+// it pads the shorter of two binary values with zero bytes before comparing them, in the primary key too.
+func endsWithNUL(key string) bool {
+	return strings.HasSuffix(key, "\x00")
+}
 
 // Storage interface that is implemented by storage providers
 type Storage struct {
@@ -43,15 +57,51 @@ var (
 	initQuery = []string{
 		`IF NOT EXISTS (SELECT * FROM sys.tables WHERE name = '%s')
 		CREATE TABLE %s (
-					k  VARCHAR(64) PRIMARY KEY NOT NULL DEFAULT '',
+					k  VARBINARY(256) PRIMARY KEY NOT NULL DEFAULT 0x,
 					v  VARBINARY(MAX) NOT NULL,
 					e  BIGINT NOT NULL DEFAULT '0'
 		);`,
-		`IF NOT EXISTS(SELECT * FROM sys.indexes WHERE name = 'e')
+		// sys.indexes lists the indexes of every table in the database, so the lookup names the table.
+		`IF NOT EXISTS(SELECT * FROM sys.indexes WHERE name = 'e' AND object_id = OBJECT_ID('%s'))
 		CREATE INDEX e ON %s (e);`,
 	}
 	checkSchemaQuery = `SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS
 		WHERE table_name = '%s' AND COLUMN_NAME = 'v';`
+
+	// Tables created by earlier versions have k VARCHAR(64). A key bound as a string is sent as NVARCHAR, which the
+	// server converts to the column's code page (a byte that is not UTF-8, or a character the code page lacks, turns
+	// into one replacement), and the column's collation ignores case and trailing spaces, so distinct keys met in one
+	// row. Keys are now compared as bytes in a VARBINARY column.
+	keyColumnQuery = `SELECT TYPE_NAME(system_type_id), max_length FROM sys.columns
+		WHERE object_id = OBJECT_ID(@p1) AND name = 'k';`
+	// The primary key and the default depend on the column, and SQL Server converts VARCHAR to VARBINARY only
+	// explicitly, so the column is copied under an exclusive table lock, checked again once the lock is held, so
+	// that an instance starting at the same time does not convert it twice. The wait for the lock is bounded:
+	// meanwhile every read and write on the table queues behind it.
+	migrateKeyQuery = `SET XACT_ABORT ON;
+		SET LOCK_TIMEOUT 5000;
+		BEGIN TRANSACTION;
+		SELECT TOP 0 k FROM %s WITH (TABLOCKX, HOLDLOCK);
+		IF EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('%s') AND name = 'k'
+			AND (system_type_id <> TYPE_ID('varbinary') OR max_length BETWEEN 1 AND 255))
+		BEGIN
+			DECLARE @drop NVARCHAR(MAX) = N'';
+			SELECT @drop += N'ALTER TABLE %s DROP CONSTRAINT ' + QUOTENAME(name) + N';'
+				FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID('%s') AND type = 'PK';
+			SELECT @drop += N'ALTER TABLE %s DROP CONSTRAINT ' + QUOTENAME(d.name) + N';'
+				FROM sys.default_constraints d
+				JOIN sys.columns c ON c.object_id = d.parent_object_id AND c.column_id = d.parent_column_id
+				WHERE d.parent_object_id = OBJECT_ID('%s') AND c.name = 'k';
+			EXEC sp_executesql @drop;
+			EXEC(N'ALTER TABLE %s ADD k_binary VARBINARY(256) NULL;');
+			EXEC(N'UPDATE %s SET k_binary = CONVERT(VARBINARY(256), k);');
+			EXEC(N'ALTER TABLE %s DROP COLUMN k;');
+			EXEC sp_rename N'%s.k_binary', N'k', N'COLUMN';
+			EXEC(N'ALTER TABLE %s ALTER COLUMN k VARBINARY(256) NOT NULL;');
+			-- a batch of its own: the primary key is checked against the column as the batch was compiled
+			EXEC(N'ALTER TABLE %s ADD DEFAULT 0x FOR k; ALTER TABLE %s ADD PRIMARY KEY (k);');
+		END
+		COMMIT;`
 )
 
 // New creates a new storage
@@ -76,9 +126,12 @@ func New(config ...Config) *Storage {
 		}
 		// unix socket host path
 		if strings.HasPrefix(cfg.Host, "/") {
-			dsn += fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
+			dsn += cfg.Host
 		} else {
-			dsn += fmt.Sprintf("%s:%d", url.QueryEscape(cfg.Host), cfg.Port)
+			dsn += url.QueryEscape(cfg.Host)
+		}
+		if cfg.Port > 0 {
+			dsn += fmt.Sprintf(":%d", cfg.Port)
 		}
 		if cfg.Instance != "" {
 			dsn += "/" + cfg.Instance
@@ -96,9 +149,9 @@ func New(config ...Config) *Storage {
 	}
 
 	// Set database options
-	db.SetMaxOpenConns(cfg.maxOpenConns)
-	db.SetMaxIdleConns(cfg.maxIdleConns)
-	db.SetConnMaxLifetime(cfg.connMaxLifetime)
+	db.SetMaxOpenConns(maxOpenConns)
+	db.SetMaxIdleConns(maxIdleConns)
+	db.SetConnMaxLifetime(connMaxLifetime)
 
 	return newStorage(db, true, cfg)
 }
@@ -164,6 +217,12 @@ func newStorage(db *sql.DB, ownsDB bool, cfg Config) *Storage {
 		}
 	}
 
+	// Bring a table an earlier version created up to the current layout.
+	if err := migrateKeyColumn(db, cfg.Table); err != nil {
+		closeOwned()
+		panic(fmt.Errorf("mssql: migrating table %s (see Migration in the README): %w", cfg.Table, err))
+	}
+
 	// Create storage
 	store := &Storage{
 		db:         db,
@@ -202,11 +261,13 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 	if s.isClosed() {
 		return nil, ErrClosed
 	}
-	if len(key) <= 0 {
+	// A key ending in NUL cannot be stored, and would match the entry of the key without it.
+	if len(key) <= 0 || endsWithNUL(key) {
 		return nil, nil
 	}
 
-	row := s.db.QueryRowContext(ctx, s.sqlSelect, key)
+	// Bound as bytes: a string is sent as NVARCHAR, which replaces what is not valid UTF-8.
+	row := s.db.QueryRowContext(ctx, s.sqlSelect, []byte(key))
 
 	var (
 		data       = []byte{}
@@ -242,6 +303,10 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	if len(key) <= 0 || len(val) <= 0 {
 		return nil
 	}
+	// The server would refuse a key wider than the column, or with ANSI_WARNINGS off cut it to another key's.
+	if len(key) > maxKeyLen || endsWithNUL(key) {
+		return ErrInvalidKey
+	}
 
 	var expSeconds int64
 	if exp > 0 {
@@ -253,7 +318,7 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 		}
 	}
 
-	_, err := s.db.ExecContext(ctx, s.sqlInsert, key, val, expSeconds)
+	_, err := s.db.ExecContext(ctx, s.sqlInsert, []byte(key), val, expSeconds)
 	return err
 }
 
@@ -267,11 +332,12 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 	if s.isClosed() {
 		return ErrClosed
 	}
-	if len(key) <= 0 {
+	// A key ending in NUL cannot be stored, and would match the entry of the key without it.
+	if len(key) <= 0 || endsWithNUL(key) {
 		return nil
 	}
 
-	_, err := s.db.ExecContext(ctx, s.sqlDelete, key)
+	_, err := s.db.ExecContext(ctx, s.sqlDelete, []byte(key))
 	return err
 }
 
@@ -317,6 +383,37 @@ func (s *Storage) Close() error {
 
 	// Latched even on failure: database/sql marks itself closed first, so a retry would report a success that never happened.
 	err := s.db.Close()
+	return err
+}
+
+// migrateKeyColumn turns the key column of a table created by an earlier version into VARBINARY(256).
+func migrateKeyColumn(db *sql.DB, table string) error {
+	ctx := context.Background()
+
+	var (
+		typ    string
+		length int
+	)
+	if err := db.QueryRowContext(ctx, keyColumnQuery, table).Scan(&typ, &length); err != nil {
+		return err
+	}
+	if typ == "varbinary" && length >= maxKeyLen {
+		return nil
+	}
+	// A wider column, or a MAX one, could hold keys the conversion would cut off, merging them.
+	if length < 0 || length > maxKeyLen {
+		return fmt.Errorf("key column holds more than %d bytes", maxKeyLen)
+	}
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close() //nolint:errcheck // returns the connection to the pool
+	// Discarded instead of pooled, so the session settings of the migration never reach other statements.
+	defer conn.Raw(func(any) error { return driver.ErrBadConn }) //nolint:errcheck // the error is what discards it
+
+	_, err = conn.ExecContext(ctx, strings.ReplaceAll(migrateKeyQuery, "%s", table))
 	return err
 }
 

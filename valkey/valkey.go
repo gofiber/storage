@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -139,6 +140,13 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 	if len(key) <= 0 {
 		return nil, nil
 	}
+	// Copy key when the client can still read it after the call returns: client-side caching
+	// keeps it, and a command still queued when ctx ends is written later, by which time Fiber's
+	// pooled buffers may be reused. A context that cannot end makes Do wait until the command is
+	// answered or its connection is closed.
+	if s.cacheTTL > 0 || ctx.Done() != nil {
+		key = strings.Clone(key)
+	}
 	var res valkey.ValkeyResult
 	if s.cacheTTL > 0 {
 		res = s.db.DoCache(ctx, s.db.B().Get().Key(key).Cache(), s.cacheTTL)
@@ -169,6 +177,11 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	if len(key) <= 0 || len(val) <= 0 {
 		return nil
 	}
+	// Copy key when ctx can end: a command still queued then is written after the call returned,
+	// and Fiber's pooled buffers may be reused by that time. string(val) already copies the value.
+	if ctx.Done() != nil {
+		key = strings.Clone(key)
+	}
 	if exp <= 0 {
 		return s.db.Do(ctx, s.db.B().Set().Key(key).Value(string(val)).Build()).Error()
 	}
@@ -197,6 +210,10 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 	}
 	if len(key) <= 0 {
 		return nil
+	}
+	// Copy key when ctx can end, as in SetWithContext.
+	if ctx.Done() != nil {
+		key = strings.Clone(key)
 	}
 	return s.db.Do(ctx, s.db.B().Del().Key(key).Build()).Error()
 }

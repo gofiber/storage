@@ -1,12 +1,15 @@
 package arangodb
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"net"
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -494,6 +497,36 @@ func (stubCollection) RemoveDocument(context.Context, string) (driver.DocumentMe
 	return driver.DocumentMeta{}, errBoom
 }
 
+// valCollection answers every read with one document whose value is the string it holds.
+type valCollection struct {
+	stubCollection
+	val string
+}
+
+func (c valCollection) ReadDocument(_ context.Context, _ string, result any) (driver.DocumentMeta, error) {
+	result.(*model).Val = c.val
+	return driver.DocumentMeta{}, nil
+}
+
+func Test_ArangoDB_Get_ReturnsCopy(t *testing.T) {
+	// The string the driver decoded is not the caller's: a write through a slice that aliases it would
+	// reach every other holder of that string. It is built at run time here so such a write shows up
+	// in the assertion below instead of faulting on read-only memory.
+	stored := strings.Repeat("no", 2)
+	s := &Storage{collection: valCollection{val: stored}}
+
+	val, err := s.Get("k")
+	require.NoError(t, err)
+	require.Equal(t, []byte("nono"), val)
+
+	clear(val)
+	require.Equal(t, "nono", stored)
+
+	again, err := s.Get("k")
+	require.NoError(t, err)
+	require.Equal(t, []byte("nono"), again)
+}
+
 func Test_ArangoDB_Init_Failures(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -519,6 +552,30 @@ func Test_ArangoDB_Init_Failures(t *testing.T) {
 			})
 		})
 	}
+}
+
+func Test_ArangoDB_InvalidKeys(t *testing.T) {
+	stub := &stubArango{}
+	store := NewFromConnection(stubClient{stubArango: stub}, Config{GCInterval: time.Hour})
+	defer store.Close()
+
+	// Every stubbed operation fails, so a nil error shows the key never reached the driver.
+	for _, key := range []string{"", ".", ".."} {
+		val, err := store.Get(key)
+		require.NoError(t, err)
+		require.Nil(t, val)
+		require.NoError(t, store.Delete(key))
+	}
+	require.NoError(t, store.Set("", []byte("doe"), 0))
+	require.ErrorIs(t, store.Set(".", []byte("doe"), 0), ErrInvalidKey)
+	require.ErrorIs(t, store.Set("..", []byte("doe"), 0), ErrInvalidKey)
+	require.Zero(t, stub.queries.Load())
+
+	// Dots inside a longer key stay one path segment and are passed on.
+	_, err := store.Get("john..")
+	require.ErrorIs(t, err, errBoom)
+	require.ErrorIs(t, store.Delete("..john"), errBoom)
+	require.ErrorIs(t, store.Set("john..", []byte("doe"), 0), errBoom)
 }
 
 func Test_ArangoDB_New_Unreachable(t *testing.T) {
@@ -588,6 +645,25 @@ func Test_ArangoDB_Storage_Behavior(t *testing.T) {
 		val, err = owner.Get("k")
 		require.NoError(t, err)
 		require.Nil(t, val)
+	})
+
+	t.Run("get returns a slice the caller owns", func(t *testing.T) {
+		// A one-byte string decodes into read-only memory, where a write through an aliasing slice is fatal.
+		require.NoError(t, owner.Set("own-one", []byte("0"), 0))
+		one, err := owner.Get("own-one")
+		require.NoError(t, err)
+		one[0] = '1'
+		require.Equal(t, []byte("1"), one)
+
+		// Equal short strings can share memory across decodes, so a write to one result must not reach the other.
+		require.NoError(t, owner.Set("own-a", []byte("approved=no"), 0))
+		require.NoError(t, owner.Set("own-b", []byte("approved=no"), 0))
+		a, err := owner.Get("own-a")
+		require.NoError(t, err)
+		b, err := owner.Get("own-b")
+		require.NoError(t, err)
+		copy(b, "approved=ok")
+		require.Equal(t, []byte("approved=no"), a)
 	})
 
 	t.Run("delete missing key", func(t *testing.T) {
@@ -681,6 +757,34 @@ func Test_ArangoDB_Storage_Behavior(t *testing.T) {
 		}
 	})
 
+	t.Run("gc skips a key being rewritten and removes the rest", func(t *testing.T) {
+		s := NewFromConnection(owner.Conn(), Config{Collection: "gc_conflict_coll", GCInterval: time.Hour})
+		defer s.Close()
+		ctx := context.Background()
+
+		for _, key := range []string{"renewed", "short"} {
+			_, err := s.collection.CreateDocument(ctx, &model{Key: key, Val: "v", Exp: time.Now().Unix() - 10})
+			require.NoError(t, err)
+		}
+
+		// A Set of the expired key in a transaction that is still open: the sweep cannot lock that
+		// document and fails on it, as it does for a Set that lands while it runs.
+		tid, err := s.db.BeginTransaction(ctx, driver.TransactionCollections{Write: []string{s.collectionName}}, nil)
+		require.NoError(t, err)
+		require.NoError(t, s.SetWithContext(driver.WithTransactionID(ctx, tid), "renewed", []byte("v"), time.Hour))
+
+		// The collector's statement, run by hand so that it is known to overlap the transaction.
+		require.NoError(t, s.exec(ctx, s.aqlRemoveGC, map[string]any{"exp": time.Now().Unix()}))
+		require.NoError(t, s.db.CommitTransaction(ctx, tid, nil))
+
+		_, err = s.collection.ReadDocument(ctx, "short", &model{})
+		require.True(t, isDocumentNotFound(err), "a conflict on one key must not keep the sweep from removing the others")
+
+		val, err := s.Get("renewed")
+		require.NoError(t, err)
+		require.Equal(t, []byte("v"), val)
+	})
+
 	t.Run("get hides expired document before it is swept", func(t *testing.T) {
 		s := NewFromConnection(owner.Conn(), Config{Collection: "expired_coll", GCInterval: time.Hour})
 		defer s.Close()
@@ -760,4 +864,20 @@ func Test_ArangoDB_Unreachable_Operations(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close did not return")
 	}
+}
+
+func Test_ArangoDB_GC_Failure_Logged(t *testing.T) {
+	var logged bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logged)
+	defer log.SetOutput(prev)
+
+	// Every sweep of this store fails, and the collector must say so rather than drop the error.
+	stub := &stubArango{}
+	s := NewFromConnection(stubClient{stubArango: stub}, Config{GCInterval: 10 * time.Millisecond})
+	require.Eventually(t, func() bool { return stub.queries.Load() > 1 }, 15*time.Second, 10*time.Millisecond)
+	// Close waits for the collector, so nothing writes to the buffer any more.
+	require.NoError(t, s.Close())
+
+	require.Contains(t, logged.String(), `arangodb: deleting expired keys from collection "fiber_storage": boom`)
 }

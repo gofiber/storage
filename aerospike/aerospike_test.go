@@ -542,6 +542,50 @@ func Test_AeroSpikeDB_Closed_Storage(t *testing.T) {
 	require.NoError(t, store.Close())
 }
 
+// The client panics in a command that is still running when it is closed, so Close has to wait for it.
+func Test_AeroSpikeDB_Close_Waits_For_Operations(t *testing.T) {
+	store := newUnreachableStorage(t)
+
+	// Held as by an operation that is still talking to the server.
+	store.mu.RLock()
+	closeErr := make(chan error, 1)
+	go func() { closeErr <- store.Close() }()
+
+	select {
+	case <-closeErr:
+		t.Fatal("Close returned while an operation was in flight")
+	case <-time.After(50 * time.Millisecond):
+	}
+	store.mu.RUnlock()
+
+	require.NoError(t, <-closeErr)
+	require.ErrorIs(t, store.Delete("john"), ErrClosed)
+}
+
+// An operation that arrives while Close is tearing the client down waits, then sees the latch instead of the client.
+func Test_AeroSpikeDB_Operations_Wait_For_Close(t *testing.T) {
+	store := newUnreachableStorage(t)
+
+	// Held as by a Close that is closing the client.
+	store.mu.Lock()
+	errs := make(chan error, 4)
+	go func() {
+		_, err := store.Get("john")
+		errs <- err
+	}()
+	go func() { errs <- store.Set("john", []byte("doe"), 0) }()
+	go func() { errs <- store.Delete("john") }()
+	go func() { errs <- store.Reset() }()
+	time.Sleep(50 * time.Millisecond)
+	require.Empty(t, errs, "an operation reached the client during Close")
+	store.closed = true
+	store.mu.Unlock()
+
+	for range cap(errs) {
+		require.ErrorIs(t, <-errs, ErrClosed)
+	}
+}
+
 // Test_AeroSpikeDB_Server runs the behaviors that need a real server against a single container.
 func Test_AeroSpikeDB_Server(t *testing.T) {
 	host, port := newTestHostPort(t)

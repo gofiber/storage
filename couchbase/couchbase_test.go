@@ -2,6 +2,7 @@ package couchbase
 
 import (
 	"context"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -104,6 +105,20 @@ func TestSetAndGet_GetShouldReturn_SetValueWithoutError(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, val, []byte("fiber_test_value"))
+}
+
+func TestSetAndGet_LongExpiration_IsStored(t *testing.T) {
+	testStore := newTestStore(t)
+	defer testStore.Close()
+
+	// gocb sends an expiration of 30 days or more as now plus it in 32 bits, which a deadline past 2106 overflows
+	// into the past, so the server would drop the entry at once.
+	err := testStore.Set("forever", []byte("fiber_test_value"), 100*365*24*time.Hour)
+	require.NoError(t, err)
+
+	val, err := testStore.Get("forever")
+	require.NoError(t, err)
+	require.Equal(t, []byte("fiber_test_value"), val)
 }
 
 func TestSetAndGet_GetShouldReturnNil_WhenTTLExpired(t *testing.T) {
@@ -262,6 +277,7 @@ func TestCouchbase_ErrorPaths(t *testing.T) {
 		var kvErr *gocb.KeyValueError
 		require.ErrorAs(t, err, &kvErr)
 		require.ErrorIs(t, err, gocb.ErrInvalidArgument)
+		require.EqualError(t, err, "couchbase: invalid argument")
 		require.Nil(t, val)
 	})
 
@@ -366,6 +382,34 @@ func TestConfigDefault_PartialConfig_FillsOnlyMissing(t *testing.T) {
 	require.Equal(t, want, configDefault(Config{Bucket: "custom", KVTimeout: time.Minute}))
 }
 
+func TestExpiry_Conversion(t *testing.T) {
+	tests := []struct {
+		name     string
+		exp      time.Duration
+		expected time.Duration
+	}{
+		{name: "no expiration", exp: 0, expected: 0},
+		{name: "negative", exp: -time.Second, expected: 0},
+		{name: "one nanosecond rounds up", exp: time.Nanosecond, expected: time.Second},
+		{name: "fractional rounds up", exp: 1999 * time.Millisecond, expected: 2 * time.Second},
+		{name: "whole seconds", exp: 90 * time.Second, expected: 90 * time.Second},
+		{name: "above gocb's relative limit", exp: 40 * 24 * time.Hour, expected: 40 * 24 * time.Hour},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.expected, expiry(tt.exp))
+		})
+	}
+
+	// gocb sends now+exp as a uint32, so a deadline past 2106 is clamped rather than wrapped into the past.
+	for _, exp := range []time.Duration{100 * 365 * 24 * time.Hour, math.MaxInt64} {
+		deadline := time.Now().Add(expiry(exp)).Unix()
+		require.LessOrEqual(t, deadline, int64(math.MaxUint32))
+		require.Greater(t, deadline, int64(math.MaxUint32)-2*int64(expirySlack/time.Second))
+	}
+}
+
 func TestNewFromConnection_DefaultBucket(t *testing.T) {
 	cluster := newUnreachableCluster(t)
 
@@ -425,10 +469,94 @@ func TestOperations_AfterClose_ReturnErrClosed(t *testing.T) {
 	require.ErrorIs(t, store.ResetWithContext(ctx), ErrClosed)
 }
 
+// recordingTranscoder keeps the slice gocb was handed for the last value it encoded.
+type recordingTranscoder struct {
+	gocb.Transcoder
+	value []byte
+}
+
+func (r *recordingTranscoder) Encode(value any) ([]byte, uint32, error) {
+	if b, ok := value.([]byte); ok {
+		r.value = b
+	}
+	return r.Transcoder.Encode(value)
+}
+
+func TestSetWithContext_DoesNotRetainCallersValue(t *testing.T) {
+	store := newUnreachableStore(t)
+
+	original := transcoder
+	t.Cleanup(func() { transcoder = original })
+	recorder := &recordingTranscoder{Transcoder: original}
+	transcoder = recorder
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	// The cluster is unreachable, so Set returns on the deadline while gocb still holds the request.
+	val := []byte("first")
+	require.Error(t, store.SetWithContext(ctx, "key", val, 0))
+
+	// The caller reuses its buffer, as Fiber does with pooled ones; what gocb holds must not follow.
+	copy(val, "other")
+	require.Equal(t, []byte("first"), recorder.value)
+}
+
 func TestClose_IsIdempotent(t *testing.T) {
 	store := newUnreachableStore(t)
 
 	require.NoError(t, store.Close())
 	require.NoError(t, store.Close())
 	require.True(t, store.isClosed())
+}
+
+func TestOperations_ErrorTextHasNoContext(t *testing.T) {
+	store := newUnreachableStore(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	// gocb's own text is the cause followed by " | {...}".
+	_, err := store.GetWithContext(ctx, "session:secret")
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "{")
+
+	err = store.SetWithContext(ctx, "session:secret", []byte("v"), 0)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "{")
+
+	err = store.DeleteWithContext(ctx, "session:secret")
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "{")
+
+	err = store.ResetWithContext(ctx)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "{")
+}
+
+func TestWithoutContext(t *testing.T) {
+	kvErr := &gocb.KeyValueError{
+		InnerError:       gocb.ErrInvalidArgument,
+		DocumentID:       "session:secret",
+		BucketName:       "internal_bucket",
+		LastDispatchedTo: "10.0.0.5:11210",
+	}
+	err := withoutContext(kvErr)
+	require.EqualError(t, err, "couchbase: invalid argument")
+	require.ErrorIs(t, err, gocb.ErrInvalidArgument)
+
+	var got *gocb.KeyValueError
+	require.ErrorAs(t, err, &got)
+	require.Same(t, kvErr, got)
+
+	// A management request that fails comes back as one gocb error inside another.
+	nested := &gocb.HTTPError{InnerError: &gocb.TimeoutError{
+		InnerError:       gocb.ErrTimeout,
+		LastDispatchedTo: "10.0.0.5:8091",
+	}}
+	require.EqualError(t, withoutContext(nested), "couchbase: "+gocb.ErrTimeout.Error())
+	require.ErrorIs(t, withoutContext(nested), gocb.ErrTimeout)
+
+	require.NoError(t, withoutContext(nil))
+	require.Equal(t, ErrClosed, withoutContext(ErrClosed))
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,6 +13,9 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/etcd"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -333,6 +337,70 @@ func TestEtcd_NewFromConnection(t *testing.T) {
 	require.ErrorIs(t, store.Set("jane", []byte("doe"), 0), ErrClosed)
 }
 
+// newFlakyPutStore returns a storage on a client of owner's server whose next Put, while fail is set, ends in an
+// error: after the server applied it if applied is set, as when its response is lost, and before otherwise.
+func newFlakyPutStore(t *testing.T, owner *Storage, fail, applied *atomic.Bool) *Storage {
+	t.Helper()
+
+	client, err := clientv3.New(clientv3.Config{
+		Endpoints:   owner.Conn().Endpoints(),
+		DialTimeout: 5 * time.Second,
+		DialOptions: []grpc.DialOption{grpc.WithChainUnaryInterceptor(
+			func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				if method != "/etcdserverpb.KV/Put" || !fail.CompareAndSwap(true, false) {
+					return invoker(ctx, method, req, reply, cc, opts...)
+				}
+				if applied.Load() {
+					if err := invoker(ctx, method, req, reply, cc, opts...); err != nil {
+						return err
+					}
+				}
+				// The client retries a deadline error while the caller's context lives, so the loss reports another.
+				return status.Error(codes.Internal, "the response to the Put was lost")
+			},
+		)},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() }) //nolint:errcheck // best effort cleanup
+
+	store := NewFromConnection(client)
+	t.Cleanup(func() { _ = store.Close() }) //nolint:errcheck // best effort cleanup
+	return store
+}
+
+// A Put the server applied can still report an error; the lease then holds the entry and must stay.
+func TestEtcd_SetWithTTL_FailedPut_KeepsAppliedEntry(t *testing.T) {
+	owner := newTestStore(t)
+	defer owner.Close()
+
+	var fail, applied atomic.Bool
+	store := newFlakyPutStore(t, owner, &fail, &applied)
+
+	fail.Store(true)
+	applied.Store(true)
+	require.Error(t, store.Set("john", []byte("doe"), time.Minute))
+
+	result, err := store.Get("john")
+	require.NoError(t, err)
+	require.Equal(t, []byte("doe"), result, "the entry the server stored was deleted")
+}
+
+// A Put that never reached the server leaves its lease unused, which is revoked rather than left until its TTL.
+func TestEtcd_SetWithTTL_FailedPut_RevokesUnusedLease(t *testing.T) {
+	owner := newTestStore(t)
+	defer owner.Close()
+
+	var fail, applied atomic.Bool
+	store := newFlakyPutStore(t, owner, &fail, &applied)
+
+	fail.Store(true)
+	require.Error(t, store.Set("john", []byte("doe"), time.Hour))
+
+	leases, err := owner.Conn().Leases(context.Background())
+	require.NoError(t, err)
+	require.Empty(t, leases.Leases, "the unused lease was left on the server")
+}
+
 func TestEtcd_NewFromConnection_Nil(t *testing.T) {
 	require.Panics(t, func() {
 		NewFromConnection(nil)
@@ -505,6 +573,37 @@ func TestEtcd_SetWithTTL(t *testing.T) {
 		require.NoError(t, store.Delete("leased"))
 		requireRevoked(third)
 	})
+
+	t.Run("a put the client sends twice keeps its entry", func(t *testing.T) {
+		kv := store.Conn().KV
+		store.Conn().KV = resentPutKV{kv}
+		defer func() { store.Conn().KV = kv }()
+
+		require.NoError(t, store.Set("resent", []byte("v1"), time.Hour))
+
+		// The second put replaced the first, so the lease it reports as replaced is the one holding the entry.
+		val, err := store.Get("resent")
+		require.NoError(t, err)
+		require.Equal(t, []byte("v1"), val)
+
+		resp, err := store.Conn().Get(context.Background(), "resent")
+		require.NoError(t, err)
+		require.Len(t, resp.Kvs, 1)
+		require.NotEqual(t, clientv3.NoLease, clientv3.LeaseID(resp.Kvs[0].Lease))
+	})
+}
+
+// resentPutKV sends every Put twice and returns the second reply, as the client's retry does for a Put whose
+// attempt ended in a deadline or cancellation that was not the caller's.
+type resentPutKV struct {
+	clientv3.KV
+}
+
+func (kv resentPutKV) Put(ctx context.Context, key, val string, opts ...clientv3.OpOption) (*clientv3.PutResponse, error) {
+	if _, err := kv.KV.Put(ctx, key, val, opts...); err != nil {
+		return nil, err
+	}
+	return kv.KV.Put(ctx, key, val, opts...)
 }
 
 func TestEtcd_Close_ReportsClientCloseError_Once(t *testing.T) {

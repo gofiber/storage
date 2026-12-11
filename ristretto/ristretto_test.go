@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/dgraph-io/ristretto"
+	"github.com/dgraph-io/ristretto/z"
 	"github.com/stretchr/testify/require"
 )
 
@@ -300,7 +301,7 @@ func Test_Ristretto_SkipWaitForWrite(t *testing.T) {
 	testStore := New(Config{SkipWaitForWrite: true})
 	t.Cleanup(func() { _ = testStore.Close() })
 
-	// Set returns without waiting, so a Get right after may or may not see the value, but must not error.
+	// Only a Set of a new key waits, and admission is not guaranteed, so a Get right after may or may not see the value, but must not error.
 	require.NoError(t, testStore.Set("john", []byte("doe"), 0))
 
 	_, err := testStore.Get("john")
@@ -310,6 +311,30 @@ func Test_Ristretto_SkipWaitForWrite(t *testing.T) {
 		val, err := testStore.Get("john")
 		return err == nil && len(val) > 0
 	}, time.Second, 10*time.Millisecond)
+}
+
+// Ristretto discards a second buffered insert of one key, so Set must not leave the first one in the buffer.
+func Test_Ristretto_SkipWaitForWrite_LastSetWins(t *testing.T) {
+	testStore := New(Config{SkipWaitForWrite: true})
+	t.Cleanup(func() { _ = testStore.Close() })
+
+	for i := range 500 {
+		key := fmt.Sprintf("john-%d", i)
+		require.NoError(t, testStore.Set(key, []byte("old"), time.Hour))
+		require.NoError(t, testStore.Set(key, []byte("new"), time.Minute))
+	}
+	testStore.Conn().Wait()
+
+	for i := range 500 {
+		key := fmt.Sprintf("john-%d", i)
+		val, err := testStore.Get(key)
+		require.NoError(t, err)
+		require.Equal(t, "new", string(val))
+
+		ttl, found := testStore.Conn().GetTTL(key)
+		require.True(t, found)
+		require.LessOrEqual(t, ttl, time.Minute)
+	}
 }
 
 func Test_Ristretto_NewFromConnection(t *testing.T) {
@@ -519,4 +544,101 @@ func Test_Ristretto_CloneBytes(t *testing.T) {
 
 	dst[0] = 'X'
 	require.Equal(t, []byte("doe"), src)
+}
+
+// zeroConflictKey is a key whose xxhash64, Ristretto's conflict hash for a string, is zero.
+const zeroConflictKey = "session:0000285f]RTWKuPg"
+
+// A key whose conflict hash is zero must name its own entry only, not whichever entry shares its slot.
+func Test_Ristretto_ZeroConflictHash_Key(t *testing.T) {
+	_, conflict := z.KeyToHash(zeroConflictKey)
+	require.Zero(t, conflict)
+
+	cache, err := ristretto.NewCache(&ristretto.Config{
+		NumCounters: ConfigDefault.NumCounters,
+		MaxCost:     ConfigDefault.MaxCost,
+		BufferItems: ConfigDefault.BufferItems,
+		// Every key lands in one slot: the collision a 32-bit build gives by chance, made certain.
+		KeyToHash: func(key any) (uint64, uint64) {
+			_, conflict := z.KeyToHash(key)
+			return 1, conflict
+		},
+	})
+	require.NoError(t, err)
+	defer cache.Close()
+
+	store := NewFromConnection(cache)
+	defer func() { require.NoError(t, store.Close()) }()
+
+	requireVictim := func() {
+		t.Helper()
+
+		result, err := store.Get("session:victim")
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), result)
+	}
+
+	require.NoError(t, store.Set("session:victim", []byte("doe"), 0))
+	requireVictim()
+
+	result, err := store.Get(zeroConflictKey)
+	require.NoError(t, err)
+	require.Nil(t, result)
+
+	require.NoError(t, store.Delete(zeroConflictKey))
+	requireVictim()
+
+	require.NoError(t, store.Set(zeroConflictKey, []byte("crafted"), 0))
+	requireVictim()
+}
+
+// A key whose conflict hash is zero is still an ordinary key to its owner.
+// The cache New builds renames a key whose conflict hash is zero in its own hashing, and leaves other keys alone.
+func Test_Ristretto_KeyToHash(t *testing.T) {
+	_, conflict := keyToHash(zeroConflictKey)
+	require.NotZero(t, conflict)
+
+	slot, conflict := keyToHash("session:victim")
+	wantSlot, wantConflict := z.KeyToHash("session:victim")
+	require.Equal(t, wantSlot, slot)
+	require.Equal(t, wantConflict, conflict)
+}
+
+// A storage on the cache New built renames keys in the cache's hashing, one from NewFromConnection before
+// hashing; both must find the same entries.
+func Test_Ristretto_ZeroConflictHash_SharedCache(t *testing.T) {
+	owner := newTestStore(t)
+	borrower := NewFromConnection(owner.Conn())
+	defer func() { require.NoError(t, borrower.Close()) }()
+
+	require.NoError(t, owner.Set(zeroConflictKey, []byte("doe"), 0))
+	result, err := borrower.Get(zeroConflictKey)
+	require.NoError(t, err)
+	require.Equal(t, []byte("doe"), result)
+
+	require.NoError(t, borrower.Set(zeroConflictKey, []byte("jane"), 0))
+	result, err = owner.Get(zeroConflictKey)
+	require.NoError(t, err)
+	require.Equal(t, []byte("jane"), result)
+
+	require.NoError(t, borrower.Delete(zeroConflictKey))
+	result, err = owner.Get(zeroConflictKey)
+	require.NoError(t, err)
+	require.Nil(t, result)
+}
+
+func Test_Ristretto_ZeroConflictHash_RoundTrip(t *testing.T) {
+	testStore := newTestStore(t)
+
+	require.NoError(t, testStore.Set(zeroConflictKey, []byte("doe"), 0))
+
+	result, err := testStore.Get(zeroConflictKey)
+	require.NoError(t, err)
+	require.Equal(t, []byte("doe"), result)
+
+	require.NoError(t, testStore.Delete(zeroConflictKey))
+
+	result, err = testStore.Get(zeroConflictKey)
+	require.NoError(t, err)
+	require.Nil(t, result)
 }

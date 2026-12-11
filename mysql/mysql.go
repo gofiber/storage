@@ -97,9 +97,9 @@ func New(config ...Config) *Storage {
 		}
 
 		// Set options
-		db.SetMaxOpenConns(cfg.maxOpenConns)
-		db.SetMaxIdleConns(cfg.maxIdleConns)
-		db.SetConnMaxLifetime(cfg.connMaxLifetime)
+		db.SetMaxOpenConns(maxOpenConns)
+		db.SetMaxIdleConns(maxIdleConns)
+		db.SetConnMaxLifetime(connMaxLifetime)
 	}
 
 	// Ping database to ensure a connection has been made

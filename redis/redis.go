@@ -95,7 +95,7 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 	}
 
 	// Create Universal Client
-	db = redis.NewUniversalClient(&redis.UniversalOptions{
+	opts := &redis.UniversalOptions{
 		Addrs:            cfg.Addrs,
 		MasterName:       cfg.MasterName,
 		ClientName:       cfg.ClientName,
@@ -107,7 +107,19 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 		TLSConfig:        cfg.TLSConfig,
 		PoolSize:         cfg.PoolSize,
 		IsClusterMode:    cfg.IsClusterMode,
-	})
+	}
+
+	// go-redis drops DB when it builds a plain cluster client, so the storage would end up in database 0
+	// without a word. Select it on every connection instead, as go-redis does for its sentinel-backed
+	// cluster client: the server then either has that database or refuses it.
+	if cfg.Database != 0 && cfg.MasterName == "" && (len(cfg.Addrs) > 1 || cfg.IsClusterMode) {
+		database := cfg.Database
+		opts.OnConnect = func(ctx context.Context, cn *redis.Conn) error {
+			return cn.Select(ctx, database).Err()
+		}
+	}
+
+	db = redis.NewUniversalClient(opts)
 
 	closeOwned := func() { _ = db.Close() }
 

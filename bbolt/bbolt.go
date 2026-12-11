@@ -36,6 +36,11 @@ func New(config ...Config) *Storage {
 	conn, err := bbolt.Open(cfg.Database, 0o666, &bbolt.Options{
 		Timeout:  cfg.Timeout,
 		ReadOnly: cfg.ReadOnly,
+		// By default every commit writes the whole free list to the file. It has an entry for each page that deleted
+		// entries left behind and the file never shrinks, so each Set would pay for everything deleted so far.
+		// It is rebuilt when the database is opened instead, and kept as a hashmap as updating the array is linear too.
+		NoFreelistSync: true,
+		FreelistType:   bbolt.FreelistMapType,
 	})
 	if err != nil {
 		panic(err)

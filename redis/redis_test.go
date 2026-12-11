@@ -955,3 +955,27 @@ func Test_Redis_Cluster_UnreachableReturnsError(t *testing.T) {
 	require.Error(t, err)
 	require.Nil(t, keys)
 }
+
+func Test_Redis_Cluster_DatabaseIsNotIgnored(t *testing.T) {
+	t.Parallel()
+
+	addr := newConfigFromContainer(t, testredis.WithAddress()).Addrs[0]
+
+	// A standalone server will do: the database is selected on connect, before the topology is asked for.
+	for _, cfg := range []Config{
+		{Addrs: []string{addr}, Database: 999, IsClusterMode: true},
+		{Addrs: []string{addr, addr}, Database: 999},
+		{URL: "redis://" + addr + "/999", IsClusterMode: true},
+	} {
+		cfg.SkipConnectionCheck = true
+
+		store := New(cfg)
+
+		_, ok := store.Conn().(*goredis.ClusterClient)
+		require.True(t, ok)
+
+		// The server has 16 databases: its refusal has to surface rather than the entry landing in database 0.
+		require.ErrorContains(t, store.Set("john", []byte("doe"), 0), "DB index is out of range")
+		require.NoError(t, store.Close())
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,9 +17,17 @@ import (
 // ErrClosed is returned after Close, which ArangoDB cannot enforce since it has no connection to tear down.
 var ErrClosed = errors.New("arangodb: storage is closed")
 
+// ErrInvalidKey is returned by Set for the key names Get and Delete cannot address.
+var ErrInvalidKey = errors.New(`arangodb: key must not be "." or ".."`)
+
 // isDocumentNotFound matches 1202 only: any 404 would also swallow a dropped collection, leaving the storage a silent miss forever.
 func isDocumentNotFound(err error) bool {
 	return driver.IsArangoErrorWithErrorNum(err, driver.ErrArangoDocumentNotFound)
+}
+
+// isValidKey rejects the names the driver cannot address; as a URL segment, "." and ".." would resolve to the collection or the document API itself.
+func isValidKey(key string) bool {
+	return key != "" && key != "." && key != ".."
 }
 
 // Storage interface that is implemented by storage providers
@@ -164,7 +173,9 @@ func newStorage(ctx context.Context, client driver.Client, conn driver.Connectio
 		stopped:        make(chan struct{}),
 		collectionName: collection.Name(),
 		// doc.exp == 0 never expires and must be excluded, or the sweep deletes every such key.
-		aqlRemoveGC: "FOR doc IN @@collection\n  FILTER doc.exp != 0 AND doc.exp <= @exp \n REMOVE { _key: doc._key } IN @@collection",
+		// ignoreErrors skips a document another writer holds, such as a key Set again while the sweep runs: the lock
+		// timeout or conflict on that one document used to fail the whole sweep, leaving every expired entry stored.
+		aqlRemoveGC: "FOR doc IN @@collection\n  FILTER doc.exp != 0 AND doc.exp <= @exp \n REMOVE { _key: doc._key } IN @@collection OPTIONS { ignoreErrors: true }",
 		// One atomic statement: check-then-create left two concurrent writers racing into a conflict.
 		aqlUpsert: "UPSERT { _key: @key }\n INSERT { _key: @key, val: @val, exp: @exp }\n UPDATE { val: @val, exp: @exp }\n IN @@collection",
 	}
@@ -177,7 +188,7 @@ func newStorage(ctx context.Context, client driver.Client, conn driver.Connectio
 
 // GetWithContext value by key with given context
 func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error) {
-	if len(key) <= 0 {
+	if !isValidKey(key) {
 		return nil, nil
 	}
 
@@ -198,7 +209,8 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		return nil, nil
 	}
 
-	return utils.UnsafeBytes(model.Val), nil
+	// Copy: the decoded string may be read-only or shared with other decodes, and the caller owns the result.
+	return []byte(model.Val), nil
 }
 
 // Get value by key
@@ -211,6 +223,9 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	// Ain't Nobody Got Time For That
 	if len(key) <= 0 || len(val) <= 0 {
 		return nil
+	}
+	if !isValidKey(key) {
+		return ErrInvalidKey
 	}
 
 	if s.closed.Load() {
@@ -241,7 +256,7 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 // DeleteWithContext value by key with given context
 func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 	// Ain't Nobody Got Time For That
-	if len(key) <= 0 {
+	if !isValidKey(key) {
 		return nil
 	}
 
@@ -319,7 +334,10 @@ func (s *Storage) gc() {
 		case <-s.done:
 			return
 		case t := <-ticker.C:
-			_ = s.exec(ctx, s.aqlRemoveGC, map[string]any{"exp": t.Unix()})
+			// Retried next tick, but logged so a sweep that keeps failing is noticed.
+			if err := s.exec(ctx, s.aqlRemoveGC, map[string]any{"exp": t.Unix()}); err != nil && ctx.Err() == nil {
+				log.Printf("arangodb: deleting expired keys from collection %q: %v", s.collectionName, err)
+			}
 		}
 	}
 }

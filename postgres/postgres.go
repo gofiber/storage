@@ -12,11 +12,31 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // ErrClosed is returned by every operation attempted after Close; a borrowed pool stays open, so the latch is the only signal.
 var ErrClosed = errors.New("postgres: storage is closed")
+
+// ErrInvalidKey is returned by Set for a key the text key column cannot hold: one with a NUL byte, or one the
+// database cannot take as text in its encoding (in a UTF8 database, anything that is not valid UTF-8).
+var ErrInvalidKey = errors.New("postgres: key cannot be stored as text in this database")
+
+// hasNUL reports a key with a NUL byte, which a text column holds in no encoding. Such a key is caught before it
+// is sent: with the simple protocol, which a borrowed pool may use, the key is written into the query text, and a
+// NUL byte there cuts the message short, which the server refuses as a protocol violation.
+func hasNUL(key string) bool {
+	return strings.IndexByte(key, 0) >= 0
+}
+
+// isInvalidKey reports the server's refusal to take the key as text, invalid_byte_sequence (22021) or
+// untranslatable_character (22P05). Which keys a database refuses depends on its encoding, so the server decides;
+// the key is the only text parameter of the statements that use this.
+func isInvalidKey(err error) bool {
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	return ok && (pgErr.Code == "22021" || pgErr.Code == "22P05")
+}
 
 // Storage interface that is implemented by storage providers
 type Storage struct {
@@ -39,6 +59,7 @@ var (
 	checkSchemaMsg = "The `%s` row has an incorrect data type. " +
 		"It should be %s but is instead %s. This will cause encoding-related panics if the DB is not migrated (see https://github.com/gofiber/storage/blob/main/MIGRATE.md)."
 	dropQuery             = `DROP TABLE IF EXISTS %s;`
+	currentSchemaQuery    = `SELECT current_schema();`
 	checkTableExistsQuery = `SELECT COUNT(table_name)
 		FROM information_schema.tables
 		WHERE table_schema = $1
@@ -131,12 +152,11 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 		panic(err)
 	}
 
-	// Parse out schema in config, if provided
-	schema := "public"
-	tableName := cfg.Table
-	if strings.Contains(cfg.Table, ".") {
-		schema = strings.Split(cfg.Table, ".")[0]
-		tableName = strings.Split(cfg.Table, ".")[1]
+	// Parse out schema in config, if provided; otherwise the table follows the connection's search_path
+	schema, tableName, err := splitTableName(ctx, db, cfg.Table)
+	if err != nil {
+		closeOwned()
+		panic(err)
 	}
 	fullTableName := pgx.Identifier([]string{schema, tableName}).Sanitize()
 	indexName := pgx.Identifier([]string{buildIndexName(schema, tableName)}).Sanitize()
@@ -209,7 +229,7 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 				panic(r)
 			}
 		}()
-		store.checkSchema(ctx, cfg.Table)
+		store.checkSchema(ctx, schema, tableName)
 	}()
 
 	// Start garbage collector
@@ -223,7 +243,7 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 	if s.closed.Load() {
 		return nil, ErrClosed
 	}
-	if len(key) <= 0 {
+	if len(key) <= 0 || hasNUL(key) {
 		return nil, nil
 	}
 	row := s.db.QueryRow(ctx, s.sqlSelect, key)
@@ -233,7 +253,8 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		exp  int64 = 0
 	)
 	if err := row.Scan(&data, &exp); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+		// A key the column cannot hold was never stored, so it is a miss rather than the server's error.
+		if errors.Is(err, pgx.ErrNoRows) || isInvalidKey(err) {
 			return nil, nil
 		}
 		return nil, err
@@ -261,6 +282,9 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	if len(key) <= 0 || len(val) <= 0 {
 		return nil
 	}
+	if hasNUL(key) {
+		return ErrInvalidKey
+	}
 	var expSeconds int64
 	if exp > 0 {
 		// Round the one-second deadline up: truncating expires early, and a sub-second expiration would be stored as past.
@@ -271,6 +295,9 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 		}
 	}
 	_, err := s.db.Exec(ctx, s.sqlInsert, key, val, expSeconds, val, expSeconds)
+	if isInvalidKey(err) {
+		return ErrInvalidKey
+	}
 	return err
 }
 
@@ -285,10 +312,13 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 		return ErrClosed
 	}
 	// Ain't Nobody Got Time For That
-	if len(key) <= 0 {
+	if len(key) <= 0 || hasNUL(key) {
 		return nil
 	}
 	_, err := s.db.Exec(ctx, s.sqlDelete, key)
+	if isInvalidKey(err) {
+		return nil
+	}
 	return err
 }
 
@@ -358,14 +388,29 @@ func (s *Storage) gc(ctx context.Context, t time.Time) {
 	_, _ = s.db.Exec(ctx, s.sqlGC, t.Unix())
 }
 
-func (s *Storage) checkSchema(ctx context.Context, fullTableName string) {
-	schema := "public"
-	tableName := fullTableName
-	if strings.Contains(fullTableName, ".") {
-		schema = strings.Split(fullTableName, ".")[0]
-		tableName = strings.Split(fullTableName, ".")[1]
+// splitTableName returns the schema and name of table; an unqualified table belongs to the connection's
+// current schema (the first existing schema of its search_path), where PostgreSQL itself creates it, not to "public".
+func splitTableName(ctx context.Context, db *pgxpool.Pool, table string) (string, string, error) {
+	if schema, name, ok := strings.Cut(table, "."); ok {
+		// A third part was dropped once, so the storage used another table than the one named; refuse it.
+		if schema == "" || name == "" || strings.Contains(name, ".") {
+			return "", "", fmt.Errorf("postgres: invalid table %q: name it as table or schema.table", table)
+		}
+		return schema, name, nil
 	}
 
+	var schema *string
+	if err := db.QueryRow(ctx, currentSchemaQuery).Scan(&schema); err != nil {
+		return "", "", err
+	}
+	if schema == nil {
+		return "", "", fmt.Errorf("postgres: no schema of the connection's search_path exists to hold table %s; create it or set Config.Table to schema.table", table)
+	}
+
+	return *schema, table, nil
+}
+
+func (s *Storage) checkSchema(ctx context.Context, schema, tableName string) {
 	rows, err := s.db.Query(ctx, checkSchemaQuery, schema, tableName)
 	if err != nil {
 		panic(err)

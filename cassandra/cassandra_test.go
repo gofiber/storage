@@ -9,7 +9,9 @@ import (
 	"math"
 	"net"
 	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -526,6 +528,17 @@ func closedListenerAddr(t testing.TB) string {
 	return addr
 }
 
+// countingHostPolicy counts the statements a session asks it to route, which shows whose policy is in use.
+type countingHostPolicy struct {
+	gocql.HostSelectionPolicy
+	picks atomic.Int64
+}
+
+func (p *countingHostPolicy) Pick(qry gocql.ExecutableQuery) gocql.NextHost {
+	p.picks.Add(1)
+	return p.HostSelectionPolicy.Pick(qry)
+}
+
 func Test_validateIdentifier(t *testing.T) {
 	t.Parallel()
 
@@ -607,6 +620,30 @@ func Test_configDefault(t *testing.T) {
 
 	t.Run("negative expiration is disabled", func(t *testing.T) {
 		require.Zero(t, configDefault(Config{Expiration: -time.Second}).Expiration)
+	})
+}
+
+func Test_poolConfig(t *testing.T) {
+	t.Parallel()
+
+	t.Run("configured policy is used", func(t *testing.T) {
+		policy := gocql.DCAwareRoundRobinPolicy("dc1")
+		got := poolConfig(configDefault(Config{PoolConfig: &gocql.PoolConfig{HostSelectionPolicy: policy}}))
+		require.Same(t, policy, got.HostSelectionPolicy)
+	})
+
+	t.Run("default policy is not shared between storages", func(t *testing.T) {
+		// gocql panics when a token aware policy is initialised by a second session.
+		fromCopy := ConfigDefault
+		pool := *ConfigDefault.PoolConfig
+		for _, cfg := range []Config{
+			configDefault(), configDefault(Config{}), fromCopy, {PoolConfig: &pool}, {PoolConfig: &gocql.PoolConfig{}}, {},
+		} {
+			first, second := poolConfig(cfg), poolConfig(cfg)
+			require.NotNil(t, first.HostSelectionPolicy)
+			require.NotSame(t, ConfigDefault.PoolConfig.HostSelectionPolicy, first.HostSelectionPolicy)
+			require.NotSame(t, first.HostSelectionPolicy, second.HostSelectionPolicy)
+		}
 	})
 }
 
@@ -701,6 +738,45 @@ func Test_Closed_Storage(t *testing.T) {
 	require.ErrorIs(t, store.ResetWithContext(ctx), ErrClosed)
 }
 
+// A key the text column cannot hold is a miss for Get and Delete and an error for Set, all decided
+// before the session is touched, so a storage without one is enough here.
+func Test_Invalid_Keys(t *testing.T) {
+	t.Parallel()
+
+	require.True(t, isValidKey("sess-\u00e9"))
+	require.True(t, isValidKey(strings.Repeat("k", maxKeyLen)))
+
+	store := &Storage{}
+	ctx := context.Background()
+
+	keys := []struct {
+		name string
+		key  string
+	}{
+		{"not utf8", "sess-\xff"},
+		{"truncated rune", "sess-\xc3"},
+		{"too long", strings.Repeat("k", maxKeyLen+1)},
+	}
+
+	for _, tc := range keys {
+		t.Run(tc.name, func(t *testing.T) {
+			val, err := store.GetWithContext(ctx, tc.key)
+			require.NoError(t, err)
+			require.Nil(t, val)
+
+			require.ErrorIs(t, store.SetWithContext(ctx, tc.key, []byte("value"), time.Hour), ErrInvalidKey)
+			require.NoError(t, store.DeleteWithContext(ctx, tc.key))
+		})
+	}
+
+	// Set ignores an empty key, so Get and Delete answer it without asking the server either.
+	val, err := store.Get("")
+	require.NoError(t, err)
+	require.Nil(t, val)
+	require.NoError(t, store.Set("", []byte("value"), 0))
+	require.NoError(t, store.Delete(""))
+}
+
 // Test_Cassandra_Lifecycle covers construction, reset, expiry and failure paths against one shared
 // container, because starting Cassandra is slow. Each subtest owns its table so they stay independent.
 func Test_Cassandra_Lifecycle(t *testing.T) {
@@ -725,11 +801,46 @@ func Test_Cassandra_Lifecycle(t *testing.T) {
 		t.Helper()
 		cluster := *base.cluster
 		cluster.Keyspace = keyspace
+		// base's host selection policy belongs to base's session; gocql cannot share it with another.
+		cluster.PoolConfig = poolConfig(Config{})
 		session, err := cluster.CreateSession()
 		require.NoError(t, err)
 		t.Cleanup(session.Close)
 		return session
 	}
+
+	t.Run("a key the text column cannot hold is a miss", func(t *testing.T) {
+		store := newStore(t, Config{Keyspace: base.keyspace, Table: "life_invalid_key"})
+
+		// Cassandra refuses such a value for the key column, a lookup included, so the server must not see it.
+		val, err := store.Get("sess-\xff")
+		require.NoError(t, err)
+		require.Nil(t, val)
+		require.NoError(t, store.Delete("sess-\xff"))
+
+		// A valid non-ASCII key is unaffected.
+		require.NoError(t, store.Set("sess-\u00e9", []byte("v"), 0))
+		val, err = store.Get("sess-\u00e9")
+		require.NoError(t, err)
+		require.Equal(t, []byte("v"), val)
+	})
+
+	t.Run("New routes statements with the configured PoolConfig", func(t *testing.T) {
+		policy := &countingHostPolicy{HostSelectionPolicy: gocql.RoundRobinHostPolicy()}
+		store := newStore(t, Config{
+			Keyspace:   base.keyspace,
+			Table:      "life_pool_config",
+			PoolConfig: &gocql.PoolConfig{HostSelectionPolicy: policy},
+		})
+
+		before := policy.picks.Load()
+		require.NoError(t, store.Set("k", []byte("v"), 0))
+		val, err := store.Get("k")
+		require.NoError(t, err)
+		require.Equal(t, []byte("v"), val)
+		require.NoError(t, store.Delete("k"))
+		require.GreaterOrEqual(t, policy.picks.Load()-before, int64(3))
+	})
 
 	t.Run("expiration", func(t *testing.T) {
 		store := newStore(t, Config{Keyspace: base.keyspace, Table: "life_expiry"})
@@ -802,6 +913,25 @@ func Test_Cassandra_Lifecycle(t *testing.T) {
 		val, err = second.Get("k2")
 		require.NoError(t, err)
 		require.Equal(t, []byte("v2"), val)
+	})
+
+	t.Run("New with Reset drops only its table", func(t *testing.T) {
+		// schema_info belongs to the application here: this driver creates no table of that name.
+		neighbour := base.keyspace + ".schema_info"
+		require.NoError(t, base.Conn().Query(
+			fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (key text PRIMARY KEY, value blob)", neighbour),
+		).Exec())
+		require.NoError(t, base.Conn().Query(
+			fmt.Sprintf("INSERT INTO %s (key, value) VALUES (?, ?)", neighbour), "version", []byte("1"),
+		).Exec())
+
+		newStore(t, Config{Keyspace: base.keyspace, Table: "life_reset_only", Reset: true})
+
+		var value []byte
+		require.NoError(t, base.Conn().Query(
+			fmt.Sprintf("SELECT value FROM %s WHERE key = ?", neighbour), "version",
+		).Scan(&value))
+		require.Equal(t, []byte("1"), value)
 	})
 
 	t.Run("New creates a missing keyspace", func(t *testing.T) {

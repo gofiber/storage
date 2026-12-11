@@ -13,6 +13,10 @@ A S3 storage driver using [aws/aws-sdk-go-v2](https://github.com/aws/aws-sdk-go-
 
 **Note:** S3 has no per-object time to live, so `Set` stores the expiration as the object's user metadata `exp` (a Unix timestamp, rounded up to the second) and `Get` treats an object past it as missing. Expired objects are not deleted. A bucket lifecycle rule can reclaim them, but it only knows the object age: pick an age above your longest expiration, and note that it also removes entries stored without one. Objects written by earlier versions, or by `SetWithChecksum`, carry no expiration and never expire; to drop them, clear the bucket (for example with `Reset`) once every instance runs this version.
 
+**Note:** Values above 5 MiB are sent as a multipart upload, which is aborted when `Set` fails. If `RequestTimeout` or the caller's context ended the upload, the abort is sent after it and can take up to 5 more seconds. The abort is best effort (a crash or an unreachable S3 leaves the parts), and such parts are invisible to `Get`, `Delete`, `Reset` and object-age rules: add an `AbortIncompleteMultipartUpload` lifecycle rule to the bucket to reclaim them.
+
+**Note:** A key is used as the object name, except for the slashes and percent signs it starts with, which are stored percent-encoded (`/a` is the object `%2Fa`, `%a` is `%25a`): MinIO drops leading slashes from object names, so `/a`, `//a` and `a` would share one object. Entries that earlier versions stored under keys starting with `/` or `%` are no longer found; to drop them, clear the bucket (for example with `Reset`). Such an entry is not read through another key either: an object whose name was encoded carries the user metadata `x-amz-meta-encoded`, and `Get` ignores an object under an encoded name without it, such as the object `%2Fa` that an earlier version stored for the key `%2Fa` and that `/a` maps to now. `Set` and `Delete` of `/a` still replace or remove that object, so clear the bucket before the first `New` of this version if entries under keys starting with `/` or `%` matter. An earlier version does not know the marker, and reads the object this version writes for `/a` as the entry of `%2Fa`: do not let earlier versions use the bucket alongside this one, as in a rolling upgrade, and before rolling back, stop the writes and delete the objects that carry `x-amz-meta-encoded`, or clear the bucket. Each encoded character takes three bytes of the 1024 bytes S3 allows in an object name, two more than in the key, so a key starting with `/` or `%` must be two bytes shorter for each.
+
 ### Table of Contents
 
 - [Signatures](#signatures)
@@ -108,6 +112,8 @@ checksum  = map[types.ChecksumAlgorithm][]byte{
 
 err := store.SetWithChecksum(key, val, checksum)
 ```
+
+The checksum is that of the whole value, which S3 only verifies on a single `PutObject`. A value with a checksum is therefore sent in one request whatever its size (S3 accepts up to 5 GB), while `Set` switches to a multipart upload above 5 MiB.
 
 ### Config
 ```go

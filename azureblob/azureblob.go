@@ -2,12 +2,19 @@ package azureblob
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 )
@@ -17,10 +24,16 @@ type Storage struct {
 	client         *azblob.Client
 	container      string
 	requestTimeout time.Duration
+	// httpClient is the client New made for the storage, whose idle connections Close releases; it is nil for a
+	// client given to NewFromConnection, which stays the caller's.
+	httpClient *http.Client
 }
 
 // expMetadataKey is the blob metadata (x-ms-meta-exp) that holds an entry's deadline in Unix seconds.
 const expMetadataKey = "exp"
+
+// ErrInvalidKey is returned by Set for a key that contains a backslash, which Azure Blob Storage cannot keep in a blob name.
+var ErrInvalidKey = errors.New("azureblob: key must not contain a backslash")
 
 // New creates a new storage using context.Background() for initialization.
 func New(config ...Config) *Storage {
@@ -35,10 +48,50 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 	// Set the azure credentials
 	cred, err := azblob.NewSharedKeyCredential(cfg.Credentials.Account, cfg.Credentials.Key)
 	handleError(err)
-	client, err := azblob.NewClientWithSharedKeyCredential(cfg.Endpoint, cred, nil)
+	httpClient := newHTTPClient()
+	client, err := azblob.NewClientWithSharedKeyCredential(cfg.Endpoint, cred, &azblob.ClientOptions{
+		ClientOptions: azcore.ClientOptions{Transport: httpClient},
+	})
 	handleError(err)
 
-	return newStorage(ctx, client, cfg)
+	storage := newStorage(ctx, client, cfg)
+	storage.httpClient = httpClient
+	return storage
+}
+
+// maxConns is the most connections a storage opens to the service, as many as the AWS SDK opens to a host by default.
+const maxConns = 2048
+
+// newHTTPClient returns a client with the Azure SDK's default transport settings and an idle pool as large as the
+// connections it may open. The SDK keeps 10 idle connections to a host and opens as many as there are calls: all calls
+// of a storage go to one host, so every burst of concurrent calls would close all but 10 of the connections it opened
+// and the next burst dial them again, each closed connection holding its local port in TIME_WAIT until none is left to
+// dial from. Here at most maxConns are opened, further calls wait for a free one, and idle ones still close after the
+// idle timeout. The SDK's own default client cannot be reused for this: it is in an internal package.
+func newHTTPClient() *http.Client {
+	return &http.Client{Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          maxConns,
+		MaxIdleConnsPerHost:   maxConns,
+		MaxConnsPerHost:       maxConns,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		TLSClientConfig: &tls.Config{
+			MinVersion:    tls.VersionTLS12,
+			Renegotiation: tls.RenegotiateFreelyAsClient,
+		},
+		HTTP2: &http.HTTP2Config{
+			// as the SDK does: ping a connection idle for 10 seconds, close it if no answer comes within 5
+			SendPingTimeout: 10 * time.Second,
+			PingTimeout:     5 * time.Second,
+		},
+	}}
 }
 
 // NewFromConnection creates a new storage on an existing client, using context.Background()
@@ -83,9 +136,14 @@ func newStorage(ctx context.Context, client *azblob.Client, cfg Config) *Storage
 	return storage
 }
 
+// isValidKey rejects a backslash; the service stores it as a forward slash, so `a\b` would name the blob of the key "a/b".
+func isValidKey(key string) bool {
+	return key != "" && !strings.Contains(key, `\`)
+}
+
 // GetWithContext gets value by key
 func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error) {
-	if len(key) <= 0 {
+	if !isValidKey(key) {
 		return nil, nil
 	}
 
@@ -94,7 +152,7 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		if bloberror.HasCode(err, bloberror.BlobNotFound) {
 			return nil, nil
 		}
-		return nil, err
+		return nil, withoutURL("get", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -129,6 +187,9 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	if len(key) <= 0 {
 		return nil
 	}
+	if !isValidKey(key) {
+		return ErrInvalidKey
+	}
 
 	var opts *azblob.UploadBufferOptions
 	if exp > 0 {
@@ -145,7 +206,7 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	}
 
 	_, err := s.client.UploadBuffer(ctx, s.container, key, val, opts)
-	return err
+	return withoutURL("set", err)
 }
 
 // Set sets key with value
@@ -158,7 +219,7 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 
 // DeleteWithContext deletes entry by key
 func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
-	if len(key) <= 0 {
+	if !isValidKey(key) {
 		return nil
 	}
 
@@ -166,7 +227,7 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 	if bloberror.HasCode(err, bloberror.BlobNotFound) {
 		return nil
 	}
-	return err
+	return withoutURL("delete", err)
 }
 
 // Delete deletes entry by key
@@ -186,14 +247,14 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 	for pager.More() {
 		resp, err := pager.NextPage(ctx)
 		if err != nil {
-			return err
+			return withoutURL("reset", err)
 		}
 
 		for _, v := range resp.Segment.BlobItems {
 			_, err = s.client.DeleteBlob(ctx, s.container, *v.Name, nil)
 			// A blob deleted since it was listed is already gone.
 			if err != nil && !bloberror.HasCode(err, bloberror.BlobNotFound) {
-				return err
+				return withoutURL("reset", err)
 			}
 		}
 	}
@@ -214,8 +275,11 @@ func (s *Storage) Conn() *azblob.Client {
 	return s.client
 }
 
-// Close the storage connextion
+// Close releases the idle connections of the client New made; a client given to NewFromConnection is left alone.
 func (s *Storage) Close() error {
+	if s.httpClient != nil {
+		s.httpClient.CloseIdleConnections()
+	}
 	return nil
 }
 
@@ -225,6 +289,40 @@ func (s *Storage) requestContext() (context.Context, context.CancelFunc) {
 		return context.WithTimeout(context.Background(), s.requestTimeout)
 	}
 	return context.Background(), func() {}
+}
+
+// requestError replaces the text of a client error and keeps the error itself in the chain.
+type requestError struct {
+	msg string
+	err error
+}
+
+func (e *requestError) Error() string { return e.msg }
+func (e *requestError) Unwrap() error { return e.err }
+
+// withoutURL keeps the request URL out of the text of an error returned by the client: the URL names the key
+// (often a session ID or token), the account and the container, and the text of a service error also quotes the
+// response body. errors.Is, errors.As and bloberror.HasCode still see the client's error, which has the full text.
+func withoutURL(op string, err error) error {
+	if respErr, ok := errors.AsType[*azcore.ResponseError](err); ok {
+		code := respErr.ErrorCode
+		if code == "" {
+			code = http.StatusText(respErr.StatusCode)
+		}
+		return &requestError{msg: fmt.Sprintf("azureblob: %s failed: %d %s", op, respErr.StatusCode, code), err: err}
+	}
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		cause := urlErr.Err.Error()
+		// a failed lookup names the host, which holds the account with the default endpoint, and so does a
+		// certificate issued for another name
+		if dnsErr, ok := errors.AsType[*net.DNSError](urlErr.Err); ok {
+			cause = "lookup: " + dnsErr.Err
+		} else if _, ok := errors.AsType[x509.HostnameError](urlErr.Err); ok {
+			cause = "tls: the certificate is not valid for the endpoint's host"
+		}
+		return &requestError{msg: fmt.Sprintf("azureblob: %s failed: %s", op, cause), err: err}
+	}
+	return err
 }
 
 // handleError is a helper to panic on error

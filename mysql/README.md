@@ -37,6 +37,8 @@ func (s *Storage) Conn() *sql.DB
 
 **Note:** Keys are compared byte for byte, so letter case, accents and trailing spaces are significant. A key may be up to 256 bytes long; `Set` returns an error for a longer one.
 
+**Note:** A storage that creates its own pool opens at most 100 connections to the server and reuses each for up to three minutes; a call that finds all of them busy waits for one, or for its context to end. For other limits, pass your own `*sql.DB` through `Config.Db` or `NewFromConnection`.
+
 **Migration:** Earlier versions created the key column as a case-insensitive `VARCHAR(64)` and no index on the expiration column, so every garbage collection scanned and locked the whole table. `New` upgrades such a table with `ALTER TABLE <table> MODIFY k VARBINARY(256) NOT NULL DEFAULT ''` and `CREATE INDEX e ON <table> (e)`, which keeps the stored entries. The `ALTER` needs the `ALTER` privilege and rebuilds the table while blocking writes to it; while it waits for open transactions on the table, reads and writes queue behind it, so it gives up after 5 seconds (`lock_wait_timeout`). If it fails, `New` panics. If the index cannot be created, `New` only prints a warning. On a large table, run both statements yourself before upgrading. A binary key column narrower than 256 bytes is widened the same way. A text key column widened by hand to more than 256 bytes is not converted and `New` panics: delete the longer keys and run the `ALTER` yourself.
 
 ### Installation

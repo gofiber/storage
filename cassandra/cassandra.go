@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/gocql/gocql"
 	"github.com/scylladb/gocqlx/v2"
@@ -24,6 +25,12 @@ var (
 // ErrClosed is returned by every operation attempted after Close; a borrowed session stays open, so the latch is the only signal.
 var ErrClosed = errors.New("cassandra: storage is closed")
 
+// ErrInvalidKey is returned by Set for a key the text key column cannot store.
+var ErrInvalidKey = errors.New("cassandra: key must be valid UTF-8 and at most 65535 bytes long")
+
+// maxKeyLen is the largest partition key Cassandra accepts.
+const maxKeyLen = 65535
+
 // Storage represents a Cassandra storage implementation
 type Storage struct {
 	closed      atomic.Bool
@@ -33,6 +40,11 @@ type Storage struct {
 	keyspace    string
 	table       string
 	ownsSession bool
+}
+
+// isValidKey reports whether the text key column can hold key; Cassandra answers any other with an error, a lookup included.
+func isValidKey(key string) bool {
+	return key != "" && len(key) <= maxKeyLen && utf8.ValidString(key)
 }
 
 // validateIdentifier checks if an identifier is valid
@@ -103,6 +115,7 @@ func New(cnfg Config) (*Storage, error) {
 	cluster.Consistency = cfg.Consistency
 	cluster.ConnectTimeout = cfg.ConnectTimeout
 	cluster.RetryPolicy = &gocql.SimpleRetryPolicy{NumRetries: cfg.MaxRetries}
+	cluster.PoolConfig = poolConfig(cfg)
 
 	// Create storage instance
 	storage := &Storage{
@@ -118,6 +131,20 @@ func New(cnfg Config) (*Storage, error) {
 	}
 
 	return storage, nil
+}
+
+// poolConfig returns the pool configuration for the session New opens. gocql does not support one host
+// selection policy in several sessions, so the default policy is built afresh for each storage rather
+// than taken from ConfigDefault; a policy the caller configured is used as given.
+func poolConfig(cfg Config) gocql.PoolConfig {
+	var pool gocql.PoolConfig
+	if cfg.PoolConfig != nil {
+		pool = *cfg.PoolConfig
+	}
+	if pool.HostSelectionPolicy == nil || pool.HostSelectionPolicy == defaultHostSelectionPolicy {
+		pool.HostSelectionPolicy = gocql.TokenAwareHostPolicy(gocql.RoundRobinHostPolicy())
+	}
+	return pool
 }
 
 // NewFromConnection creates a Cassandra storage on an existing session, which stays the caller's to close.
@@ -158,7 +185,8 @@ func NewFromConnection(session *gocql.Session, cnfg Config) (*Storage, error) {
 
 // createOrVerifyKeySpace ensures the keyspace and table exist with proper keyspace
 func (s *Storage) createOrVerifyKeySpace(reset bool) error {
-	// Clone the original cluster config and set system keyspace
+	// Clone the original cluster config and set system keyspace. The clone gets a host selection
+	// policy of its own, as gocql cannot share the cluster's with a second session.
 	systemCluster := *s.cluster
 	systemCluster.Keyspace = "system"
 	systemCluster.PoolConfig = gocql.PoolConfig{
@@ -193,9 +221,9 @@ func (s *Storage) createOrVerifyKeySpace(reset bool) error {
 		s.session = nil
 	}
 
-	// Drop tables if reset is requested
+	// Drop the data table if reset is requested; as in NewFromConnection, nothing else in the keyspace is ours
 	if reset {
-		if err := s.dropTables(); err != nil {
+		if err := s.dropDataTable(); err != nil {
 			closeOwned()
 			return err
 		}
@@ -250,17 +278,6 @@ func (s *Storage) createDataTable() error {
 	return s.sx.Query(query, []string{}).ExecRelease()
 }
 
-// dropTables drops existing tables for reset
-func (s *Storage) dropTables() error {
-	if err := s.dropDataTable(); err != nil {
-		return err
-	}
-
-	// Drop schema_info table with proper escaping
-	query := fmt.Sprintf("DROP TABLE IF EXISTS %s.schema_info", s.keyspace)
-	return s.sx.Query(query, []string{}).ExecRelease()
-}
-
 // dropDataTable drops the key-value table alone, leaving the rest of the keyspace untouched.
 func (s *Storage) dropDataTable() error {
 	query := fmt.Sprintf("DROP TABLE IF EXISTS %s.%s", s.keyspace, s.table)
@@ -294,6 +311,10 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, value []byte, 
 	// An empty key or value is ignored; the key is a bound parameter, so validating it only rejected ordinary keys.
 	if len(key) == 0 || len(value) == 0 {
 		return nil
+	}
+	// Refused here is only what Cassandra refuses for the text column: bytes that are not UTF-8, or too many.
+	if !isValidKey(key) {
+		return ErrInvalidKey
 	}
 
 	// Calculate expiration time
@@ -335,6 +356,10 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 	if s.closed.Load() {
 		return nil, ErrClosed
 	}
+	// A key the column cannot hold was never stored, so it is a miss rather than the server's error.
+	if !isValidKey(key) {
+		return nil, nil
+	}
 	// Use query builder for select
 	stmt, names := qb.Select(fmt.Sprintf("%s.%s", s.keyspace, s.table)).
 		Columns("value", "expires_at").
@@ -370,6 +395,9 @@ func (s *Storage) Get(key string) ([]byte, error) {
 func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 	if s.closed.Load() {
 		return ErrClosed
+	}
+	if !isValidKey(key) {
+		return nil
 	}
 	// Use query builder for delete
 	stmt, names := qb.Delete(fmt.Sprintf("%s.%s", s.keyspace, s.table)).

@@ -278,8 +278,23 @@ func Test_Should_Panic_On_Wrong_Schema(t *testing.T) {
 
 	// Call checkSchema with the wrong table
 	require.Panics(t, func() {
-		testStore.checkSchema(context.Background(), "test_schema_table")
+		testStore.checkSchema(context.Background(), "public", "test_schema_table")
 	})
+}
+
+func Test_Postgres_SplitTableName_Qualified(t *testing.T) {
+	// A qualified name is split without asking the server, which the nil pool could not answer.
+	schema, name, err := splitTableName(context.Background(), nil, "app.sessions")
+	require.NoError(t, err)
+	require.Equal(t, "app", schema)
+	require.Equal(t, "sessions", name)
+
+	// A name of more parts, or an empty one, is refused: a third part used to be dropped, so the storage used
+	// another table than the one named.
+	for _, table := range []string{"app.sessions.v2", "db.app.sessions", ".sessions", "app."} {
+		_, _, err := splitTableName(context.Background(), nil, table)
+		require.ErrorContains(t, err, "name it as table or schema.table", table)
+	}
 }
 
 func Test_Postgres_Set(t *testing.T) {
@@ -852,6 +867,7 @@ func Test_Postgres_SharedContainer(t *testing.T) {
 			reset     bool
 			failOnSQL string // marker of the statement that fails
 		}{
+			{name: "current schema lookup", table: "init_current_schema", failOnSQL: "current_schema()"},
 			{name: "reset drop", table: uniqueTable("init_drop"), reset: true, failOnSQL: "DROP TABLE"},
 			{name: "table exists check (reset)", table: uniqueTable("init_check_reset"), reset: true, failOnSQL: "information_schema.tables"},
 			{name: "table exists check", table: existing, failOnSQL: "information_schema.tables"},
@@ -911,7 +927,7 @@ func Test_Postgres_SharedContainer(t *testing.T) {
 
 		// checkSchema reports the same problem when called directly.
 		err = recoverPanicError(t, func() {
-			owner.checkSchema(context.Background(), table)
+			owner.checkSchema(context.Background(), "public", strings.TrimPrefix(table, "public."))
 		})
 		require.ErrorContains(t, err, "required column e does not exist")
 	})
@@ -921,7 +937,7 @@ func Test_Postgres_SharedContainer(t *testing.T) {
 		defer store.Close()
 
 		err := recoverPanicError(t, func() {
-			store.checkSchema(context.Background(), "public.table_that_does_not_exist")
+			store.checkSchema(context.Background(), "public", "table_that_does_not_exist")
 		})
 		require.ErrorContains(t, err, "table table_that_does_not_exist does not exist")
 	})
@@ -934,7 +950,7 @@ func Test_Postgres_SharedContainer(t *testing.T) {
 		cancel()
 
 		err := recoverPanicError(t, func() {
-			store.checkSchema(ctx, "fiber_storage")
+			store.checkSchema(ctx, "public", "fiber_storage")
 		})
 		require.ErrorIs(t, err, context.Canceled)
 	})
@@ -1006,6 +1022,118 @@ func Test_Postgres_SharedContainer(t *testing.T) {
 		val, err = store.Get("john")
 		require.NoError(t, err)
 		require.Equal(t, []byte("doe"), val)
+	})
+
+	// A key the text column cannot hold was never stored: a miss for Get and Delete, an error for Set.
+	t.Run("Key_TextCannotHold", func(t *testing.T) {
+		store := newTestStoreWithConfig(t, base)
+		defer store.Close()
+
+		for _, key := range []string{"sess-\xff", "sess-\xc3", "sess\x00ion"} {
+			val, err := store.Get(key)
+			require.NoError(t, err, "%q", key)
+			require.Nil(t, val)
+
+			require.ErrorIs(t, store.Set(key, []byte("doe"), 0), ErrInvalidKey, "%q", key)
+			require.NoError(t, store.Delete(key), "%q", key)
+		}
+
+		// A valid non-ASCII key is unaffected.
+		require.NoError(t, store.Set("sess-\u00e9", []byte("doe"), 0))
+		val, err := store.Get("sess-\u00e9")
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), val)
+	})
+
+	// A borrowed pool may use the simple protocol, which writes the key into the query text: a NUL byte there
+	// would cut the message short. Such a key never reaches the server.
+	t.Run("Key_NUL_SimpleProtocol", func(t *testing.T) {
+		poolCfg, err := pgxpool.ParseConfig(base.ConnectionURI)
+		require.NoError(t, err)
+		poolCfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+		pool, err := pgxpool.NewWithConfig(context.Background(), poolCfg)
+		require.NoError(t, err)
+		defer pool.Close()
+
+		store := NewFromConnection(pool, Config{Table: "fiber_nul_simple", Reset: true})
+		defer store.Close()
+
+		for _, key := range []string{"sess\x00ion", "\x00"} {
+			val, err := store.Get(key)
+			require.NoError(t, err, "%q", key)
+			require.Nil(t, val)
+
+			require.ErrorIs(t, store.Set(key, []byte("doe"), 0), ErrInvalidKey, "%q", key)
+			require.NoError(t, store.Delete(key), "%q", key)
+		}
+
+		require.NoError(t, store.Set("john", []byte("doe"), 0))
+		val, err := store.Get("john")
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), val)
+	})
+
+	// An unqualified table belongs to the connection's current schema, so storages
+	// that differ only in search_path must not end up on one shared public table.
+	t.Run("Table_FollowsSearchPath", func(t *testing.T) {
+		ctx := context.Background()
+
+		owner := newTestStoreWithConfig(t, base)
+		defer owner.Close()
+
+		newPool := func(searchPath string) *pgxpool.Pool {
+			poolCfg, err := pgxpool.ParseConfig(base.ConnectionURI)
+			require.NoError(t, err)
+			poolCfg.ConnConfig.RuntimeParams["search_path"] = searchPath
+			pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+			require.NoError(t, err)
+			t.Cleanup(pool.Close)
+			return pool
+		}
+
+		stores := make(map[string]*Storage)
+		for _, schema := range []string{"search_path_a", "search_path_b"} {
+			_, err := owner.Conn().Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
+			require.NoError(t, err)
+			_, err = owner.Conn().Exec(ctx, "CREATE SCHEMA "+schema)
+			require.NoError(t, err)
+			store := NewFromConnection(newPool(schema))
+			defer store.Close()
+			stores[schema] = store
+
+			var count int
+			require.NoError(t, owner.Conn().QueryRow(ctx, checkTableExistsQuery, schema, ConfigDefault.Table).Scan(&count))
+			require.Equal(t, 1, count)
+		}
+		a, b := stores["search_path_a"], stores["search_path_b"]
+
+		require.NoError(t, owner.Set("john", []byte("public"), 0))
+		require.NoError(t, a.Set("john", []byte("a"), 0))
+
+		val, err := b.Get("john")
+		require.NoError(t, err)
+		require.Nil(t, val)
+
+		require.NoError(t, b.Reset())
+		val, err = a.Get("john")
+		require.NoError(t, err)
+		require.Equal(t, []byte("a"), val)
+		val, err = owner.Get("john")
+		require.NoError(t, err)
+		require.Equal(t, []byte("public"), val)
+
+		// A schema in Config.Table still takes precedence over the search path.
+		qualified := NewFromConnection(newPool("search_path_b"), Config{Table: "search_path_a." + ConfigDefault.Table})
+		defer qualified.Close()
+		val, err = qualified.Get("john")
+		require.NoError(t, err)
+		require.Equal(t, []byte("a"), val)
+
+		// Without a current schema there is nowhere to put an unqualified table.
+		err = recoverPanicError(t, func() {
+			NewFromConnection(newPool("search_path_missing"))
+		})
+		require.ErrorContains(t, err, "search_path")
 	})
 
 	t.Run("GC_Ticker", func(t *testing.T) {

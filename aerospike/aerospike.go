@@ -9,7 +9,7 @@ import (
 	"log"
 	"math"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/aerospike/aerospike-client-go/v8"
@@ -20,7 +20,13 @@ var ErrClosed = errors.New("aerospike: storage is closed")
 
 // Storage interface that is implemented by storage drivers
 type Storage struct {
-	closed    atomic.Bool
+	// mu is held shared by every operation and exclusively by Close, so the client is never
+	// closed under a command in flight: the Aerospike client panics in a command that is
+	// still running when its partition map is torn down.
+	mu sync.RWMutex
+
+	// closed is guarded by mu, so an operation either completes before the close or sees it.
+	closed    bool
 	client    *aerospike.Client
 	namespace string
 	setName   string
@@ -268,7 +274,10 @@ func (s *Storage) GetSchemaInfo() *SchemaInfo {
 
 // Get value by key
 func (s *Storage) Get(key string) ([]byte, error) {
-	if s.closed.Load() {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if s.closed {
 		return nil, ErrClosed
 	}
 	if len(key) == 0 {
@@ -306,7 +315,10 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 
 // Set key with value
 func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
-	if s.closed.Load() {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if s.closed {
 		return ErrClosed
 	}
 	// The storage interface documents an empty key or value as ignored without error.
@@ -352,7 +364,10 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 
 // Delete key
 func (s *Storage) Delete(key string) error {
-	if s.closed.Load() {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if s.closed {
 		return ErrClosed
 	}
 	if len(key) == 0 {
@@ -378,7 +393,10 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 
 // Reset all keys
 func (s *Storage) Reset() error {
-	if s.closed.Load() {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if s.closed {
 		return ErrClosed
 	}
 	// The bookkeeping record is in its own set, untouched by this scan, so every record here is the caller's.
@@ -426,12 +444,16 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 }
 
 // Close the storage, and the client unless it came from NewFromConnection. Safe to call more than once; the client is closed on the first call only.
+// It waits for operations in flight, which the client must not be closed under.
 func (s *Storage) Close() error {
-	// One CAS carries both facts the close needs: that the storage is now closed, and that
-	// this is the call that gets to tear the client down.
-	if s.closed.CompareAndSwap(false, true) && s.ownsClient {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Only the first call tears the client down.
+	if !s.closed && s.ownsClient {
 		s.client.Close()
 	}
+	s.closed = true
 
 	return nil
 }

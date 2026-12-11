@@ -1,8 +1,10 @@
 package couchbase
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -11,6 +13,41 @@ import (
 
 // ErrClosed is returned by every operation attempted after Close.
 var ErrClosed = errors.New("couchbase: storage is closed")
+
+// opError is a gocb error that prints its root cause alone. gocb appends the context of the operation to
+// the text: the document ID (here often a session ID or a token), the bucket, and the addresses of the
+// node and of this client. Storage errors get logged and shown to clients, so the text leaves that out;
+// the gocb error stays in the chain for errors.Is and errors.As.
+type opError struct {
+	err   error
+	cause error
+}
+
+func (e *opError) Error() string {
+	return "couchbase: " + e.cause.Error()
+}
+
+func (e *opError) Unwrap() error {
+	return e.err
+}
+
+// withoutContext wraps the gocb errors that print a context; any other error is returned unchanged.
+func withoutContext(err error) error {
+	switch err.(type) {
+	case *gocb.KeyValueError, *gocb.TimeoutError, *gocb.HTTPError, *gocb.GenericError:
+	default:
+		return err
+	}
+
+	// gocb nests them, and a timed-out Reset holds a gocbcore error that prints the node as well, so only
+	// the root of the chain is known to be a plain message.
+	cause := err
+	for inner := errors.Unwrap(cause); inner != nil; inner = errors.Unwrap(cause) {
+		cause = inner
+	}
+
+	return &opError{err: err, cause: cause}
+}
 
 type Storage struct {
 	cb     *gocb.Cluster
@@ -21,7 +58,7 @@ type Storage struct {
 
 // transcoder is passed on every operation rather than left to the cluster: values here are raw bytes,
 // and gocb's default JSONTranscoder rejects them, so a cluster the caller configured would fail on Set.
-var transcoder = gocb.NewLegacyTranscoder()
+var transcoder gocb.Transcoder = gocb.NewLegacyTranscoder()
 
 func New(config ...Config) *Storage {
 	// Set default config
@@ -81,7 +118,7 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		if errors.Is(err, gocb.ErrDocumentNotFound) {
 			return nil, nil
 		}
-		return nil, err
+		return nil, withoutContext(err)
 	}
 
 	var value []byte
@@ -100,15 +137,39 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	if s.isClosed() {
 		return ErrClosed
 	}
-	if _, err := s.bucket.DefaultCollection().Upsert(key, val, &gocb.UpsertOptions{
+	// Copy the value: gocb queues the slice itself for the connection's writer and does not wait for it
+	// when ctx ends or the KV timeout fires, while Fiber's pooled buffers may be reused once Set returns.
+	if _, err := s.bucket.DefaultCollection().Upsert(key, bytes.Clone(val), &gocb.UpsertOptions{
 		Context:    ctx,
-		Expiry:     exp,
+		Expiry:     expiry(exp),
 		Transcoder: transcoder,
 	}); err != nil {
-		return err
+		return withoutContext(err)
 	}
 
 	return nil
+}
+
+// expirySlack keeps a clamped deadline inside the 32 bit field when gocb reads the clock again after expiry did.
+const expirySlack = time.Hour
+
+// expiry converts exp to a duration gocb sends as meant: none at or below zero, whole seconds rounded up,
+// and a deadline the protocol's 32 bit Unix stamp can hold.
+func expiry(exp time.Duration) time.Duration {
+	if exp <= 0 {
+		return 0
+	}
+
+	secs := int64(exp / time.Second)
+	if exp%time.Second != 0 {
+		// Round up, since gocb truncates and would end the entry up to a second early.
+		secs++
+	}
+
+	// gocb sends 30 days and more as uint32(now+exp), so a deadline past 2106 would wrap around into the past.
+	latest := math.MaxUint32 - time.Now().Add(expirySlack).Unix()
+
+	return time.Duration(min(secs, latest)) * time.Second
 }
 
 func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
@@ -122,7 +183,7 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 	if _, err := s.bucket.DefaultCollection().Remove(key, &gocb.RemoveOptions{
 		Context: ctx,
 	}); err != nil && !errors.Is(err, gocb.ErrDocumentNotFound) {
-		return err
+		return withoutContext(err)
 	}
 	return nil
 }
@@ -135,9 +196,9 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 	if s.isClosed() {
 		return ErrClosed
 	}
-	return s.cb.Buckets().FlushBucket(s.bucket.Name(), &gocb.FlushBucketOptions{
+	return withoutContext(s.cb.Buckets().FlushBucket(s.bucket.Name(), &gocb.FlushBucketOptions{
 		Context: ctx,
-	})
+	}))
 }
 
 func (s *Storage) Reset() error {

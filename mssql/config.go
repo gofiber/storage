@@ -18,7 +18,7 @@ type Config struct {
 
 	// Port where the DB is listening on
 	//
-	// Optional. Default is 1433
+	// Optional. Default is 1433, or the port SQL Server Browser reports when Instance is set
 	Port int
 
 	// Server username
@@ -68,49 +68,27 @@ type Config struct {
 	// Maximum wait for connection, in seconds. Zero or
 	// n < 0 means wait indefinitely.
 	timeout time.Duration
-
-	// The maximum number of connections in the idle connection pool.
-	//
-	// If MaxOpenConns is greater than 0 but less than the new MaxIdleConns,
-	// then the new MaxIdleConns will be reduced to match the MaxOpenConns limit.
-	//
-	// If n <= 0, no idle connections are retained.
-	//
-	// The default max idle connections is currently 2. This may change in
-	// a future release.
-	maxIdleConns int
-
-	// The maximum number of open connections to the database.
-	//
-	// If MaxIdleConns is greater than 0 and the new MaxOpenConns is less than
-	// MaxIdleConns, then MaxIdleConns will be reduced to match the new
-	// MaxOpenConns limit.
-	//
-	// If n <= 0, then there is no limit on the number of open connections.
-	// The default is 0 (unlimited).
-	maxOpenConns int
-
-	// The maximum amount of time a connection may be reused.
-	//
-	// Expired connections may be closed lazily before reuse.
-	//
-	// If d <= 0, connections are reused forever.
-	connMaxLifetime time.Duration
 }
+
+// The pool New opens is set up with these: at most maxOpenConns connections, of which maxIdleConns are kept idle,
+// each reused for at most connMaxLifetime, short of the five minutes after which some middleboxes drop idle
+// connections, rather than redialled every second under load. One passed to NewFromConnection is left as it is.
+const (
+	maxOpenConns    = 100
+	maxIdleConns    = 100
+	connMaxLifetime = 3 * time.Minute
+)
 
 // ConfigDefault is the default config
 var ConfigDefault = Config{
-	ConnectionURI:   "",
-	Host:            "127.0.0.1",
-	Port:            1433,
-	Database:        "fiber",
-	Table:           "fiber_storage",
-	SslMode:         "disable",
-	Reset:           false,
-	GCInterval:      10 * time.Second,
-	maxOpenConns:    100,
-	maxIdleConns:    100,
-	connMaxLifetime: 1 * time.Second,
+	ConnectionURI: "",
+	Host:          "127.0.0.1",
+	Port:          1433,
+	Database:      "fiber",
+	Table:         "fiber_storage",
+	SslMode:       "disable",
+	Reset:         false,
+	GCInterval:    10 * time.Second,
 }
 
 // Helper function to set default values
@@ -127,7 +105,8 @@ func configDefault(config ...Config) Config {
 	if cfg.Host == "" {
 		cfg.Host = ConfigDefault.Host
 	}
-	if cfg.Port <= 0 {
+	// With a port in the DSN go-mssqldb never looks the instance up, so a named instance gets no default.
+	if cfg.Port <= 0 && cfg.Instance == "" {
 		cfg.Port = ConfigDefault.Port
 	}
 	if cfg.Database == "" {

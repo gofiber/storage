@@ -9,13 +9,18 @@ package firestore
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"cloud.google.com/go/firestore"
 	"google.golang.org/api/iterator"
@@ -46,6 +51,41 @@ type document struct {
 	Key       string    `firestore:"k"`
 	Value     []byte    `firestore:"v"`
 	ExpiresAt time.Time `firestore:"exp_at,omitempty"`
+}
+
+const (
+	// maxDocumentIDBytes is the longest document ID Firestore accepts.
+	maxDocumentIDBytes = 1500
+	// hashedIDPrefix marks a document ID derived from a key that cannot be one itself.
+	hashedIDPrefix = "_fiber_sha256_"
+	// encodedKeyPrefix marks a k field that holds a key in base64, as a string field cannot hold invalid UTF-8.
+	encodedKeyPrefix = "_fiber_base64_"
+)
+
+// keyField returns what the k field of key's document holds: the key, or its base64 form if it is not valid UTF-8.
+// Under a hashed ID it tells the key's document from one an earlier version stored there: that version used each
+// key as its document's ID and stored it in k too, so such a document's k is the ID itself, which is never the
+// field of the key that hashes to it.
+func keyField(key string) string {
+	if utf8.ValidString(key) {
+		return key
+	}
+	return encodedKeyPrefix + base64.StdEncoding.EncodeToString([]byte(key))
+}
+
+// documentID returns the ID of the document that holds key. CollectionRef.Doc joins its argument
+// onto the collection path, so a key with a slash would name a document in a subcollection, which
+// Reset does not list, and Firestore refuses ".", "..", "__x__", more than 1500 bytes and invalid
+// UTF-8. Such a key is stored under a hash of it instead. A key that starts with the hash's prefix
+// is hashed too, so that no key can name the document of another.
+func documentID(key string) string {
+	reserved := len(key) >= 4 && strings.HasPrefix(key, "__") && strings.HasSuffix(key, "__")
+	if len(key) <= maxDocumentIDBytes && utf8.ValidString(key) && !strings.Contains(key, "/") &&
+		key != "." && key != ".." && !reserved && !strings.HasPrefix(key, hashedIDPrefix) {
+		return key
+	}
+	sum := sha256.Sum256([]byte(key))
+	return hashedIDPrefix + hex.EncodeToString(sum[:])
 }
 
 // New creates a new Firestore storage instance using context.Background() for initialization.
@@ -119,7 +159,8 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		defer cancel()
 	}
 
-	doc, err := s.client.Collection(s.collection).Doc(key).Get(ctx)
+	id := documentID(key)
+	doc, err := s.client.Collection(s.collection).Doc(id).Get(ctx)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			return nil, nil
@@ -131,13 +172,22 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 	if err := doc.DataTo(&data); err != nil {
 		return nil, err
 	}
+	// A document under a hashed ID may be one an earlier version stored for a key that spells that ID.
+	if id != key && data.Key != keyField(key) {
+		return nil, nil
+	}
 
 	if !data.ExpiresAt.IsZero() && time.Now().After(data.ExpiresAt) {
+		// Copy the key: the delete outlives this call, and Fiber's pooled buffers may be reused once it returns.
+		// doc.Ref still holds the caller's string as its ID, so the delete gets a reference of its own.
+		key = strings.Clone(key)
+		ref := s.client.Collection(s.collection).Doc(documentID(key))
+		updateTime := doc.UpdateTime
 		go func() {
 			delCtx, cancel := context.WithTimeout(s.ctx, s.timeout)
 			defer cancel()
 			// Only the version read as expired: a Set that landed since must survive.
-			if _, err := doc.Ref.Delete(delCtx, firestore.LastUpdateTime(doc.UpdateTime)); err != nil {
+			if _, err := ref.Delete(delCtx, firestore.LastUpdateTime(updateTime)); err != nil {
 				if code := status.Code(err); code == codes.FailedPrecondition || code == codes.NotFound {
 					return
 				}
@@ -174,8 +224,9 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 		defer cancel()
 	}
 
+	id := documentID(key)
 	doc := document{
-		Key:   key,
+		Key:   keyField(key),
 		Value: val,
 	}
 
@@ -183,7 +234,7 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 		doc.ExpiresAt = time.Now().Add(exp)
 	}
 
-	_, err := s.client.Collection(s.collection).Doc(key).Set(ctx, doc)
+	_, err := s.client.Collection(s.collection).Doc(id).Set(ctx, doc)
 	return err
 }
 
@@ -209,7 +260,7 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 		defer cancel()
 	}
 
-	_, err := s.client.Collection(s.collection).Doc(key).Delete(ctx)
+	_, err := s.client.Collection(s.collection).Doc(documentID(key)).Delete(ctx)
 	if err != nil && status.Code(err) == codes.NotFound {
 		return nil
 	}

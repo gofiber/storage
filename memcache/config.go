@@ -22,18 +22,19 @@ type Config struct {
 
 	// The maximum number of idle connections that will be maintained per address.
 	//
-	// Consider your expected traffic rates and latency carefully. This should
-	// be set to a number higher than your peak parallel requests.
+	// The storage runs at most this many operations at a time and lets further
+	// calls wait for a free connection, instead of opening one per call and
+	// closing it again afterwards.
 	//
-	// Optional. Default is 2
-	maxIdleConns int
+	// Optional. Default is 100
+	MaxIdleConns int
 }
 
 // ConfigDefault is the default config
 var ConfigDefault = Config{
 	Servers:      "127.0.0.1:11211",
 	timeout:      100 * time.Millisecond,
-	maxIdleConns: 2,
+	MaxIdleConns: 100,
 }
 
 // Helper function to set default values
@@ -49,6 +50,9 @@ func configDefault(config ...Config) Config {
 	// Set default values
 	if len(cfg.Servers) < 1 {
 		cfg.Servers = ConfigDefault.Servers
+	}
+	if cfg.MaxIdleConns <= 0 {
+		cfg.MaxIdleConns = ConfigDefault.MaxIdleConns
 	}
 
 	return cfg

@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	testredis "github.com/gofiber/storage/testhelpers/redis"
 	"github.com/redis/rueidis"
@@ -888,4 +889,59 @@ func Test_Rueidis_New_InvalidURL(t *testing.T) {
 	require.Panics(t, func() {
 		New(Config{URL: "not-a-redis-url://"})
 	})
+}
+
+// recordingClient keeps the commands it is handed instead of sending them, the way the real client
+// keeps a command that is still queued when ctx ends, and a cached key, after the call returned.
+type recordingClient struct {
+	rueidis.Client
+	sent [][]string
+}
+
+func (c *recordingClient) Do(_ context.Context, cmd rueidis.Completed) rueidis.RedisResult {
+	c.sent = append(c.sent, cmd.Commands())
+	return rueidis.RedisResult{}
+}
+
+func (c *recordingClient) DoCache(_ context.Context, cmd rueidis.Cacheable, _ time.Duration) rueidis.RedisResult {
+	c.sent = append(c.sent, cmd.Commands())
+	return rueidis.RedisResult{}
+}
+
+func Test_Rueidis_Commands_Copy_Key(t *testing.T) {
+	// Nothing listens there: ForceSingleClient still returns a client, and only its command builder is used.
+	offline, err := rueidis.NewClient(rueidis.ClientOption{InitAddress: []string{"127.0.0.1:1"}, ForceSingleClient: true})
+	require.Error(t, err)
+	require.NotNil(t, offline)
+	defer offline.Close()
+
+	for _, ttl := range []time.Duration{0, time.Minute} {
+		client := &recordingClient{Client: offline}
+		testStore := NewFromConnection(client, Config{CacheTTL: ttl})
+
+		// Fiber passes keys that point into a request buffer, which it reuses once the call returned.
+		buf := []byte("victim")
+		key := unsafe.String(&buf[0], len(buf))
+
+		// A context that can end: when it does, the real client leaves the command queued.
+		ctx, cancel := context.WithCancel(context.Background())
+		require.NoError(t, testStore.SetWithContext(ctx, key, []byte("doe"), 0))
+		require.NoError(t, testStore.SetWithContext(ctx, key, []byte("doe"), time.Minute))
+		require.NoError(t, testStore.DeleteWithContext(ctx, key))
+		_, _ = testStore.GetWithContext(ctx, key)
+		cancel()
+		want := 4
+		if ttl > 0 {
+			// The cache keeps the key even when the context cannot end.
+			_, _ = testStore.Get(key)
+			want++
+		}
+		copy(buf, "attack")
+
+		require.Len(t, client.sent, want, "CacheTTL %v", ttl)
+		for _, cmd := range client.sent {
+			require.Equal(t, "victim", cmd[1], "CacheTTL %v: %v", ttl, cmd)
+		}
+		require.NoError(t, testStore.Close())
+	}
 }

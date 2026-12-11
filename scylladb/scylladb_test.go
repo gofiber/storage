@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -371,8 +372,12 @@ func Test_ScyllaDB_Rejects_Unsafe_Identifiers(t *testing.T) {
 	require.NoError(t, validateIdentifier("fiber_storage", "table"))
 	require.NoError(t, validateIdentifier("fiber", "keyspace"))
 	require.NoError(t, validateIdentifier("table1", "table"))
-	require.NoError(t, validateIdentifier("F1", "keyspace"))
+	require.NoError(t, validateIdentifier("f1", "keyspace"))
 	require.Error(t, validateIdentifier("", "keyspace"))
+
+	// Unquoted, CQL folds both names to lower case, so the schema check would read another name.
+	require.ErrorContains(t, validateIdentifier("F1", "keyspace"), "must be lower case")
+	require.ErrorContains(t, validateIdentifier("Fiber_Storage", "table"), "must be lower case")
 }
 
 func Test_Scylla_NewFromConnection(t *testing.T) {
@@ -451,6 +456,42 @@ func newSharedStore(t testing.TB, table string) *Storage {
 	return NewFromConnection(newSharedSession(t), Config{Table: table, Reset: true})
 }
 
+// A storage without Config.Keyspace lives in the keyspace its borrowed session is bound to, not in the
+// default one it would share with every other storage on the cluster.
+func Test_ScyllaDB_NewFromConnection_Uses_Session_Keyspace(t *testing.T) {
+	const keyspace, table = "session_keyspace", "inherited"
+
+	setup := newSharedSession(t)
+	require.NoError(t, setup.Query(fmt.Sprintf(createKeyspaceQuery, keyspace)).Exec())
+	inDefault := NewFromConnection(setup, Config{Table: table, Reset: true})
+
+	host, port := sharedScylla(t)
+	cluster := gocql.NewCluster(host)
+	cluster.Port = port
+	cluster.DisableInitialHostLookup = true
+	cluster.Keyspace = keyspace
+	session, err := cluster.CreateSession()
+	require.NoError(t, err)
+	defer session.Close()
+
+	store := NewFromConnection(session, Config{Table: table, Reset: true})
+	require.NoError(t, store.Set("john", []byte("doe"), 0))
+
+	value, err := NewFromConnection(setup, Config{Keyspace: keyspace, Table: table}).Get("john")
+	require.NoError(t, err)
+	require.Equal(t, []byte("doe"), value)
+
+	value, err = inDefault.Get("john")
+	require.NoError(t, err)
+	require.Nil(t, value)
+
+	// An explicit keyspace still wins over the session's.
+	require.NoError(t, NewFromConnection(session, Config{Keyspace: ConfigDefault.Keyspace, Table: table}).Set("jane", []byte("doe"), 0))
+	value, err = inDefault.Get("jane")
+	require.NoError(t, err)
+	require.Equal(t, []byte("doe"), value)
+}
+
 // sharedConfig returns a Config for a storage on its own table of the shared container, one that opens a
 // session of its own.
 func sharedConfig(t testing.TB, table string) Config {
@@ -525,12 +566,88 @@ func Test_ScyllaDB_ConfigDefault(t *testing.T) {
 		Reset:       true,
 	}
 	require.Equal(t, in, configDefault(in))
+
+	// A session that is not bound to a keyspace leaves the default in place.
+	require.Equal(t, ConfigDefault.Keyspace, configDefault(Config{Session: &gocql.Session{}}).Keyspace)
+
+	// A borrowed session keeps its own level unless one is configured.
+	require.Empty(t, configDefault(Config{Session: &gocql.Session{}, Consistency: " "}).Consistency)
+	require.Equal(t, "QUORUM", configDefault(Config{Session: &gocql.Session{}, Consistency: "QUORUM"}).Consistency)
+}
+
+// levelRecorder records the consistency level of every statement a session is about to send.
+type levelRecorder struct {
+	gocql.HostSelectionPolicy
+	mu     sync.Mutex
+	levels []gocql.Consistency
+}
+
+func (r *levelRecorder) Pick(query gocql.ExecutableQuery) gocql.NextHost {
+	// The driver's internal queries may pick a host without a statement.
+	if query != nil {
+		r.mu.Lock()
+		r.levels = append(r.levels, query.GetConsistency())
+		r.mu.Unlock()
+	}
+	return r.HostSelectionPolicy.Pick(query)
+}
+
+// take returns the levels recorded since the last call.
+func (r *levelRecorder) take() []gocql.Consistency {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	levels := r.levels
+	r.levels = nil
+	return levels
+}
+
+func Test_ScyllaDB_NewFromConnection_Consistency(t *testing.T) {
+	host, port := sharedScylla(t)
+	recorder := &levelRecorder{HostSelectionPolicy: gocql.RoundRobinHostPolicy()}
+	cluster := gocql.NewCluster(host)
+	cluster.Port = port
+	cluster.DisableInitialHostLookup = true
+	cluster.Consistency = gocql.One
+	cluster.PoolConfig.HostSelectionPolicy = recorder
+	session, err := cluster.CreateSession()
+	require.NoError(t, err)
+	t.Cleanup(session.Close)
+
+	for _, tc := range []struct {
+		configured string
+		want       gocql.Consistency
+	}{
+		{configured: "QUORUM", want: gocql.Quorum},
+		// Without a configured level the session's own stays.
+		{configured: "", want: gocql.One},
+	} {
+		store := NewFromConnection(session, Config{Table: "consistency_table", Consistency: tc.configured})
+		recorder.take()
+
+		require.NoError(t, store.Set("john", []byte("doe"), 0))
+		require.Equal(t, []gocql.Consistency{tc.want}, recorder.take())
+
+		value, err := store.Get("john")
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), value)
+		require.Equal(t, []gocql.Consistency{tc.want}, recorder.take())
+
+		require.NoError(t, store.Delete("john"))
+		require.Equal(t, []gocql.Consistency{tc.want}, recorder.take())
+
+		require.NoError(t, store.Reset())
+		require.Equal(t, []gocql.Consistency{tc.want}, recorder.take())
+	}
 }
 
 func Test_ScyllaDB_New_Invalid_Names_Panic(t *testing.T) {
 	// Names are validated before any connection is attempted, so no server is needed.
 	err := panicError(t, func() { New(Config{Keyspace: "bad-keyspace"}) })
 	require.ErrorContains(t, err, "invalid keyspace name")
+
+	// Unquoted, the server would fold the name and create a keyspace beside the one asked for.
+	err = panicError(t, func() { New(Config{Keyspace: "MyApp"}) })
+	require.ErrorContains(t, err, "must be lower case")
 
 	err = panicError(t, func() { New(Config{Table: "bad table"}) })
 	require.ErrorContains(t, err, "invalid table name")
@@ -638,6 +755,60 @@ func Test_ScyllaDB_Closed_Storage_Returns_ErrClosed(t *testing.T) {
 	// The borrowed session is still usable and the row is untouched.
 	var value []byte
 	require.NoError(t, store.Conn().Query(store.selectQuery, "john").Scan(&value))
+	require.Equal(t, []byte("doe"), value)
+}
+
+// A key the text column cannot hold is a miss for Get and Delete and an error for Set, all decided
+// before the session is touched, so a storage without one is enough here.
+func Test_ScyllaDB_Invalid_Keys(t *testing.T) {
+	require.True(t, isValidKey("sess-\u00e9"))
+	require.True(t, isValidKey(strings.Repeat("k", maxKeyLen)))
+
+	store := &Storage{}
+	ctx := context.Background()
+
+	keys := []struct {
+		name string
+		key  string
+	}{
+		{"not utf8", "sess-\xff"},
+		{"truncated rune", "sess-\xc3"},
+		{"too long", strings.Repeat("k", maxKeyLen+1)},
+	}
+
+	for _, tc := range keys {
+		t.Run(tc.name, func(t *testing.T) {
+			val, err := store.GetWithContext(ctx, tc.key)
+			require.NoError(t, err)
+			require.Nil(t, val)
+
+			require.ErrorIs(t, store.SetWithContext(ctx, tc.key, []byte("value"), time.Hour), ErrInvalidKey)
+			require.NoError(t, store.DeleteWithContext(ctx, tc.key))
+		})
+	}
+
+	// Set ignores an empty key, so Get and Delete answer it without asking the server either.
+	val, err := store.Get("")
+	require.NoError(t, err)
+	require.Nil(t, val)
+	require.NoError(t, store.Set("", []byte("value"), 0))
+	require.NoError(t, store.Delete(""))
+}
+
+// The server refuses a key the text column cannot hold, a lookup included, so the storage must answer it itself.
+func Test_ScyllaDB_Invalid_Key_Is_A_Miss(t *testing.T) {
+	store := newSharedStore(t, "invalid_key_table")
+	defer store.Close()
+
+	value, err := store.Get("sess-\xff")
+	require.NoError(t, err)
+	require.Nil(t, value)
+	require.NoError(t, store.Delete("sess-\xff"))
+
+	// A valid non-ASCII key is unaffected.
+	require.NoError(t, store.Set("sess-\u00e9", []byte("doe"), 0))
+	value, err = store.Get("sess-\u00e9")
+	require.NoError(t, err)
 	require.Equal(t, []byte("doe"), value)
 }
 
