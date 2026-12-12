@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"sync"
 	"testing"
@@ -983,7 +984,7 @@ func Test_Redis_Cluster_DatabaseIsNotIgnored(t *testing.T) {
 
 func Test_Redis_Increment(t *testing.T) {
 	testStore := newTestStore(t)
-	defer testStore.Close()
+	defer func() { require.NoError(t, testStore.Close()) }()
 	ctx := context.Background()
 	db := testStore.Conn()
 
@@ -1041,7 +1042,7 @@ func Test_Redis_Increment(t *testing.T) {
 // Counts and deltas beyond 2^53 stay exact, which a Lua number would round.
 func Test_Redis_Increment_LargeValues(t *testing.T) {
 	testStore := newTestStore(t)
-	defer testStore.Close()
+	defer func() { require.NoError(t, testStore.Close()) }()
 	ctx := context.Background()
 
 	const big = int64(1<<53 + 1)
@@ -1056,9 +1057,62 @@ func Test_Redis_Increment_LargeValues(t *testing.T) {
 	require.Equal(t, big, count)
 }
 
+// Overflow in either direction is Redis's error and leaves the count and its deadline as they were; sums that
+// land exactly on a bound are fine.
+func Test_Redis_Increment_Overflow(t *testing.T) {
+	testStore := newTestStore(t)
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx := context.Background()
+	db := testStore.Conn()
+
+	for _, tc := range []struct {
+		key, start string
+		delta      int64
+	}{
+		{key: "max", start: "9223372036854775807", delta: 1},
+		{key: "min", start: "-9223372036854775808", delta: -1},
+		{key: "maxmax", start: "9223372036854775807", delta: math.MaxInt64},
+	} {
+		require.NoError(t, db.Set(ctx, tc.key, tc.start, time.Minute).Err())
+		_, _, err := testStore.IncrementWithContext(ctx, tc.key, tc.delta, time.Hour)
+		require.ErrorContains(t, err, "overflow", tc.key)
+		require.Equal(t, tc.start, db.Get(ctx, tc.key).Val(), "%s: the count is unchanged", tc.key)
+		pttl := db.PTTL(ctx, tc.key).Val()
+		require.Positive(t, pttl)
+		require.LessOrEqual(t, pttl, time.Minute, "%s: the deadline is unchanged", tc.key)
+	}
+
+	require.NoError(t, db.Set(ctx, "nearmax", "9223372036854775806", time.Minute).Err())
+	count, _, err := testStore.IncrementWithContext(ctx, "nearmax", 1, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, int64(math.MaxInt64), count)
+	require.NoError(t, db.Set(ctx, "nearmin", "-9223372036854775807", time.Minute).Err())
+	count, _, err = testStore.IncrementWithContext(ctx, "nearmin", -1, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, int64(math.MinInt64), count)
+
+	count, _, err = testStore.IncrementWithContext(ctx, "new", math.MaxInt64, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(math.MaxInt64), count, "a new counter may start at MaxInt64")
+}
+
+// The longest expiry a Duration can hold neither overflows the milliseconds sent to Redis nor the TTL returned.
+func Test_Redis_Increment_LongExpiry(t *testing.T) {
+	testStore := newTestStore(t)
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx := context.Background()
+
+	count, ttl, err := testStore.IncrementWithContext(ctx, "c", 1, time.Duration(math.MaxInt64))
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+	require.Positive(t, ttl)
+	require.LessOrEqual(t, ttl, time.Duration(math.MaxInt64))
+	require.Positive(t, testStore.Conn().PTTL(ctx, "c").Val())
+}
+
 func Test_Redis_Increment_Expires(t *testing.T) {
 	testStore := newTestStore(t)
-	defer testStore.Close()
+	defer func() { require.NoError(t, testStore.Close()) }()
 	ctx := context.Background()
 
 	for range 3 {
@@ -1079,11 +1133,21 @@ func Test_Redis_Increment_Expires(t *testing.T) {
 
 func Test_Redis_Increment_ContextCanceled(t *testing.T) {
 	testStore := newTestStore(t)
-	defer testStore.Close()
+	defer func() { require.NoError(t, testStore.Close()) }()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, _, err := testStore.IncrementWithContext(ctx, "n", 1, time.Minute)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func Test_Redis_Increment_ContextDeadline(t *testing.T) {
+	testStore := newTestStore(t)
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	_, _, err := testStore.IncrementWithContext(ctx, "n", 1, time.Minute)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Zero(t, testStore.Conn().Exists(context.Background(), "n").Val(), "nothing is stored")
 }
 
 func Test_Redis_Increment_Closed(t *testing.T) {
@@ -1134,7 +1198,7 @@ func Test_Redis_Increment_ConcurrentClients(t *testing.T) {
 
 func Benchmark_Redis_Increment(b *testing.B) {
 	testStore := newTestStore(b)
-	defer testStore.Close()
+	defer func() { require.NoError(b, testStore.Close()) }()
 	ctx := context.Background()
 
 	b.ReportAllocs()
