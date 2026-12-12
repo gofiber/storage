@@ -207,6 +207,55 @@ func (s *Storage) Delete(key string) error {
 	return s.DeleteWithContext(context.Background(), key)
 }
 
+// errIncrementExpiration is returned by IncrementWithContext for an expiration that is not positive.
+var errIncrementExpiration = errors.New("redis: increment needs a positive expiration")
+
+// incrementScript adds ARGV[1] to the counter under KEYS[1] atomically. It sets
+// the expiry ARGV[2] (ms) only when it creates the counter, creates none for a
+// delta below 1, and replaces a key without an expiry. It returns the count, read
+// back as a string so it stays exact, and the milliseconds left.
+var incrementScript = redis.NewScript(`
+local ttl = redis.call('PTTL', KEYS[1])
+if ttl < 0 then
+  if tonumber(ARGV[1]) < 1 then
+    return {0, 0}
+  end
+  if ttl == -1 then
+    redis.call('DEL', KEYS[1])
+  end
+end
+redis.call('INCRBY', KEYS[1], ARGV[1])
+if ttl < 0 then
+  ttl = tonumber(ARGV[2])
+  redis.call('PEXPIRE', KEYS[1], ARGV[2])
+end
+return {redis.call('GET', KEYS[1]), ttl}
+`)
+
+// IncrementWithContext atomically adds delta to the counter under key and returns
+// the new count and the time left until it expires (fiber.IncrementStorage). A
+// missing counter starts at delta and expires after exp, which must be positive;
+// a delta below 1 never starts one. An empty key is ignored.
+func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
+	if s.closed.Load() {
+		return 0, 0, ErrClosed
+	}
+	if len(key) == 0 {
+		return 0, 0, nil
+	}
+	if exp <= 0 {
+		return 0, 0, errIncrementExpiration
+	}
+	res, err := incrementScript.Run(ctx, s.db, []string{key}, delta, max(exp.Milliseconds(), 1)).Int64Slice()
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(res) != 2 {
+		return 0, 0, fmt.Errorf("redis: unexpected increment reply %v", res)
+	}
+	return res[0], time.Duration(res[1]) * time.Millisecond, nil
+}
+
 // ResetWithContext all keys with context
 func (s *Storage) ResetWithContext(ctx context.Context) error {
 	if s.closed.Load() {

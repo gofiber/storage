@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +14,15 @@ import (
 
 // ErrClosed is returned after Close: a Set landing afterwards would never be reclaimed.
 var ErrClosed = errors.New("memory: storage is closed")
+
+var (
+	// errIncrementExpiration is returned by IncrementWithContext for an expiration that is not positive.
+	errIncrementExpiration = errors.New("memory: increment needs a positive expiration")
+	// errNotCounter is returned by IncrementWithContext for a live value that is not an integer, as Redis does.
+	errNotCounter = errors.New("memory: value is not an integer")
+	// errCounterOverflow is returned by IncrementWithContext when the sum would leave int64, as Redis does.
+	errCounterOverflow = errors.New("memory: increment or decrement would overflow")
+)
 
 // Storage interface that is implemented by storage providers
 type Storage struct {
@@ -125,6 +135,59 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 
 	s.db[keyCopy] = e
 	return nil
+}
+
+// IncrementWithContext atomically adds delta to the counter under key and returns
+// the new count and the time left until it expires (fiber.IncrementStorage). A
+// missing counter starts at delta and expires after exp, which must be positive;
+// a delta below 1 never starts one. An empty key is ignored.
+func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+	if s.closed.Load() {
+		return 0, 0, ErrClosed
+	}
+	if len(key) == 0 {
+		return 0, 0, nil
+	}
+	if exp <= 0 {
+		return 0, 0, errIncrementExpiration
+	}
+
+	s.mux.Lock()
+	defer s.mux.Unlock()
+	if s.closed.Load() {
+		return 0, 0, ErrClosed
+	}
+
+	now := time.Now().UnixNano()
+	// Only a live entry with an expiry is a counter; one without an expiry is replaced, as in Redis.
+	if e, ok := s.db[key]; ok && e.expiry != 0 && !e.expiredAt(now) {
+		count, err := strconv.ParseInt(string(e.data), 10, 64)
+		if err != nil {
+			return 0, 0, errNotCounter
+		}
+		// Checked before adding, so an overflow leaves the count and its deadline as they were.
+		if (delta > 0 && count > math.MaxInt64-delta) || (delta < 0 && count < math.MinInt64-delta) {
+			return 0, 0, errCounterOverflow
+		}
+		count += delta
+		// A string key is stored anew on assignment, so it is cloned as Set clones it.
+		s.db[strings.Clone(key)] = entry{strconv.AppendInt(nil, count, 10), e.expiry}
+		return count, time.Duration(e.expiry - now), nil
+	}
+	if delta < 1 {
+		return 0, 0, nil
+	}
+
+	expiry := now + int64(exp)
+	if int64(exp) > math.MaxInt64-now {
+		expiry = math.MaxInt64
+	}
+	s.db[strings.Clone(key)] = entry{strconv.AppendInt(nil, delta, 10), expiry}
+	// The lifetime of the stored deadline, which a clamp above may have shortened.
+	return delta, time.Duration(expiry - now), nil
 }
 
 // SetWithContext sets value by key, aborting if ctx is already done.
