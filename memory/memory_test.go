@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strconv"
 	"sync"
@@ -435,7 +436,7 @@ func Test_Memory_Close_Races_With_Set(t *testing.T) {
 
 func Test_Storage_Memory_Increment(t *testing.T) {
 	testStore := New()
-	defer testStore.Close()
+	defer func() { require.NoError(t, testStore.Close()) }()
 	ctx := context.Background()
 
 	count, ttl, err := testStore.IncrementWithContext(ctx, "n", -1, time.Minute)
@@ -500,7 +501,7 @@ func Test_Storage_Memory_Increment(t *testing.T) {
 
 func Test_Storage_Memory_Increment_Expires(t *testing.T) {
 	testStore := New()
-	defer testStore.Close()
+	defer func() { require.NoError(t, testStore.Close()) }()
 	ctx := context.Background()
 
 	for range 3 {
@@ -530,7 +531,7 @@ func Test_Storage_Memory_Increment_ContextAndClose(t *testing.T) {
 func Test_Storage_Memory_Increment_Concurrent(t *testing.T) {
 	const workers, perWorker = 32, 50
 	testStore := New()
-	defer testStore.Close()
+	defer func() { require.NoError(t, testStore.Close()) }()
 
 	total := workers * perWorker
 	seen := make([]bool, total+1)
@@ -557,4 +558,236 @@ func Test_Storage_Memory_Increment_Concurrent(t *testing.T) {
 	val, err := testStore.Get("shared")
 	require.NoError(t, err)
 	require.Equal(t, []byte(strconv.Itoa(total)), val)
+}
+
+func Benchmark_Memory_Increment(b *testing.B) {
+	testStore := New()
+	defer func() { require.NoError(b, testStore.Close()) }()
+	ctx := context.Background()
+
+	b.ReportAllocs()
+
+	var err error
+	for b.Loop() {
+		_, _, err = testStore.IncrementWithContext(ctx, "counter", 1, time.Minute)
+	}
+
+	require.NoError(b, err)
+}
+
+// One hot key under contention: every increment serializes on the store's lock.
+func Benchmark_Memory_Increment_Parallel(b *testing.B) {
+	testStore := New()
+	defer func() { require.NoError(b, testStore.Close()) }()
+	ctx := context.Background()
+
+	b.ReportAllocs()
+
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, _, err := testStore.IncrementWithContext(ctx, "counter", 1, time.Minute); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}
+
+// Overflow in either direction is an error that leaves the count and its deadline as they were, as Redis's
+// INCRBY does; sums that land exactly on a bound are fine.
+func Test_Storage_Memory_Increment_Overflow(t *testing.T) {
+	const maxS, minS = "9223372036854775807", "-9223372036854775808"
+	for _, tc := range []struct {
+		err   error
+		name  string
+		start string // a live counter, Set with an expiry
+		delta int64
+		count int64
+	}{
+		{name: "MaxInt64 + 1", start: maxS, delta: 1, err: errCounterOverflow},
+		{name: "MaxInt64 + MaxInt64", start: maxS, delta: math.MaxInt64, err: errCounterOverflow},
+		{name: "1 + MaxInt64", start: "1", delta: math.MaxInt64, err: errCounterOverflow},
+		{name: "MaxInt64-1 + 1 reaches MaxInt64", start: "9223372036854775806", delta: 1, count: math.MaxInt64},
+		{name: "MinInt64 - 1", start: minS, delta: -1, err: errCounterOverflow},
+		{name: "-1 + MinInt64", start: "-1", delta: math.MinInt64, err: errCounterOverflow},
+		{name: "MinInt64+1 - 1 reaches MinInt64", start: "-9223372036854775807", delta: -1, count: math.MinInt64},
+		{name: "0 + MinInt64 reaches MinInt64", start: "0", delta: math.MinInt64, count: math.MinInt64},
+		{name: "MaxInt64 - MaxInt64 is 0", start: maxS, delta: -math.MaxInt64, count: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testStore := New()
+			defer func() { require.NoError(t, testStore.Close()) }()
+			require.NoError(t, testStore.Set("c", []byte(tc.start), time.Minute))
+			before := testStore.Conn()["c"]
+
+			count, ttl, err := testStore.IncrementWithContext(context.Background(), "c", tc.delta, time.Hour)
+			if tc.err != nil {
+				require.ErrorIs(t, err, tc.err)
+				require.Zero(t, count)
+				require.Zero(t, ttl)
+				require.Equal(t, before, testStore.Conn()["c"], "the count and its deadline are unchanged")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.count, count)
+			require.Positive(t, ttl)
+			require.LessOrEqual(t, ttl, time.Minute, "a live counter keeps its deadline")
+			require.Equal(t, before.expiry, testStore.Conn()["c"].expiry)
+		})
+	}
+
+	// A new counter may start at MaxInt64; a delta below 1, MinInt64 included, starts none.
+	testStore := New()
+	defer func() { require.NoError(t, testStore.Close()) }()
+	count, _, err := testStore.IncrementWithContext(context.Background(), "max", math.MaxInt64, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(math.MaxInt64), count)
+	_, _, err = testStore.IncrementWithContext(context.Background(), "max", 1, time.Minute)
+	require.ErrorIs(t, err, errCounterOverflow)
+	count, ttl, err := testStore.IncrementWithContext(context.Background(), "min", math.MinInt64, time.Minute)
+	require.NoError(t, err)
+	require.Zero(t, count)
+	require.Zero(t, ttl)
+}
+
+// A deadline clamped to the largest time reports its real lifetime, not the requested duration.
+func Test_Storage_Memory_Increment_ClampedExpiry(t *testing.T) {
+	testStore := New()
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx := context.Background()
+
+	before := time.Now().UnixNano()
+	count, ttl, err := testStore.IncrementWithContext(ctx, "c", 1, time.Duration(math.MaxInt64))
+	after := time.Now().UnixNano()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+	require.Equal(t, int64(math.MaxInt64), testStore.Conn()["c"].expiry, "the deadline is clamped")
+	require.Less(t, ttl, time.Duration(math.MaxInt64), "not the un-clamped request")
+	require.GreaterOrEqual(t, int64(ttl), int64(math.MaxInt64)-after)
+	require.LessOrEqual(t, int64(ttl), int64(math.MaxInt64)-before)
+
+	_, next, err := testStore.IncrementWithContext(ctx, "c", 1, time.Minute)
+	require.NoError(t, err)
+	require.LessOrEqual(t, next, ttl, "the next increment reports the same deadline")
+
+	_, ttl, err = testStore.IncrementWithContext(ctx, "unclamped", 1, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, time.Hour, ttl, "without a clamp the requested duration is the lifetime")
+}
+
+// Lifetimes below a second are reported exactly, and a counter whose deadline passed starts over.
+func Test_Storage_Memory_Increment_SubSecond(t *testing.T) {
+	testStore := New()
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx := context.Background()
+
+	_, ttl, err := testStore.IncrementWithContext(ctx, "c", 1, 300*time.Millisecond)
+	require.NoError(t, err)
+	require.Equal(t, 300*time.Millisecond, ttl)
+	time.Sleep(100 * time.Millisecond)
+	count, ttl, err := testStore.IncrementWithContext(ctx, "c", 1, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), count)
+	require.Positive(t, ttl)
+	require.Less(t, ttl, 300*time.Millisecond, "the remaining sub-second lifetime, not rounded to a second")
+
+	count, ttl, err = testStore.IncrementWithContext(ctx, "n", 1, time.Nanosecond)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+	require.Equal(t, time.Nanosecond, ttl)
+	time.Sleep(time.Millisecond)
+	count, ttl, err = testStore.IncrementWithContext(ctx, "n", 1, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count, "a 1ns counter has expired and starts over")
+	require.Equal(t, time.Minute, ttl)
+}
+
+func Test_Storage_Memory_Increment_ContextDeadline(t *testing.T) {
+	testStore := New()
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	_, _, err := testStore.IncrementWithContext(ctx, "n", 1, time.Minute)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	keys, err := testStore.Keys()
+	require.NoError(t, err)
+	require.Nil(t, keys, "nothing is stored")
+}
+
+// Increments and credit-backs racing on one counter cancel out exactly.
+func Test_Storage_Memory_Increment_ConcurrentMixed(t *testing.T) {
+	const workers, perWorker = 16, 500
+	testStore := New()
+	defer func() { require.NoError(t, testStore.Close()) }()
+	require.NoError(t, testStore.Set("c", []byte("1000"), time.Minute))
+
+	var wg sync.WaitGroup
+	for i := range 2 * workers {
+		delta := int64(1)
+		if i%2 == 1 {
+			delta = -1
+		}
+		wg.Go(func() {
+			for range perWorker {
+				if _, _, err := testStore.IncrementWithContext(context.Background(), "c", delta, time.Minute); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	val, err := testStore.Get("c")
+	require.NoError(t, err)
+	require.Equal(t, []byte("1000"), val)
+}
+
+// Many keys counted concurrently each end at their own total.
+func Test_Storage_Memory_Increment_ConcurrentKeys(t *testing.T) {
+	const keys, perKey = 64, 100
+	testStore := New()
+	defer func() { require.NoError(t, testStore.Close()) }()
+
+	var wg sync.WaitGroup
+	for k := range keys {
+		key := "k" + strconv.Itoa(k)
+		wg.Go(func() {
+			for range perKey {
+				if _, _, err := testStore.IncrementWithContext(context.Background(), key, 1, time.Minute); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	for k := range keys {
+		val, err := testStore.Get("k" + strconv.Itoa(k))
+		require.NoError(t, err)
+		require.Equal(t, []byte(strconv.Itoa(perKey)), val)
+	}
+}
+
+// Close racing with increments: each increment either counts or reports ErrClosed, and none counts after Close.
+func Test_Storage_Memory_Increment_CloseRace(t *testing.T) {
+	testStore := New()
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			<-start
+			for range 200 {
+				_, _, err := testStore.IncrementWithContext(context.Background(), "c", 1, time.Minute)
+				if err != nil && !errors.Is(err, ErrClosed) {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	close(start)
+	require.NoError(t, testStore.Close())
+	wg.Wait()
+	_, _, err := testStore.IncrementWithContext(context.Background(), "c", 1, time.Minute)
+	require.ErrorIs(t, err, ErrClosed)
 }

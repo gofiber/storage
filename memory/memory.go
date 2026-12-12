@@ -20,6 +20,8 @@ var (
 	errIncrementExpiration = errors.New("memory: increment needs a positive expiration")
 	// errNotCounter is returned by IncrementWithContext for a live value that is not an integer, as Redis does.
 	errNotCounter = errors.New("memory: value is not an integer")
+	// errCounterOverflow is returned by IncrementWithContext when the sum would leave int64, as Redis does.
+	errCounterOverflow = errors.New("memory: increment or decrement would overflow")
 )
 
 // Storage interface that is implemented by storage providers
@@ -166,6 +168,10 @@ func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta in
 		if err != nil {
 			return 0, 0, errNotCounter
 		}
+		// Checked before adding, so an overflow leaves the count and its deadline as they were.
+		if (delta > 0 && count > math.MaxInt64-delta) || (delta < 0 && count < math.MinInt64-delta) {
+			return 0, 0, errCounterOverflow
+		}
 		count += delta
 		// A string key is stored anew on assignment, so it is cloned as Set clones it.
 		s.db[strings.Clone(key)] = entry{strconv.AppendInt(nil, count, 10), e.expiry}
@@ -180,7 +186,8 @@ func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta in
 		expiry = math.MaxInt64
 	}
 	s.db[strings.Clone(key)] = entry{strconv.AppendInt(nil, delta, 10), expiry}
-	return delta, exp, nil
+	// The lifetime of the stored deadline, which a clamp above may have shortened.
+	return delta, time.Duration(expiry - now), nil
 }
 
 // SetWithContext sets value by key, aborting if ctx is already done.
