@@ -432,3 +432,129 @@ func Test_Memory_Close_Races_With_Set(t *testing.T) {
 		require.ErrorIs(t, store.Set("late", []byte("v"), time.Minute), ErrClosed)
 	}
 }
+
+func Test_Storage_Memory_Increment(t *testing.T) {
+	testStore := New()
+	defer testStore.Close()
+	ctx := context.Background()
+
+	count, ttl, err := testStore.IncrementWithContext(ctx, "n", -1, time.Minute)
+	require.NoError(t, err)
+	require.Zero(t, count, "a negative delta starts no counter")
+	require.Zero(t, ttl)
+	keys, err := testStore.Keys()
+	require.NoError(t, err)
+	require.Nil(t, keys)
+
+	count, ttl, err = testStore.IncrementWithContext(ctx, "n", 2, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), count)
+	require.Equal(t, time.Minute, ttl)
+
+	count, ttl, err = testStore.IncrementWithContext(ctx, "n", -1, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count, "a negative delta credits a live counter")
+	require.LessOrEqual(t, ttl, time.Minute, "a live counter keeps its expiry")
+	require.Positive(t, ttl)
+
+	count, _, err = testStore.IncrementWithContext(ctx, "n", -1, time.Hour)
+	require.NoError(t, err)
+	require.Zero(t, count, "a counter credited back to 0 stays live")
+	count, ttl, err = testStore.IncrementWithContext(ctx, "n", 1, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+	require.LessOrEqual(t, ttl, time.Minute, "counting up from 0 does not reset the expiry")
+
+	// A value without an expiry is no counter: a positive delta replaces it, a negative one keeps it.
+	require.NoError(t, testStore.Set("plain", []byte("41"), 0))
+	count, _, err = testStore.IncrementWithContext(ctx, "plain", -1, time.Minute)
+	require.NoError(t, err)
+	require.Zero(t, count)
+	val, err := testStore.Get("plain")
+	require.NoError(t, err)
+	require.Equal(t, []byte("41"), val)
+	count, ttl, err = testStore.IncrementWithContext(ctx, "plain", 1, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+	require.Equal(t, time.Minute, ttl)
+
+	require.NoError(t, testStore.Set("text", []byte("doe"), time.Minute))
+	_, _, err = testStore.IncrementWithContext(ctx, "text", 1, time.Minute)
+	require.ErrorIs(t, err, errNotCounter, "a live value that is no integer is an error, as in Redis")
+
+	const big = int64(1<<53 + 1)
+	count, _, err = testStore.IncrementWithContext(ctx, "big", big, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, big, count, "counts stay exact beyond 2^53")
+
+	count, ttl, err = testStore.IncrementWithContext(ctx, "", 1, time.Minute)
+	require.NoError(t, err, "an empty key is ignored")
+	require.Zero(t, count)
+	require.Zero(t, ttl)
+
+	for _, exp := range []time.Duration{0, -time.Second} {
+		_, _, err = testStore.IncrementWithContext(ctx, "n", 1, exp)
+		require.ErrorIs(t, err, errIncrementExpiration)
+	}
+}
+
+func Test_Storage_Memory_Increment_Expires(t *testing.T) {
+	testStore := New()
+	defer testStore.Close()
+	ctx := context.Background()
+
+	for range 3 {
+		_, _, err := testStore.IncrementWithContext(ctx, "n", 1, 50*time.Millisecond)
+		require.NoError(t, err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	count, ttl, err := testStore.IncrementWithContext(ctx, "n", 1, 50*time.Millisecond)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count, "an expired counter starts over")
+	require.Equal(t, 50*time.Millisecond, ttl)
+}
+
+func Test_Storage_Memory_Increment_ContextAndClose(t *testing.T) {
+	testStore := New()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, err := testStore.IncrementWithContext(ctx, "n", 1, time.Minute)
+	require.ErrorIs(t, err, context.Canceled)
+
+	require.NoError(t, testStore.Close())
+	_, _, err = testStore.IncrementWithContext(context.Background(), "n", 1, time.Minute)
+	require.ErrorIs(t, err, ErrClosed)
+}
+
+// Concurrent increments are never lost: each caller sees a distinct count, and the counter ends at their total.
+func Test_Storage_Memory_Increment_Concurrent(t *testing.T) {
+	const workers, perWorker = 32, 50
+	testStore := New()
+	defer testStore.Close()
+
+	total := workers * perWorker
+	seen := make([]bool, total+1)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for range perWorker {
+				count, _, err := testStore.IncrementWithContext(context.Background(), "shared", 1, time.Minute)
+				if err != nil || count < 1 || count > int64(total) {
+					t.Errorf("increment: count %d, err %v", count, err)
+					return
+				}
+				mu.Lock()
+				if seen[count] {
+					t.Errorf("count %d returned twice", count)
+				}
+				seen[count] = true
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	val, err := testStore.Get("shared")
+	require.NoError(t, err)
+	require.Equal(t, []byte(strconv.Itoa(total)), val)
+}

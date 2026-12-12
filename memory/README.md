@@ -29,6 +29,7 @@ func (s *Storage) Delete(key string) error
 func (s *Storage) DeleteWithContext(ctx context.Context, key string) error
 func (s *Storage) Reset() error
 func (s *Storage) ResetWithContext(ctx context.Context) error
+func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error)
 func (s *Storage) Close() error
 func (s *Storage) Conn() map[string]entry
 func (s *Storage) Keys() ([][]byte, error)
