@@ -140,7 +140,9 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 // IncrementWithContext atomically adds delta to the counter under key and returns
 // the new count and the time left until it expires (fiber.IncrementStorage). A
 // missing counter starts at delta and expires after exp, which must be positive;
-// a delta below 1 never starts one. An empty key is ignored.
+// a delta below 1 never starts one. A credit, a delta below 0, applies only to a
+// counter with at most exp left whose count stays at 0 or above. An empty key is
+// ignored.
 func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
@@ -168,14 +170,20 @@ func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta in
 		if err != nil {
 			return 0, 0, errNotCounter
 		}
+		left := time.Duration(e.expiry - now)
+		// A credit that arrives after its window ended finds the next window's counter, with more time left.
+		// count is checked first, so count+delta cannot overflow.
+		if delta < 0 && (left > exp || count < 0 || count+delta < 0) {
+			return count, left, nil
+		}
 		// Checked before adding, so an overflow leaves the count and its deadline as they were.
-		if (delta > 0 && count > math.MaxInt64-delta) || (delta < 0 && count < math.MinInt64-delta) {
+		if delta > 0 && count > math.MaxInt64-delta {
 			return 0, 0, errCounterOverflow
 		}
 		count += delta
 		// A string key is stored anew on assignment, so it is cloned as Set clones it.
 		s.db[strings.Clone(key)] = entry{strconv.AppendInt(nil, count, 10), e.expiry}
-		return count, time.Duration(e.expiry - now), nil
+		return count, left, nil
 	}
 	if delta < 1 {
 		return 0, 0, nil

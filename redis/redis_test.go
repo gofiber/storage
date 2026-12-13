@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -1070,7 +1071,6 @@ func Test_Redis_Increment_Overflow(t *testing.T) {
 		delta      int64
 	}{
 		{key: "max", start: "9223372036854775807", delta: 1},
-		{key: "min", start: "-9223372036854775808", delta: -1},
 		{key: "maxmax", start: "9223372036854775807", delta: math.MaxInt64},
 	} {
 		require.NoError(t, db.Set(ctx, tc.key, tc.start, time.Minute).Err())
@@ -1086,10 +1086,13 @@ func Test_Redis_Increment_Overflow(t *testing.T) {
 	count, _, err := testStore.IncrementWithContext(ctx, "nearmax", 1, time.Hour)
 	require.NoError(t, err)
 	require.Equal(t, int64(math.MaxInt64), count)
-	require.NoError(t, db.Set(ctx, "nearmin", "-9223372036854775807", time.Minute).Err())
-	count, _, err = testStore.IncrementWithContext(ctx, "nearmin", -1, time.Hour)
-	require.NoError(t, err)
-	require.Equal(t, int64(math.MinInt64), count)
+	// A credit never takes a count below 0, so it leaves a negative one as it is.
+	for _, start := range []string{"-9223372036854775808", "-1"} {
+		require.NoError(t, db.Set(ctx, "neg", start, time.Minute).Err())
+		count, _, err = testStore.IncrementWithContext(ctx, "neg", math.MinInt64, time.Hour)
+		require.NoError(t, err)
+		require.Equal(t, start, strconv.FormatInt(count, 10))
+	}
 
 	count, _, err = testStore.IncrementWithContext(ctx, "new", math.MaxInt64, time.Minute)
 	require.NoError(t, err)
@@ -1210,4 +1213,31 @@ func Benchmark_Redis_Increment(b *testing.B) {
 	}
 
 	require.NoError(b, err)
+}
+
+// A credit takes a hit only from a counter with at most exp left, so one that arrives late misses the next window.
+func Test_Redis_Increment_Credit(t *testing.T) {
+	testStore := newTestStore(t)
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx := context.Background()
+
+	_, ttl, err := testStore.IncrementWithContext(ctx, "c", 1, time.Minute)
+	require.NoError(t, err)
+	count, left, err := testStore.IncrementWithContext(ctx, "c", -1, time.Second)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count, "a counter with more than exp left keeps its count")
+	require.LessOrEqual(t, left, ttl)
+	count, _, err = testStore.IncrementWithContext(ctx, "c", -2, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count, "a credit never takes the count below 0")
+	count, _, err = testStore.IncrementWithContext(ctx, "c", -1, ttl)
+	require.NoError(t, err)
+	require.Zero(t, count, "the ttl the counter reported bounds it")
+
+	const exp = 10*time.Second + 500*time.Microsecond
+	_, _, err = testStore.IncrementWithContext(ctx, "r", 1, exp)
+	require.NoError(t, err)
+	count, _, err = testStore.IncrementWithContext(ctx, "r", -1, exp)
+	require.NoError(t, err)
+	require.Zero(t, count, "a sub-millisecond bound rounds up to the PTTL it is compared with")
 }

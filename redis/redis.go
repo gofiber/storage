@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -212,16 +213,25 @@ var errIncrementExpiration = errors.New("redis: increment needs a positive expir
 
 // incrementScript adds ARGV[1] to the counter under KEYS[1] atomically. It sets
 // the expiry ARGV[2] (ms) only when it creates the counter, creates none for a
-// delta below 1, and replaces a key without an expiry. It returns the count, read
-// back as a string so it stays exact, and the milliseconds left.
+// delta below 1, and replaces a key without an expiry. A credit, a delta below 0,
+// applies only while the counter has at most ARGV[2] left and stays at 0 or
+// above. It returns the count, read back as a string so it stays exact, and the
+// milliseconds left.
 var incrementScript = redis.NewScript(`
 local ttl = redis.call('PTTL', KEYS[1])
+local delta = tonumber(ARGV[1])
 if ttl < 0 then
-  if tonumber(ARGV[1]) < 1 then
+  if delta < 1 then
     return {0, 0}
   end
   if ttl == -1 then
     redis.call('DEL', KEYS[1])
+  end
+elseif delta < 0 then
+  local count = redis.call('GET', KEYS[1])
+  local n = tonumber(count)
+  if ttl > tonumber(ARGV[2]) or (n and n + delta < 0) then
+    return {count, ttl}
   end
 end
 redis.call('INCRBY', KEYS[1], ARGV[1])
@@ -235,7 +245,9 @@ return {redis.call('GET', KEYS[1]), ttl}
 // IncrementWithContext atomically adds delta to the counter under key and returns
 // the new count and the time left until it expires (fiber.IncrementStorage). A
 // missing counter starts at delta and expires after exp, which must be positive;
-// a delta below 1 never starts one. An empty key is ignored.
+// a delta below 1 never starts one. A credit, a delta below 0, applies only to a
+// counter with at most exp left, in whole milliseconds rounded up, whose count
+// stays at 0 or above. An empty key is ignored.
 func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
 	if s.closed.Load() {
 		return 0, 0, ErrClosed
@@ -246,7 +258,13 @@ func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta in
 	if exp <= 0 {
 		return 0, 0, errIncrementExpiration
 	}
-	res, err := incrementScript.Run(ctx, s.db, []string{key}, delta, max(exp.Milliseconds(), 1)).Int64Slice()
+	// Rounded up, so a credit's bound never falls below the PTTL it is compared with, short of the
+	// longest Duration, whose milliseconds would overflow the ttl returned.
+	ms := exp.Milliseconds()
+	if exp%time.Millisecond != 0 && ms < math.MaxInt64/int64(time.Millisecond) {
+		ms++
+	}
+	res, err := incrementScript.Run(ctx, s.db, []string{key}, delta, ms).Int64Slice()
 	if err != nil {
 		return 0, 0, err
 	}

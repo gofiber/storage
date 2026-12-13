@@ -608,10 +608,10 @@ func Test_Storage_Memory_Increment_Overflow(t *testing.T) {
 		{name: "MaxInt64 + MaxInt64", start: maxS, delta: math.MaxInt64, err: errCounterOverflow},
 		{name: "1 + MaxInt64", start: "1", delta: math.MaxInt64, err: errCounterOverflow},
 		{name: "MaxInt64-1 + 1 reaches MaxInt64", start: "9223372036854775806", delta: 1, count: math.MaxInt64},
-		{name: "MinInt64 - 1", start: minS, delta: -1, err: errCounterOverflow},
-		{name: "-1 + MinInt64", start: "-1", delta: math.MinInt64, err: errCounterOverflow},
-		{name: "MinInt64+1 - 1 reaches MinInt64", start: "-9223372036854775807", delta: -1, count: math.MinInt64},
-		{name: "0 + MinInt64 reaches MinInt64", start: "0", delta: math.MinInt64, count: math.MinInt64},
+		{name: "a credit leaves MinInt64 as it is", start: minS, delta: -1, count: math.MinInt64},
+		{name: "a credit leaves -1 as it is", start: "-1", delta: math.MinInt64, count: -1},
+		{name: "a credit leaves MinInt64+1 as it is", start: "-9223372036854775807", delta: -1, count: math.MinInt64 + 1},
+		{name: "a credit never takes 0 below 0", start: "0", delta: math.MinInt64, count: 0},
 		{name: "MaxInt64 - MaxInt64 is 0", start: maxS, delta: -math.MaxInt64, count: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -790,4 +790,24 @@ func Test_Storage_Memory_Increment_CloseRace(t *testing.T) {
 	wg.Wait()
 	_, _, err := testStore.IncrementWithContext(context.Background(), "c", 1, time.Minute)
 	require.ErrorIs(t, err, ErrClosed)
+}
+
+// A credit takes a hit only from a counter with at most exp left, so one that arrives late misses the next window.
+func Test_Storage_Memory_Increment_Credit(t *testing.T) {
+	testStore := New()
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx := context.Background()
+
+	_, ttl, err := testStore.IncrementWithContext(ctx, "c", 1, time.Minute)
+	require.NoError(t, err)
+	count, left, err := testStore.IncrementWithContext(ctx, "c", -1, time.Second)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count, "a counter with more than exp left keeps its count")
+	require.LessOrEqual(t, left, ttl)
+	count, _, err = testStore.IncrementWithContext(ctx, "c", -2, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count, "a credit never takes the count below 0")
+	count, _, err = testStore.IncrementWithContext(ctx, "c", -1, ttl)
+	require.NoError(t, err)
+	require.Zero(t, count, "the ttl the counter reported bounds it")
 }
