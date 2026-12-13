@@ -228,9 +228,10 @@ if ttl < 0 then
     redis.call('DEL', KEYS[1])
   end
 elseif delta < 0 then
+  -- The floor compares decimal text, which stays exact where a Lua number would round.
   local count = redis.call('GET', KEYS[1])
-  local n = tonumber(count)
-  if ttl > tonumber(ARGV[2]) or (n and n + delta < 0) then
+  local n = string.sub(ARGV[1], 2)
+  if ttl > tonumber(ARGV[2]) or string.sub(count, 1, 1) == '-' or #count < #n or (#count == #n and count < n) then
     return {count, ttl}
   end
 end

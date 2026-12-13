@@ -1234,6 +1234,14 @@ func Test_Redis_Increment_Credit(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, count, "the ttl the counter reported bounds it")
 
+	require.NoError(t, testStore.Conn().Set(ctx, "big", "9223372036854775806", time.Minute).Err())
+	count, _, err = testStore.IncrementWithContext(ctx, "big", -math.MaxInt64, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, int64(9223372036854775806), count, "the floor is exact beyond 2^53")
+	count, _, err = testStore.IncrementWithContext(ctx, "big", -9223372036854775806, time.Hour)
+	require.NoError(t, err)
+	require.Zero(t, count)
+
 	const exp = 10*time.Second + 500*time.Microsecond
 	_, _, err = testStore.IncrementWithContext(ctx, "r", 1, exp)
 	require.NoError(t, err)
