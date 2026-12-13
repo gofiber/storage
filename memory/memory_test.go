@@ -719,7 +719,9 @@ func Test_Storage_Memory_Increment_ConcurrentMixed(t *testing.T) {
 	const workers, perWorker = 16, 500
 	testStore := New()
 	defer func() { require.NoError(t, testStore.Close()) }()
-	require.NoError(t, testStore.Set("c", []byte("1000"), time.Minute))
+	// Seeded with every credit, so none meets the floor at 0 whatever order the workers run in.
+	start := []byte(strconv.Itoa(workers * perWorker))
+	require.NoError(t, testStore.Set("c", start, time.Minute))
 
 	var wg sync.WaitGroup
 	for i := range 2 * workers {
@@ -739,7 +741,7 @@ func Test_Storage_Memory_Increment_ConcurrentMixed(t *testing.T) {
 	wg.Wait()
 	val, err := testStore.Get("c")
 	require.NoError(t, err)
-	require.Equal(t, []byte("1000"), val)
+	require.Equal(t, start, val)
 }
 
 // Many keys counted concurrently each end at their own total.
@@ -810,4 +812,12 @@ func Test_Storage_Memory_Increment_Credit(t *testing.T) {
 	count, _, err = testStore.IncrementWithContext(ctx, "c", -1, ttl)
 	require.NoError(t, err)
 	require.Zero(t, count, "the ttl the counter reported bounds it")
+
+	require.NoError(t, testStore.Set("big", []byte("9223372036854775806"), time.Minute))
+	count, _, err = testStore.IncrementWithContext(ctx, "big", -math.MaxInt64, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, int64(9223372036854775806), count, "the floor is exact beyond 2^53")
+	count, _, err = testStore.IncrementWithContext(ctx, "big", -9223372036854775806, time.Hour)
+	require.NoError(t, err)
+	require.Zero(t, count)
 }
