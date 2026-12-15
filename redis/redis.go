@@ -248,7 +248,9 @@ return {redis.call('GET', KEYS[1]), ttl}
 // missing counter starts at delta and expires after exp, which must be positive;
 // a delta below 1 never starts one. A credit, a delta below 0, applies only to a
 // counter with at most exp left, in whole milliseconds rounded up, whose count
-// stays at 0 or above. An empty key is ignored.
+// stays at 0 or above. go-redis retries a command whose reply is lost
+// (MaxRetries, 3 by default), so such a credit can run again and give back more
+// than one hit. An empty key is ignored.
 func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
 	if s.closed.Load() {
 		return 0, 0, ErrClosed

@@ -42,6 +42,8 @@ func (s *Storage) Keys() ([][]byte, error)
 
 **Note:** With a cluster client (`IsClusterMode`, or two or more `Addrs` without `MasterName`), a `Database` other than 0 is selected on every connection, and `New` panics if the servers refuse it, as Redis Cluster does (with `SkipConnectionCheck` the operations return the refusal instead). Earlier versions ignored it and stored the entries in database 0: set `Database` back to 0 to keep reading them.
 
+**Note:** A credit, an `IncrementWithContext` with a `delta` below 0, is not idempotent. go-redis retries a command whose reply is lost (`MaxRetries`, 3 by default), so such a credit can run again and give back more than one hit.
+
 ### Installation
 
 Redis is tested on the 2 last [Go versions](https://golang.org/dl/) with support for modules. So make sure to initialize one first if you didn't do that yet:
