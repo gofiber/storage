@@ -63,6 +63,6 @@ require (
 	github.com/shopspring/decimal v1.6.0 // indirect
 	github.com/testcontainers/testcontainers-go v0.45.0
 	github.com/testcontainers/testcontainers-go/modules/mssql v0.45.0
-	golang.org/x/crypto v0.61.0 // indirect
+	golang.org/x/crypto v0.62.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 )
