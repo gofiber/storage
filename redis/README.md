@@ -32,6 +32,7 @@ func (s *Storage) Delete(key string) error
 func (s *Storage) DeleteWithContext(ctx context.Context, key string) error
 func (s *Storage) Reset() error
 func (s *Storage) ResetWithContext(ctx context.Context) error
+func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error)
 func (s *Storage) Close() error
 func (s *Storage) Conn() redis.UniversalClient
 func (s *Storage) Keys() ([][]byte, error)
@@ -40,6 +41,8 @@ func (s *Storage) Keys() ([][]byte, error)
 **Note:** An expiration at or below zero means no expiration, and clears any expiration the key already had. In particular a negative one is not passed through to go-redis, which would read it as its `KeepTTL` sentinel.
 
 **Note:** With a cluster client (`IsClusterMode`, or two or more `Addrs` without `MasterName`), a `Database` other than 0 is selected on every connection, and `New` panics if the servers refuse it, as Redis Cluster does (with `SkipConnectionCheck` the operations return the refusal instead). Earlier versions ignored it and stored the entries in database 0: set `Database` back to 0 to keep reading them.
+
+**Note:** A credit, an `IncrementWithContext` with a `delta` below 0, is not idempotent. go-redis retries a command whose reply is lost (`MaxRetries`, 3 by default), so such a credit can run again and give back more than one hit.
 
 ### Installation
 
