@@ -302,7 +302,12 @@ func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta in
 	if len(res) != 2 {
 		return 0, 0, fmt.Errorf("rueidis: unexpected increment reply %v", res)
 	}
-	return res[0], time.Duration(res[1]) * time.Millisecond, nil
+	// A counter given its expiry outside this driver can outlive the longest Duration: report that one.
+	ttl := time.Duration(math.MaxInt64)
+	if res[1] <= math.MaxInt64/int64(time.Millisecond) {
+		ttl = time.Duration(res[1]) * time.Millisecond
+	}
+	return res[0], ttl, nil
 }
 
 // ResetWithContext resets all keys with context

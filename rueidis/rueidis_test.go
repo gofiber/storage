@@ -1275,6 +1275,29 @@ func Test_Rueidis_Increment_ScriptFlush(t *testing.T) {
 	}
 }
 
+// A counter given its expiry outside this driver, beyond the longest Duration, reports the longest Duration
+// rather than a negative one, and keeps its expiry.
+func Test_Rueidis_Increment_FarExpiry(t *testing.T) {
+	testStore := newTestStore(t)
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx := context.Background()
+	db := testStore.Conn()
+	const farMs = math.MaxInt64/int64(time.Millisecond) + 1000
+	require.NoError(t, db.Do(ctx, db.B().Set().Key("far").Value("5").PxMilliseconds(farMs).Build()).Error())
+
+	count, ttl, err := testStore.IncrementWithContext(ctx, "far", 1, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(6), count)
+	require.Equal(t, time.Duration(math.MaxInt64), ttl)
+	count, ttl, err = testStore.IncrementWithContext(ctx, "far", -1, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(6), count, "the counter has more than exp left")
+	require.Equal(t, time.Duration(math.MaxInt64), ttl)
+	pttl, err := db.Do(ctx, db.B().Pttl().Key("far").Build()).AsInt64()
+	require.NoError(t, err)
+	require.Greater(t, pttl, math.MaxInt64/int64(time.Millisecond), "the stored expiry is unchanged")
+}
+
 // The script needs EVAL, PTTL, GET, SET and INCRBY only: a user denied PEXPIRE, EVALSHA and SCRIPT counts,
 // and a user denied SET leaves no counter behind.
 func Test_Rueidis_Increment_ACL(t *testing.T) {
