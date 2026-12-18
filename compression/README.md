@@ -56,8 +56,9 @@ as its raw bytes, so it would serve a cached page as garbage. Turn compression o
 1. Deploy every instance with `DecodeOnly: true`.
 2. Once all of them run it, deploy with compression on.
 
-To remove the wrapper, deploy every instance with `DecodeOnly: true`, wait until the compressed values have expired or
-been rewritten, then remove it.
+To remove the wrapper, deploy every instance with `DecodeOnly: true`. Then wait until every compressed value has
+expired, been rewritten or been deleted, and only then remove the wrapper. A key stored without an expiration never
+expires, so rewrite or delete it.
 
 **Note:** Anything that reads the keys directly sees compressed bytes: the wrapped storage's `Conn()` and `Keys()`,
 `redis-cli`, Lua scripts and other services. Server-side commands such as `GETRANGE` or `APPEND` do not work on
