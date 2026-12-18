@@ -1080,7 +1080,8 @@ func Test_Valkey_Increment_FIPS140Only(t *testing.T) {
 
 // lostReplyProxy forwards a client's connections to the server at addr. Once armed, it closes the
 // connection that carries the next script call instead of passing on that call's reply, so the server
-// has run the script and the client never hears back.
+// has run the script and the client never hears back. It follows RESP frames and matches replies to
+// requests in order, so neither split nor coalesced reads can make it miss the call or its reply.
 type lostReplyProxy struct {
 	ln      net.Listener
 	addr    string
@@ -1110,6 +1111,9 @@ func newLostReplyProxy(t *testing.T, addr string) *lostReplyProxy {
 	return p
 }
 
+// proxyReadSize is how much the proxy reads at a time.
+var proxyReadSize = 64 << 10
+
 func (p *lostReplyProxy) serve(client net.Conn) {
 	defer client.Close() //nolint:errcheck // closing a proxied connection
 	server, err := net.Dial("tcp", p.addr)
@@ -1118,20 +1122,28 @@ func (p *lostReplyProxy) serve(client net.Conn) {
 	}
 	defer server.Close() //nolint:errcheck // closing a proxied connection
 
-	var scripted atomic.Bool
+	// One entry per request, in order: whether it is a script call sent while armed.
+	var mu sync.Mutex
+	var pending []bool
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		defer server.Close() //nolint:errcheck // ends the reply loop below
-		buf := make([]byte, 64<<10)
+		var buf []byte
+		chunk := make([]byte, proxyReadSize)
 		for {
-			n, err := client.Read(buf)
+			n, err := client.Read(chunk)
+			buf = append(buf, chunk[:n]...)
+			// Recorded before the request's last bytes reach the server, so its reply cannot come first.
+			for end, ok := respFrameEnd(buf, 0); ok; end, ok = respFrameEnd(buf, 0) {
+				name := respCommandName(buf[:end])
+				mu.Lock()
+				pending = append(pending, p.armed.Load() && (name == "EVAL" || name == "EVALSHA"))
+				mu.Unlock()
+				buf = buf[end:]
+			}
 			if n > 0 {
-				// Marked before the command reaches the server, so its reply cannot come first.
-				if p.armed.Load() && bytes.Contains(buf[:n], []byte("EVAL")) {
-					scripted.Store(true)
-				}
-				if _, err := server.Write(buf[:n]); err != nil {
+				if _, err := server.Write(chunk[:n]); err != nil {
 					return
 				}
 			}
@@ -1141,25 +1153,91 @@ func (p *lostReplyProxy) serve(client net.Conn) {
 		}
 	}()
 
-	buf := make([]byte, 64<<10)
+	var buf []byte
+	chunk := make([]byte, proxyReadSize)
+replies:
 	for {
-		n, err := server.Read(buf)
-		if n > 0 {
-			// A script's reply is an array; another reply, such as a PING's, passes.
-			if scripted.Load() && buf[0] == '*' && p.armed.CompareAndSwap(true, false) {
-				p.dropped.Store(true)
-				break
+		n, err := server.Read(chunk)
+		buf = append(buf, chunk[:n]...)
+		for end, ok := respFrameEnd(buf, 0); ok; end, ok = respFrameEnd(buf, 0) {
+			if buf[0] != '>' { // a push frame answers no request
+				mu.Lock()
+				script := len(pending) > 0 && pending[0]
+				if len(pending) > 0 {
+					pending = pending[1:]
+				}
+				mu.Unlock()
+				if script && p.armed.CompareAndSwap(true, false) {
+					p.dropped.Store(true)
+					client.Close() //nolint:errcheck,gosec // ends the request loop above
+					<-done
+					return
+				}
 			}
-			if _, err := client.Write(buf[:n]); err != nil {
-				break
+			if _, err := client.Write(buf[:end]); err != nil {
+				break replies
 			}
+			buf = buf[end:]
 		}
 		if err != nil {
 			break
 		}
 	}
-	client.Close() //nolint:errcheck,gosec // ends the command loop above
+	client.Close() //nolint:errcheck,gosec // ends the request loop above
 	<-done
+}
+
+// respFrameEnd returns where the RESP2 or RESP3 frame that starts at b[i] ends, and false while b holds
+// only part of it. An attribute and the reply it annotates count as one frame.
+func respFrameEnd(b []byte, i int) (int, bool) {
+	if i >= len(b) {
+		return 0, false
+	}
+	line := bytes.Index(b[i:], []byte("\r\n"))
+	if line < 0 {
+		return 0, false
+	}
+	next := i + line + 2
+	switch b[i] {
+	case '$', '!', '=': // blob string, blob error, verbatim string: a length, then that many bytes
+		n, err := strconv.Atoi(string(b[i+1 : i+line]))
+		if err != nil || n < 0 { // a RESP2 null has no body
+			return next, err == nil
+		}
+		if len(b) < next+n+2 {
+			return 0, false
+		}
+		return next + n + 2, true
+	case '*', '~', '>', '%', '|': // array, set, push, map, attribute: a count, then that many frames
+		n, err := strconv.Atoi(string(b[i+1 : i+line]))
+		if err != nil {
+			return 0, false
+		}
+		if b[i] == '%' || b[i] == '|' {
+			n *= 2
+		}
+		for range max(n, 0) {
+			var ok bool
+			if next, ok = respFrameEnd(b, next); !ok {
+				return 0, false
+			}
+		}
+		if b[i] == '|' {
+			return respFrameEnd(b, next)
+		}
+		return next, true
+	default: // simple string, error, integer, null, boolean, double, big number: one line
+		return next, true
+	}
+}
+
+// respCommandName returns the upper-cased name of a request frame, such as "EVALSHA".
+func respCommandName(frame []byte) string {
+	parts := bytes.SplitN(frame, []byte("\r\n"), 4)
+	if frame[0] != '*' || len(parts) < 3 {
+		return ""
+	}
+	return strings.ToUpper(string(parts[2]))
 }
 
 // A reply lost after the server ran the script is the caller's error, and the script ran once: the client
