@@ -1,0 +1,51 @@
+on:
+  schedule:
+    # daily full sweep; the push trigger only covers the changed module
+    - cron: '0 10 * * *'
+  push:
+    branches:
+      - master
+      - main
+    paths:
+      - 'compression/**'
+      - '.github/workflows/test-compression.yml'
+  pull_request:
+    paths:
+      - 'compression/**'
+      - '.github/workflows/test-compression.yml'
+  workflow_dispatch:
+name: "Tests Compression"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  Tests:
+    strategy:
+      matrix:
+        go-version:
+          - 1.25.x
+          - 1.26.x
+          - 1.27.x
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 30
+    steps:
+      - name: Fetch Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '${{ matrix.go-version }}'
+          check-latest: true
+          cache-dependency-path: compression/go.sum
+      - name: Test Compression
+        uses: gofiber/.github/.github/actions/gotestsum@main
+        with:
+          working-directory: ./compression
+          packages: ./...
+          rerun-fails: '2'
+          args: -race -count=1

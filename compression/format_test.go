@@ -1,0 +1,230 @@
+package compression
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"runtime"
+	"slices"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func Test_ConfigDefault(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, ConfigDefault, configDefault())
+	require.Equal(t, Config{Algorithm: Zstd, Level: LevelDefault, MinSize: 1024}, configDefault(Config{}))
+	require.Equal(t, 1024, configDefault(Config{MinSize: -5}).MinSize)
+	require.Equal(t, Config{Algorithm: Zstd, Level: LevelBest, MinSize: 1, DecodeOnly: true},
+		configDefault(Config{Level: LevelBest, MinSize: 1, DecodeOnly: true}))
+}
+
+func Test_NewCodec_RejectsUnknownSettings(t *testing.T) {
+	t.Parallel()
+	_, err := newCodec(Config{Algorithm: 9, MinSize: 1024})
+	require.EqualError(t, err, "compression: unknown algorithm 9")
+	_, err = newCodec(Config{Algorithm: Zstd, Level: 7, MinSize: 1024})
+	require.EqualError(t, err, "compression: unknown level 7")
+	_, err = newCodec(Config{Algorithm: Zstd, Level: -1, MinSize: 1024})
+	require.EqualError(t, err, "compression: unknown level -1")
+}
+
+func Test_Encode_StoresSmallValuesAsIs(t *testing.T) {
+	t.Parallel()
+	val := textValue(1023)
+	require.Equal(t, val, mustCodec(t, Config{}).encode(val))
+}
+
+func Test_Encode_DecodeOnlyStoresAsIs(t *testing.T) {
+	t.Parallel()
+	val := textValue(16 << 10)
+	require.Equal(t, val, mustCodec(t, Config{MinSize: 1, DecodeOnly: true}).encode(val))
+}
+
+func Test_Encode_StoresIncompressibleAsIs(t *testing.T) {
+	t.Parallel()
+	c := mustCodec(t, Config{MinSize: 1})
+	for _, val := range [][]byte{randomValue(4096), gzipped(textValue(16 << 10))} {
+		require.Equal(t, val, c.encode(val))
+	}
+}
+
+func Test_Encode_StoresValuesOverMaxSizeAsIs(t *testing.T) {
+	t.Parallel()
+	c := mustCodec(t, Config{MinSize: 1})
+	c.maxSize = 2048
+	val := textValue(4096)
+	require.Equal(t, val, c.encode(val))
+	require.Equal(t, byte(Zstd), c.encode(textValue(2048))[len(magic)], "a value of exactly maxSize is compressed")
+}
+
+func Test_Encode_StoresAsIsWhenCompressionFails(t *testing.T) {
+	t.Parallel()
+	c := mustCodec(t, Config{MinSize: 1})
+	c.compress = func(_, _ []byte) ([]byte, error) { return nil, errors.New("boom") }
+	val := textValue(4096)
+	require.Equal(t, val, c.encode(val))
+}
+
+func Test_Encode_CompressesWithHeader(t *testing.T) {
+	t.Parallel()
+	val := textValue(16 << 10)
+	stored := mustCodec(t, Config{}).encode(val)
+	require.Less(t, len(stored), len(val))
+	require.Equal(t, []byte("\xc1GFZ\x01"), stored[:5])
+	size, n := binary.Uvarint(stored[5:])
+	require.Positive(t, n)
+	require.Equal(t, uint64(len(val)), size)
+}
+
+func Test_Encode_EscapesValuesThatStartWithMagic(t *testing.T) {
+	t.Parallel()
+	c := mustCodec(t, Config{})
+	for _, val := range [][]byte{
+		[]byte("\xc1GFZ"), []byte("\xc1GFZ\x00"), []byte("\xc1GFZ\x01short"),
+		append([]byte("\xc1GFZ"), randomValue(4096)...),
+	} {
+		stored := c.encode(val)
+		require.Equal(t, append([]byte("\xc1GFZ\x00"), val...), stored)
+		got, err := decode(stored, maxValueSize)
+		require.NoError(t, err)
+		require.Equal(t, val, got)
+	}
+	val := append([]byte("\xc1GFZ"), textValue(16<<10)...) // compressible: compressed like any other value
+	stored := c.encode(val)
+	require.Equal(t, byte(Zstd), stored[4])
+	got, err := decode(stored, maxValueSize)
+	require.NoError(t, err)
+	require.Equal(t, val, got)
+}
+
+func Test_Decode_ReturnsRawValuesUnchanged(t *testing.T) {
+	t.Parallel()
+	for _, raw := range [][]byte{
+		[]byte("12345"), []byte(`{"a":1}`), stampedValue(2048), gzipped(textValue(4096)),
+		randomValue(64), {}, []byte("\xc1GF"),
+	} {
+		got, err := decode(raw, maxValueSize)
+		require.NoError(t, err)
+		require.Equal(t, raw, got)
+	}
+}
+
+func Test_Decode_RejectsCorruptValues(t *testing.T) {
+	t.Parallel()
+	cases := map[string][]byte{
+		"magic only":        []byte("\xc1GFZ"),
+		"unknown algorithm": []byte("\xc1GFZ\x09\x05abcde"),
+		"no length":         []byte("\xc1GFZ\x01"),
+		"bad length":        append([]byte("\xc1GFZ\x01"), bytes.Repeat([]byte{0xff}, 11)...),
+		"over the cap":      append(binary.AppendUvarint([]byte("\xc1GFZ\x01"), maxValueSize+1), make([]byte, 1<<16)...),
+	}
+	for _, a := range allAlgorithms {
+		valid := mustCodec(t, Config{Algorithm: a, MinSize: 1}).encode(textValue(4096))
+		header := []byte(magic + string(byte(a)))
+		cases[a.String()+" garbage payload"] = append(binary.AppendUvarint(header, 100), "this is not a valid payload"...)
+		cases[a.String()+" length too large"] = withLength(valid, 4097)
+		cases[a.String()+" length too small"] = withLength(valid, 4095)
+		cases[a.String()+" truncated"] = valid[:len(valid)-3]
+		cases[a.String()+" trailing data"] = append(slices.Clone(valid), "junk"...)
+	}
+	for name, stored := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got, err := decode(stored, maxValueSize)
+			require.ErrorIs(t, err, ErrCorrupt)
+			require.Nil(t, got)
+		})
+	}
+}
+
+// Not parallel: it measures the bytes the process allocates while decode runs.
+func Test_Decode_RefusesLengthsThePayloadCannotReach(t *testing.T) {
+	for _, a := range allAlgorithms {
+		stored := append(binary.AppendUvarint([]byte(magic+string(byte(a))), maxValueSize), "tiny"...)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		got, err := decode(stored, maxValueSize)
+		runtime.ReadMemStats(&after)
+		require.ErrorIs(t, err, ErrCorrupt)
+		require.Nil(t, got)
+		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20), a.String())
+	}
+}
+
+func Test_MaxRatio_HoldsForTheEncoders(t *testing.T) {
+	t.Parallel()
+	zeros := make([]byte, 4<<20) // the most compressible input there is
+	for _, a := range allAlgorithms {
+		im, ok := implFor(a)
+		require.True(t, ok)
+		for _, l := range allLevels {
+			stored := mustCodec(t, Config{Algorithm: a, Level: l, MinSize: 1}).encode(zeros)
+			require.LessOrEqual(t, uint64(len(zeros)), im.maxRatio*uint64(len(payloadOf(stored))), "%s %d", a, l)
+			got, err := decode(stored, maxValueSize)
+			require.NoError(t, err)
+			require.Equal(t, zeros, got)
+		}
+	}
+}
+
+func Test_RoundTrip(t *testing.T) {
+	t.Parallel()
+	for _, a := range allAlgorithms {
+		for _, l := range allLevels {
+			c := mustCodec(t, Config{Algorithm: a, Level: l})
+			for _, size := range []int{1, 1023, 1024, 64 << 10, 1 << 20} {
+				for kind, val := range map[string][]byte{"text": textValue(size), "random": randomValue(size), "stamped": stampedValue(size)} {
+					stored := c.encode(val)
+					got, err := decode(stored, maxValueSize)
+					require.NoError(t, err, "%s %d %s %d", a, l, kind, size)
+					require.Equal(t, val, got)
+					if kind == "text" && size >= 1024 {
+						require.Equal(t, byte(a), stored[4])
+						require.Less(t, len(stored), len(val))
+					}
+				}
+			}
+		}
+	}
+}
+
+func FuzzDecode(f *testing.F) {
+	for _, a := range allAlgorithms {
+		f.Add(mustCodec(f, Config{Algorithm: a, MinSize: 1}).encode(textValue(2048)))
+	}
+	f.Add([]byte("\xc1GFZ\x00x"))
+	f.Add([]byte("plain"))
+	f.Fuzz(func(t *testing.T, stored []byte) {
+		// The small cap keeps any input from allocating more than 1 MiB for the value.
+		got, err := decode(stored, 1<<20)
+		if err != nil {
+			require.ErrorIs(t, err, ErrCorrupt)
+			require.Nil(t, got)
+			return
+		}
+		if !bytes.HasPrefix(stored, []byte(magic)) {
+			require.Equal(t, stored, got)
+		}
+	})
+}
+
+func FuzzRoundTrip(f *testing.F) {
+	f.Add([]byte("hello, hello, hello, hello"), uint8(0), uint8(0))
+	f.Add(textValue(4096), uint8(1), uint8(3))
+	f.Add([]byte("\xc1GFZ\x01"), uint8(2), uint8(1))
+	f.Fuzz(func(t *testing.T, val []byte, algorithm, level uint8) {
+		if len(val) == 0 {
+			return
+		}
+		c := mustCodec(t, Config{
+			Algorithm: allAlgorithms[int(algorithm)%len(allAlgorithms)],
+			Level:     allLevels[int(level)%len(allLevels)],
+			MinSize:   1,
+		})
+		got, err := decode(c.encode(val), maxValueSize)
+		require.NoError(t, err)
+		require.Equal(t, val, got)
+	})
+}

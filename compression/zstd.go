@@ -1,0 +1,75 @@
+package compression
+
+import (
+	"fmt"
+	"runtime"
+	"sync"
+
+	"github.com/klauspost/compress/zstd"
+)
+
+// zstdEncoders builds one encoder per level on first use. EncodeAll is safe for concurrent use and starts no
+// goroutines, so each encoder is shared by every wrapper and never closed.
+var zstdEncoders = [...]func() (*zstd.Encoder, error){
+	LevelDefault: newZstdEncoder(LevelDefault, zstd.SpeedDefault),
+	LevelFastest: newZstdEncoder(LevelFastest, zstd.SpeedFastest),
+	LevelBetter:  newZstdEncoder(LevelBetter, zstd.SpeedBetterCompression),
+	LevelBest:    newZstdEncoder(LevelBest, zstd.SpeedBestCompression),
+}
+
+func newZstdEncoder(l Level, level zstd.EncoderLevel) func() (*zstd.Encoder, error) {
+	return sync.OnceValues(func() (*zstd.Encoder, error) {
+		return zstd.NewWriter(nil,
+			zstd.WithEncoderLevel(level),
+			zstd.WithEncoderConcurrency(zstdEncoderConcurrency(l, runtime.GOMAXPROCS(0))),
+		)
+	})
+}
+
+// zstdHeavyEncoders is the most encoders LevelBetter and LevelBest keep. Each holds about 20 MB and 50 MB of match
+// tables, and the library keeps one per CPU by default: 0.6 and 1.6 GB on a 32-core server.
+const zstdHeavyEncoders = 4
+
+// zstdEncoderConcurrency returns how many encoders level l keeps, and so how many values it compresses at once,
+// given procs CPUs.
+func zstdEncoderConcurrency(l Level, procs int) int {
+	if l == LevelBetter || l == LevelBest {
+		return min(procs, zstdHeavyEncoders)
+	}
+	return procs
+}
+
+// zstdDecoder is shared like the encoders. It runs up to GOMAXPROCS decodes at once, where the library's default is
+// at most 4, and DecodeAll stops at the capacity it is given, which zstdDecompress sets to the header's length.
+var zstdDecoder = sync.OnceValues(func() (*zstd.Decoder, error) {
+	return zstd.NewReader(nil,
+		zstd.WithDecoderConcurrency(0),
+		zstd.WithDecoderMaxMemory(maxValueSize),
+		zstd.WithDecodeAllCapLimit(true),
+	)
+})
+
+func zstdCompressor(l Level) (compressFunc, error) {
+	enc, err := zstdEncoders[l]()
+	if err != nil {
+		return nil, err
+	}
+	return func(dst, src []byte) ([]byte, error) {
+		return enc.EncodeAll(src, dst), nil
+	}, nil
+}
+
+func zstdDecompress(src []byte, size int) ([]byte, error) {
+	dec, err := zstdDecoder()
+	if err != nil {
+		return nil, err
+	}
+	out, err := dec.DecodeAll(src, make([]byte, 0, size))
+	if err != nil {
+		return nil, err
+	}
+	if len(out) != size {
+		return nil, fmt.Errorf("decoded %d bytes, the header says %d", len(out), size)
+	}
+	return out, nil
+}
