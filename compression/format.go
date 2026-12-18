@@ -67,7 +67,10 @@ func (c codec) encode(val []byte) []byte {
 	if err != nil || len(out) >= len(val) {
 		return raw(val)
 	}
-	return out
+	// Copied to its own size: out has room for the original, which a store that keeps the slice would hold on to.
+	exact := make([]byte, len(out))
+	copy(exact, out)
+	return exact
 }
 
 // raw returns val as it is stored uncompressed: unchanged, unless it begins with magic and so would be misread.

@@ -69,6 +69,15 @@ func Test_Encode_StoresAsIsWhenCompressionFails(t *testing.T) {
 	require.Equal(t, val, c.encode(val))
 }
 
+func Test_Encode_ReturnsExactlySizedValues(t *testing.T) {
+	t.Parallel()
+	// A store that keeps the slice it is given must not hold a buffer the size of the original behind a smaller value.
+	for _, a := range allAlgorithms {
+		stored := mustCodec(t, Config{Algorithm: a}).encode(textValue(16 << 10))
+		require.Equal(t, len(stored), cap(stored), a.String())
+	}
+}
+
 func Test_Encode_CompressesWithHeader(t *testing.T) {
 	t.Parallel()
 	val := textValue(16 << 10)

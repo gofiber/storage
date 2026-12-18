@@ -1,6 +1,7 @@
 package compression
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
@@ -59,7 +60,25 @@ func zstdCompressor(l Level) (compressFunc, error) {
 	}, nil
 }
 
+// zstdMaxUnsized is the largest length a header may claim for a frame that does not state its own size. The encoder
+// states it for every value of 256 bytes and more, and decoding allocates the claimed length up front.
+const zstdMaxUnsized = 64 << 10
+
 func zstdDecompress(src []byte, size int) ([]byte, error) {
+	// The frame header is checked before anything is allocated, so a claim the frame contradicts costs nothing. A
+	// frame that states its size must agree with the header, which also rules out a second frame after it.
+	var h zstd.Header
+	if err := h.Decode(src); err != nil {
+		return nil, err
+	}
+	switch {
+	case h.Skippable:
+		return nil, errors.New("a skippable frame")
+	case h.HasFCS && h.FrameContentSize != uint64(size):
+		return nil, fmt.Errorf("the frame holds %d bytes, the header says %d", h.FrameContentSize, size)
+	case !h.HasFCS && size > zstdMaxUnsized:
+		return nil, fmt.Errorf("the header claims %d bytes for a frame that does not state its size", size)
+	}
 	dec, err := zstdDecoder()
 	if err != nil {
 		return nil, err
