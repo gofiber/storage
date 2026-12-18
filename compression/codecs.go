@@ -23,6 +23,12 @@ type impl struct {
 var impls = [...]impl{
 	// A 4-byte RLE block decodes to 128 KiB.
 	Zstd: {newCompressor: zstdCompressor, decompress: zstdDecompress, maxRatio: 32768},
+	// Deflate's limit.
+	Zlib: {newCompressor: zlibCompressor, decompress: zlibDecompress, maxRatio: 1032},
+	// Each extra byte of a match's length adds at most 255 to it.
+	LZ4: {newCompressor: lz4Compressor, decompress: lz4Decompress, maxRatio: 255},
+	// A 3-byte copy writes at most 64 bytes.
+	Snappy: {newCompressor: snappyCompressor, decompress: snappyDecompress, maxRatio: 22},
 }
 
 // implFor returns the implementation of a, and false when there is none.

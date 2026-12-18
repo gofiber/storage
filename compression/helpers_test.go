@@ -13,7 +13,7 @@ import (
 )
 
 // allAlgorithms lists the algorithms the tests run against.
-var allAlgorithms = []Algorithm{Zstd}
+var allAlgorithms = []Algorithm{Zstd, Zlib, LZ4, Snappy}
 
 // allLevels lists every level, the default included.
 var allLevels = []Level{LevelFastest, LevelDefault, LevelBetter, LevelBest}

@@ -2,8 +2,10 @@ package compression
 
 import (
 	"bytes"
+	"compress/zlib"
 	"encoding/binary"
 	"errors"
+	"io"
 	"runtime"
 	"slices"
 	"testing"
@@ -227,4 +229,25 @@ func FuzzRoundTrip(f *testing.F) {
 		require.NoError(t, err)
 		require.Equal(t, val, got)
 	})
+}
+
+func Test_Levels_TradeSpeedForSize(t *testing.T) {
+	t.Parallel()
+	val := textValue(64 << 10)
+	for _, a := range allAlgorithms {
+		fastest := mustCodec(t, Config{Algorithm: a, Level: LevelFastest}).encode(val)
+		best := mustCodec(t, Config{Algorithm: a, Level: LevelBest}).encode(val)
+		require.Less(t, len(best), len(fastest), a.String())
+	}
+}
+
+func Test_Zlib_PayloadIsAStandardStream(t *testing.T) {
+	t.Parallel()
+	val := textValue(16 << 10)
+	// compress/zlib from the standard library, not the package the codec uses.
+	r, err := zlib.NewReader(bytes.NewReader(payloadOf(mustCodec(t, Config{Algorithm: Zlib}).encode(val))))
+	require.NoError(t, err)
+	got, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Equal(t, val, got)
 }
