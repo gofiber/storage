@@ -1009,6 +1009,42 @@ func Test_Valkey_Increment_ScriptFlush(t *testing.T) {
 	}
 }
 
+// The script needs EVAL, PTTL, GET, SET and INCRBY only: a user denied PEXPIRE, EVALSHA and SCRIPT counts,
+// and a user denied SET leaves no counter behind.
+func Test_Valkey_Increment_ACL(t *testing.T) {
+	img := valkeyImage
+	if imgFromEnv := os.Getenv(valkeyImageEnvVar); imgFromEnv != "" {
+		img = imgFromEnv
+	}
+	ctr := testredis.Start(t, img, testredis.WithHostPort())
+	addr := net.JoinHostPort(ctr.Host, strconv.Itoa(ctr.Port))
+	admin := New(Config{InitAddress: []string{addr}})
+	defer func() { require.NoError(t, admin.Close()) }()
+	ctx := context.Background()
+	db := admin.Conn()
+	user := func(name string, rules ...string) *Storage {
+		args := append([]string{"SETUSER", name, "on", ">pw", "~*", "+@all"}, rules...)
+		require.NoError(t, db.Do(ctx, db.B().Arbitrary("ACL").Args(args...).Build()).Error())
+		store := New(Config{InitAddress: []string{addr}, Username: name, Password: "pw"})
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		return store
+	}
+
+	store := user("counter", "-pexpire", "-evalsha", "-script")
+	count, ttl, err := store.IncrementWithContext(ctx, "n", 1, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+	require.Equal(t, time.Minute, ttl)
+	require.Positive(t, rawPTTL(t, db, "n"), "the counter has its expiry")
+	count, _, err = store.IncrementWithContext(ctx, "n", -1, time.Minute)
+	require.NoError(t, err)
+	require.Zero(t, count)
+
+	_, _, err = user("noset", "-set").IncrementWithContext(ctx, "m", 1, time.Minute)
+	require.ErrorContains(t, err, "no permissions")
+	require.Zero(t, rawExists(t, db, "m"), "a refused SET leaves no counter")
+}
+
 // The package loads and counts under GODEBUG=fips140=only, where client-side SHA-1 panics: this runs
 // Test_Valkey_Increment again in a child process in that mode.
 func Test_Valkey_Increment_FIPS140Only(t *testing.T) {

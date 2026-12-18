@@ -229,12 +229,13 @@ func (s *Storage) Delete(key string) error {
 // errIncrementExpiration is returned by IncrementWithContext for an expiration that is not positive.
 var errIncrementExpiration = errors.New("valkey: increment needs a positive expiration")
 
-// incrementLua adds ARGV[1] to the counter under KEYS[1] atomically. It sets the
-// expiry ARGV[2] (ms) only when it creates the counter, creates none for a delta
-// below 1, and replaces a key without an expiry. A credit, a delta below 0,
-// applies only while the counter has at most ARGV[2] left and stays at 0 or
-// above. It returns the count, read back as a string so it stays exact, and the
-// milliseconds left. It is the script of the redis driver.
+// incrementLua adds ARGV[1] to the counter under KEYS[1] atomically. It creates a
+// counter, or replaces a key without an expiry, with one SET that also sets the
+// expiry ARGV[2] (ms), so a counter never exists without one; it creates none for
+// a delta below 1. A credit, a delta below 0, applies only while the counter has
+// at most ARGV[2] left and stays at 0 or above. It returns the count, read back as
+// a string so it stays exact, and the milliseconds left. Apart from that SET, it
+// is the script of the redis driver.
 const incrementLua = `
 local ttl = redis.call('PTTL', KEYS[1])
 local delta = tonumber(ARGV[1])
@@ -242,10 +243,10 @@ if ttl < 0 then
   if delta < 1 then
     return {0, 0}
   end
-  if ttl == -1 then
-    redis.call('DEL', KEYS[1])
-  end
-elseif delta < 0 then
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+  return {ARGV[1], tonumber(ARGV[2])}
+end
+if delta < 0 then
   -- The floor compares decimal text, which stays exact where a Lua number would round.
   local count = redis.call('GET', KEYS[1])
   local n = string.sub(ARGV[1], 2)
@@ -254,10 +255,6 @@ elseif delta < 0 then
   end
 end
 redis.call('INCRBY', KEYS[1], ARGV[1])
-if ttl < 0 then
-  ttl = tonumber(ARGV[2])
-  redis.call('PEXPIRE', KEYS[1], ARGV[2])
-end
 return {redis.call('GET', KEYS[1]), ttl}
 `
 
