@@ -1,12 +1,18 @@
 package rueidis
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha1"
 	"crypto/tls"
+	"encoding/hex"
 	"math"
+	"net"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -943,5 +949,461 @@ func Test_Rueidis_Commands_Copy_Key(t *testing.T) {
 			require.Equal(t, "victim", cmd[1], "CacheTTL %v: %v", ttl, cmd)
 		}
 		require.NoError(t, testStore.Close())
+	}
+}
+
+// rawGet, rawPTTL, rawExists and rawSet read and write the server directly, past the storage.
+func rawGet(t testing.TB, db rueidis.Client, key string) string {
+	t.Helper()
+	val, err := db.Do(context.Background(), db.B().Get().Key(key).Build()).ToString()
+	require.NoError(t, err)
+	return val
+}
+
+func rawPTTL(t testing.TB, db rueidis.Client, key string) time.Duration {
+	t.Helper()
+	ms, err := db.Do(context.Background(), db.B().Pttl().Key(key).Build()).AsInt64()
+	require.NoError(t, err)
+	return time.Duration(ms) * time.Millisecond
+}
+
+func rawExists(t testing.TB, db rueidis.Client, key string) int64 {
+	t.Helper()
+	n, err := db.Do(context.Background(), db.B().Exists().Key(key).Build()).AsInt64()
+	require.NoError(t, err)
+	return n
+}
+
+func rawSet(t testing.TB, db rueidis.Client, key, val string, exp time.Duration) {
+	t.Helper()
+	require.NoError(t, db.Do(context.Background(), db.B().Set().Key(key).Value(val).PxMilliseconds(exp.Milliseconds()).Build()).Error())
+}
+
+func Test_Rueidis_Increment(t *testing.T) {
+	testStore := newTestStore(t)
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx := context.Background()
+	db := testStore.Conn()
+
+	count, ttl, err := testStore.IncrementWithContext(ctx, "n", -1, time.Minute)
+	require.NoError(t, err)
+	require.Zero(t, count, "a negative delta starts no counter")
+	require.Zero(t, ttl)
+	require.Zero(t, rawExists(t, db, "n"))
+
+	count, ttl, err = testStore.IncrementWithContext(ctx, "n", 2, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), count)
+	require.Equal(t, time.Minute, ttl)
+
+	count, ttl, err = testStore.IncrementWithContext(ctx, "n", -1, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count, "a negative delta credits a live counter")
+	require.LessOrEqual(t, ttl, time.Minute, "a live counter keeps its expiry")
+	require.Positive(t, ttl)
+
+	count, _, err = testStore.IncrementWithContext(ctx, "n", -1, time.Hour)
+	require.NoError(t, err)
+	require.Zero(t, count, "a counter credited back to 0 stays live")
+	count, ttl, err = testStore.IncrementWithContext(ctx, "n", 1, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+	require.LessOrEqual(t, ttl, time.Minute, "counting up from 0 does not reset the expiry")
+
+	// A value without an expiry is no counter: a positive delta replaces it, a negative one keeps it.
+	require.NoError(t, testStore.Set("plain", []byte("41"), 0))
+	count, _, err = testStore.IncrementWithContext(ctx, "plain", -1, time.Minute)
+	require.NoError(t, err)
+	require.Zero(t, count)
+	require.Equal(t, "41", rawGet(t, db, "plain"))
+	count, ttl, err = testStore.IncrementWithContext(ctx, "plain", 1, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+	require.Equal(t, time.Minute, ttl)
+
+	require.NoError(t, testStore.Set("text", []byte("doe"), time.Minute))
+	_, _, err = testStore.IncrementWithContext(ctx, "text", 1, time.Minute)
+	require.ErrorContains(t, err, "not an integer", "a live value that is no integer is the server's error")
+
+	count, ttl, err = testStore.IncrementWithContext(ctx, "", 1, time.Minute)
+	require.NoError(t, err, "an empty key is ignored")
+	require.Zero(t, count)
+	require.Zero(t, ttl)
+
+	for _, exp := range []time.Duration{0, -time.Second} {
+		_, _, err = testStore.IncrementWithContext(ctx, "n", 1, exp)
+		require.ErrorIs(t, err, errIncrementExpiration)
+	}
+}
+
+// Counts and deltas beyond 2^53 stay exact, which a Lua number would round.
+func Test_Rueidis_Increment_LargeValues(t *testing.T) {
+	testStore := newTestStore(t)
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx := context.Background()
+	db := testStore.Conn()
+
+	const big = int64(1<<53 + 1)
+	count, _, err := testStore.IncrementWithContext(ctx, "delta", big, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, big, count)
+	require.Equal(t, "9007199254740993", rawGet(t, db, "delta"))
+
+	rawSet(t, db, "count", "9007199254740992", time.Minute)
+	count, _, err = testStore.IncrementWithContext(ctx, "count", 1, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, big, count)
+}
+
+// Overflow in either direction is the server's error and leaves the count and its deadline as they were; sums
+// that land exactly on a bound are fine.
+func Test_Rueidis_Increment_Overflow(t *testing.T) {
+	testStore := newTestStore(t)
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx := context.Background()
+	db := testStore.Conn()
+
+	for _, tc := range []struct {
+		key, start string
+		delta      int64
+	}{
+		{key: "max", start: "9223372036854775807", delta: 1},
+		{key: "maxmax", start: "9223372036854775807", delta: math.MaxInt64},
+	} {
+		rawSet(t, db, tc.key, tc.start, time.Minute)
+		_, _, err := testStore.IncrementWithContext(ctx, tc.key, tc.delta, time.Hour)
+		require.ErrorContains(t, err, "overflow", tc.key)
+		require.Equal(t, tc.start, rawGet(t, db, tc.key), "%s: the count is unchanged", tc.key)
+		pttl := rawPTTL(t, db, tc.key)
+		require.Positive(t, pttl)
+		require.LessOrEqual(t, pttl, time.Minute, "%s: the deadline is unchanged", tc.key)
+	}
+
+	rawSet(t, db, "nearmax", "9223372036854775806", time.Minute)
+	count, _, err := testStore.IncrementWithContext(ctx, "nearmax", 1, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, int64(math.MaxInt64), count)
+	// A credit never takes a count below 0, so it leaves a negative one as it is.
+	for _, start := range []string{"-9223372036854775808", "-1"} {
+		rawSet(t, db, "neg", start, time.Minute)
+		count, _, err = testStore.IncrementWithContext(ctx, "neg", math.MinInt64, time.Hour)
+		require.NoError(t, err)
+		require.Equal(t, start, strconv.FormatInt(count, 10))
+	}
+
+	count, _, err = testStore.IncrementWithContext(ctx, "new", math.MaxInt64, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(math.MaxInt64), count, "a new counter may start at MaxInt64")
+}
+
+// The longest expiry a Duration can hold neither overflows the milliseconds sent to the server nor the TTL returned.
+func Test_Rueidis_Increment_LongExpiry(t *testing.T) {
+	testStore := newTestStore(t)
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx := context.Background()
+
+	count, ttl, err := testStore.IncrementWithContext(ctx, "c", 1, time.Duration(math.MaxInt64))
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+	require.Positive(t, ttl)
+	require.LessOrEqual(t, ttl, time.Duration(math.MaxInt64))
+	require.Positive(t, rawPTTL(t, testStore.Conn(), "c"))
+}
+
+func Test_Rueidis_Increment_Expires(t *testing.T) {
+	testStore := newTestStore(t)
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx := context.Background()
+
+	for range 3 {
+		_, _, err := testStore.IncrementWithContext(ctx, "n", 1, 300*time.Millisecond)
+		require.NoError(t, err)
+	}
+	time.Sleep(400 * time.Millisecond)
+	count, ttl, err := testStore.IncrementWithContext(ctx, "n", 1, 300*time.Millisecond)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count, "an expired counter starts over")
+	require.Equal(t, 300*time.Millisecond, ttl)
+
+	count, ttl, err = testStore.IncrementWithContext(ctx, "sub", 1, time.Microsecond)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+	require.Equal(t, time.Millisecond, ttl, "a sub-millisecond expiry rounds up to 1ms; PEXPIRE 0 would delete the key")
+}
+
+func Test_Rueidis_Increment_ContextCanceled(t *testing.T) {
+	testStore := newTestStore(t)
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, err := testStore.IncrementWithContext(ctx, "n", 1, time.Minute)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func Test_Rueidis_Increment_ContextDeadline(t *testing.T) {
+	testStore := newTestStore(t)
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	_, _, err := testStore.IncrementWithContext(ctx, "n", 1, time.Minute)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Zero(t, rawExists(t, testStore.Conn(), "n"), "nothing is stored")
+}
+
+func Test_Rueidis_Increment_Closed(t *testing.T) {
+	testStore := newTestStore(t)
+	require.NoError(t, testStore.Close())
+	_, _, err := testStore.IncrementWithContext(context.Background(), "n", 1, time.Minute)
+	require.ErrorIs(t, err, ErrClosed)
+}
+
+// Increments from several clients, as several application instances hold, are never lost: each caller
+// sees a distinct count, and the counter ends at their total.
+func Test_Rueidis_Increment_ConcurrentClients(t *testing.T) {
+	const clients, workers, perWorker = 3, 16, 25
+	cfg := newConfigFromContainer(t)
+	stores := make([]*Storage, clients)
+	for i := range stores {
+		store := New(cfg)
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		stores[i] = store
+	}
+
+	total := clients * workers * perWorker
+	seen := make([]bool, total+1)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, store := range stores {
+		for range workers {
+			wg.Go(func() {
+				for range perWorker {
+					count, _, err := store.IncrementWithContext(context.Background(), "shared", 1, time.Minute)
+					if err != nil || count < 1 || count > int64(total) {
+						t.Errorf("increment: count %d, err %v", count, err)
+						return
+					}
+					mu.Lock()
+					if seen[count] {
+						t.Errorf("count %d returned twice", count)
+					}
+					seen[count] = true
+					mu.Unlock()
+				}
+			})
+		}
+	}
+	wg.Wait()
+	require.Equal(t, strconv.Itoa(total), rawGet(t, stores[0].Conn(), "shared"))
+}
+
+func Benchmark_Rueidis_Increment(b *testing.B) {
+	testStore := newTestStore(b)
+	defer func() { require.NoError(b, testStore.Close()) }()
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	var err error
+	for b.Loop() {
+		_, _, err = testStore.IncrementWithContext(ctx, "n", 1, time.Minute)
+	}
+
+	require.NoError(b, err)
+}
+
+// A credit takes a hit only from a counter with at most exp left, so one that arrives late misses the next window.
+func Test_Rueidis_Increment_Credit(t *testing.T) {
+	testStore := newTestStore(t)
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx := context.Background()
+
+	_, ttl, err := testStore.IncrementWithContext(ctx, "c", 1, time.Minute)
+	require.NoError(t, err)
+	count, left, err := testStore.IncrementWithContext(ctx, "c", -1, time.Second)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count, "a counter with more than exp left keeps its count")
+	require.LessOrEqual(t, left, ttl)
+	count, _, err = testStore.IncrementWithContext(ctx, "c", -2, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count, "a credit never takes the count below 0")
+	count, _, err = testStore.IncrementWithContext(ctx, "c", -1, ttl)
+	require.NoError(t, err)
+	require.Zero(t, count, "the ttl the counter reported bounds it")
+
+	rawSet(t, testStore.Conn(), "big", "9223372036854775806", time.Minute)
+	count, _, err = testStore.IncrementWithContext(ctx, "big", -math.MaxInt64, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, int64(9223372036854775806), count, "the floor is exact beyond 2^53")
+	count, _, err = testStore.IncrementWithContext(ctx, "big", -9223372036854775806, time.Hour)
+	require.NoError(t, err)
+	require.Zero(t, count)
+
+	const exp = 10*time.Second + 500*time.Microsecond
+	_, _, err = testStore.IncrementWithContext(ctx, "r", 1, exp)
+	require.NoError(t, err)
+	count, _, err = testStore.IncrementWithContext(ctx, "r", -1, exp)
+	require.NoError(t, err)
+	require.Zero(t, count, "a sub-millisecond bound rounds up to the PTTL it is compared with")
+}
+
+// After SCRIPT FLUSH the client's EVALSHA gets NOSCRIPT, which ran nothing, and the EVAL it falls back to
+// runs the script once.
+func Test_Rueidis_Increment_NoScript(t *testing.T) {
+	testStore := newTestStore(t)
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx := context.Background()
+	db := testStore.Conn()
+	sum := sha1.Sum([]byte(incrementLua)) //nolint:gosec // the server names scripts by SHA-1
+	sha := hex.EncodeToString(sum[:])
+
+	for _, tc := range []struct {
+		delta, want int64
+	}{{delta: 2, want: 2}, {delta: -1, want: 1}} {
+		require.NoError(t, db.Do(ctx, db.B().ScriptFlush().Build()).Error())
+		loaded, err := db.Do(ctx, db.B().ScriptExists().Sha1(sha).Build()).AsIntSlice()
+		require.NoError(t, err)
+		require.Equal(t, []int64{0}, loaded, "the server has no copy of the script")
+
+		count, _, err := testStore.IncrementWithContext(ctx, "n", tc.delta, time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, count)
+		require.Equal(t, strconv.FormatInt(tc.want, 10), rawGet(t, db, "n"), "the script ran once")
+
+		loaded, err = db.Do(ctx, db.B().ScriptExists().Sha1(sha).Build()).AsIntSlice()
+		require.NoError(t, err)
+		require.Equal(t, []int64{1}, loaded, "EVAL loaded the script")
+	}
+}
+
+// lostReplyProxy forwards a client's connections to the server at addr. Once armed, it closes the
+// connection that carries the next script call instead of passing on that call's reply, so the server
+// has run the script and the client never hears back.
+type lostReplyProxy struct {
+	ln      net.Listener
+	addr    string
+	armed   atomic.Bool
+	dropped atomic.Bool
+}
+
+func newLostReplyProxy(t *testing.T, addr string) *lostReplyProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	p := &lostReplyProxy{ln: ln, addr: addr}
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		require.NoError(t, ln.Close())
+		wg.Wait()
+	})
+	wg.Go(func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Go(func() { p.serve(conn) })
+		}
+	})
+	return p
+}
+
+func (p *lostReplyProxy) serve(client net.Conn) {
+	defer client.Close() //nolint:errcheck // closing a proxied connection
+	server, err := net.Dial("tcp", p.addr)
+	if err != nil {
+		return
+	}
+	defer server.Close() //nolint:errcheck // closing a proxied connection
+
+	var scripted atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer server.Close() //nolint:errcheck // ends the reply loop below
+		buf := make([]byte, 64<<10)
+		for {
+			n, err := client.Read(buf)
+			if n > 0 {
+				// Marked before the command reaches the server, so its reply cannot come first.
+				if p.armed.Load() && bytes.Contains(buf[:n], []byte("EVAL")) {
+					scripted.Store(true)
+				}
+				if _, err := server.Write(buf[:n]); err != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	buf := make([]byte, 64<<10)
+	for {
+		n, err := server.Read(buf)
+		if n > 0 {
+			// A script's reply is an array; another reply, such as a PING's, passes.
+			if scripted.Load() && buf[0] == '*' && p.armed.CompareAndSwap(true, false) {
+				p.dropped.Store(true)
+				break
+			}
+			if _, err := client.Write(buf[:n]); err != nil {
+				break
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	client.Close() //nolint:errcheck,gosec // ends the command loop above
+	<-done
+}
+
+// A reply lost after the server ran the script is the caller's error, and the script ran once: the client
+// sends it once, so a lost reply never gives back or counts a second hit. DisableRetry does not change that.
+func Test_Rueidis_Increment_LostReply(t *testing.T) {
+	img := redisImage
+	if imgFromEnv := os.Getenv(redisImageEnvVar); imgFromEnv != "" {
+		img = imgFromEnv
+	}
+	ctr := testredis.Start(t, img, testredis.WithHostPort())
+	direct := New(Config{URL: ctr.URL})
+	defer func() { require.NoError(t, direct.Close()) }()
+
+	for _, tc := range []struct {
+		name         string
+		delta        int64
+		want         string
+		disableRetry bool
+	}{
+		{name: "a credit", delta: -1, want: "2"},
+		{name: "a hit", delta: 1, want: "4"},
+		{name: "a credit with DisableRetry", delta: -1, want: "2", disableRetry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proxy := newLostReplyProxy(t, net.JoinHostPort(ctr.Host, strconv.Itoa(ctr.Port)))
+			store := New(Config{InitAddress: []string{proxy.ln.Addr().String()}, DisableRetry: tc.disableRetry})
+			defer func() { require.NoError(t, store.Close()) }()
+			ctx := context.Background()
+			key := "lost:" + tc.name
+
+			// Also leaves the script on the server, so the call below is an EVALSHA that runs it.
+			count, _, err := store.IncrementWithContext(ctx, key, 3, time.Minute)
+			require.NoError(t, err)
+			require.Equal(t, int64(3), count)
+
+			proxy.armed.Store(true)
+			_, _, err = store.IncrementWithContext(ctx, key, tc.delta, time.Minute)
+			require.Error(t, err, "the lost reply is the caller's error")
+			require.True(t, proxy.dropped.Load(), "the proxy dropped the script's reply")
+			require.Equal(t, tc.want, rawGet(t, direct.Conn(), key), "the script ran once")
+
+			count, _, err = store.IncrementWithContext(ctx, key, 1, time.Minute)
+			require.NoError(t, err, "the store reconnects")
+			want, err := strconv.ParseInt(tc.want, 10, 64)
+			require.NoError(t, err)
+			require.Equal(t, want+1, count)
+		})
 	}
 }
