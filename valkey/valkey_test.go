@@ -3,11 +3,10 @@ package valkey
 import (
 	"bytes"
 	"context"
-	"crypto/sha1"
-	"encoding/hex"
 	"math"
 	"net"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -981,15 +980,15 @@ func Test_Valkey_Increment_Credit(t *testing.T) {
 	require.Zero(t, count, "a sub-millisecond bound rounds up to the PTTL it is compared with")
 }
 
-// After SCRIPT FLUSH the client's EVALSHA gets NOSCRIPT, which ran nothing, and the EVAL it falls back to
-// runs the script once.
-func Test_Valkey_Increment_NoScript(t *testing.T) {
+// After SCRIPT FLUSH, as after a failover, the EVAL runs the script once and caches it again. The digest
+// comes from SCRIPT LOAD: hashing it here would panic under GODEBUG=fips140=only.
+func Test_Valkey_Increment_ScriptFlush(t *testing.T) {
 	testStore := newTestStore(t)
 	defer func() { require.NoError(t, testStore.Close()) }()
 	ctx := context.Background()
 	db := testStore.Conn()
-	sum := sha1.Sum([]byte(incrementLua)) //nolint:gosec // the server names scripts by SHA-1
-	sha := hex.EncodeToString(sum[:])
+	sha, err := db.Do(ctx, db.B().ScriptLoad().Script(incrementLua).Build()).ToString()
+	require.NoError(t, err)
 
 	for _, tc := range []struct {
 		delta, want int64
@@ -1006,8 +1005,18 @@ func Test_Valkey_Increment_NoScript(t *testing.T) {
 
 		loaded, err = db.Do(ctx, db.B().ScriptExists().Sha1(sha).Build()).AsIntSlice()
 		require.NoError(t, err)
-		require.Equal(t, []int64{1}, loaded, "EVAL loaded the script")
+		require.Equal(t, []int64{1}, loaded, "EVAL cached the script")
 	}
+}
+
+// The package loads and counts under GODEBUG=fips140=only, where client-side SHA-1 panics: this runs
+// Test_Valkey_Increment again in a child process in that mode.
+func Test_Valkey_Increment_FIPS140Only(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^Test_Valkey_Increment$", "-test.v") //nolint:gosec // the test binary itself
+	cmd.Env = append(os.Environ(), "GODEBUG=fips140=only")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	require.Contains(t, string(out), "--- PASS: Test_Valkey_Increment ", "the child ran the test")
 }
 
 // lostReplyProxy forwards a client's connections to the server at addr. Once armed, it closes the

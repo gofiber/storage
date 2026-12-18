@@ -261,9 +261,11 @@ end
 return {redis.call('GET', KEYS[1]), ttl}
 `
 
-// incrementScript is not retryable, so the client sends it once: a reply lost on the way back is an error
-// rather than a second run.
-var incrementScript = rueidis.NewLuaScript(incrementLua)
+// incrementScript sends EVAL with the script each time. It is not retryable, so the client sends it once:
+// a reply lost on the way back is an error rather than a second run. It hashes nothing on the client,
+// where NewLuaScript would hash it with SHA-1 when the package loads, which panics under
+// GODEBUG=fips140=only, and it needs neither EVALSHA nor SCRIPT LOAD permission.
+var incrementScript = rueidis.NewLuaScriptNoSha(incrementLua)
 
 // IncrementWithContext atomically adds delta to the counter under key and returns
 // the new count and the time left until it expires (fiber.IncrementStorage). A
