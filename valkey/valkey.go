@@ -272,8 +272,9 @@ var incrementScript = valkey.NewLuaScriptNoSha(incrementLua)
 // stays at 0 or above. The script is never retried, whatever DisableRetry says:
 // when its reply is lost, the call returns an error and the increment may or may
 // not have been applied, but never more than once. The exception is a client
-// from NewFromConnection with ConnLifetime set: when its connection expires
-// before a slow reply arrives, it sends the script again. An empty key is ignored.
+// passed to NewFromConnection or NewFromConnectionWithContext with ConnLifetime
+// set: when its connection expires before a slow reply arrives, it sends the
+// script again. An empty key is ignored.
 func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
 	if s.closed.Load() {
 		return 0, 0, ErrClosed
