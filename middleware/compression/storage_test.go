@@ -172,6 +172,45 @@ func Test_New_UnknownLevelCompressesAtTheDefault(t *testing.T) {
 	require.Equal(t, mustCodec(t, Config{}).encode(val), inner.raw("k"))
 }
 
+// Not parallel: it changes ConfigDefault.
+func Test_New_AChangedDefaultKeepsTheMaxSizeBound(t *testing.T) {
+	saved := ConfigDefault
+	defer func() { ConfigDefault = saved }()
+	inner, small, big := newMapStore(), textValue(64<<10), textValue(9<<20)
+	require.NoError(t, New(inner).Set("small", small, 0))
+	require.NoError(t, New(inner, Config{MaxSize: 16 << 20}).Set("big", big, 0))
+	require.Equal(t, []byte("\xc1GFZ\x01"), inner.raw("big")[:5])
+	// A MaxSize of zero or less means the default, so a ConfigDefault changed to one means the built-in 8 MiB.
+	for _, maxSize := range []int{-1, 0} {
+		ConfigDefault.MaxSize = maxSize
+		store := New(inner)
+		got, err := store.Get("small")
+		require.NoError(t, err, "ConfigDefault.MaxSize = %d", maxSize)
+		require.Equal(t, small, got)
+		_, err = store.Get("big")
+		require.ErrorIs(t, err, ErrTooLarge, "ConfigDefault.MaxSize = %d must not turn the 8 MiB bound off", maxSize)
+		require.NoError(t, store.Set("again", small, 0))
+		require.Equal(t, []byte("\xc1GFZ\x01"), inner.raw("again")[:5], "ConfigDefault.MaxSize = %d", maxSize)
+	}
+}
+
+// Not parallel: it changes ConfigDefault.
+func Test_New_AChangedDefaultLevelOutOfRangeFallsBack(t *testing.T) {
+	saved := ConfigDefault
+	defer func() { ConfigDefault = saved }()
+	val := textValue(16 << 10)
+	want := mustCodec(t, Config{Level: LevelDefault}).encode(val)
+	ConfigDefault.Level = 99
+	for name, newStore := range map[string]func(Storage) Storage{
+		"no Config":     func(s Storage) Storage { return New(s) },
+		"Level 7 given": func(s Storage) Storage { return New(s, Config{Level: 7}) },
+	} {
+		inner := newMapStore()
+		require.NotPanics(t, func() { require.NoError(t, newStore(inner).Set("k", val, 0)) }, name)
+		require.Equal(t, want, inner.raw("k"), "%s: compressed at LevelDefault, as New's doc says", name)
+	}
+}
+
 func Test_Storage_CompressesLargeValues(t *testing.T) {
 	t.Parallel()
 	inner, ctx := newMapStore(), context.Background()

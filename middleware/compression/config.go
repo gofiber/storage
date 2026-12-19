@@ -82,12 +82,15 @@ type Config struct {
 	MaxSize int
 }
 
+// defaultMaxSize is the default MaxSize, and the one used when ConfigDefault.MaxSize has been changed to zero or less.
+const defaultMaxSize = 8 << 20
+
 // ConfigDefault is the default config
 var ConfigDefault = Config{
 	Algorithm: Zstd,
 	Level:     LevelDefault,
 	MinSize:   1024,
-	MaxSize:   8 << 20,
+	MaxSize:   defaultMaxSize,
 }
 
 // configDefault is a helper function to set default values
@@ -110,12 +113,20 @@ func configDefault(config ...Config) Config {
 	if cfg.MaxSize <= 0 {
 		cfg.MaxSize = ConfigDefault.MaxSize
 	}
+	// ConfigDefault may itself have been changed to a value that would turn the bound off.
+	if cfg.MaxSize <= 0 {
+		cfg.MaxSize = defaultMaxSize
+	}
 	if cfg.MaxSize > maxValueSize {
 		cfg.MaxSize = maxValueSize
 	}
-	// As Fiber's compress middleware does, an unknown level falls back to the default.
+	// As Fiber's compress middleware does, an unknown level falls back to the default, and to LevelDefault when
+	// ConfigDefault.Level has been changed to an unknown level too.
 	if cfg.Level < LevelDisabled || cfg.Level > LevelBetter {
 		cfg.Level = ConfigDefault.Level
+	}
+	if cfg.Level < LevelDisabled || cfg.Level > LevelBetter {
+		cfg.Level = LevelDefault
 	}
 	return cfg
 }
