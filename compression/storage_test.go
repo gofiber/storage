@@ -1,0 +1,443 @@
+package compression
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// mapStore is a Storage that keeps exactly the bytes it is given, as a driver does. Like the Memory driver, its
+// context methods give up on a context that is already done.
+type mapStore struct {
+	data   map[string][]byte
+	exps   map[string]time.Duration
+	err    error
+	mu     sync.Mutex
+	closed bool
+}
+
+func newMapStore() *mapStore {
+	return &mapStore{data: map[string][]byte{}, exps: map[string]time.Duration{}}
+}
+
+// raw returns the bytes the store holds under key, nil when it holds none.
+func (m *mapStore) raw(key string) []byte {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.data[key]
+}
+
+// exp returns the expiration the store was given for key.
+func (m *mapStore) exp(key string) time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.exps[key]
+}
+
+// put stores val under key without going through the wrapper.
+func (m *mapStore) put(key string, val []byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.data[key] = val
+}
+
+func (m *mapStore) isClosed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.closed
+}
+
+func (m *mapStore) GetWithContext(ctx context.Context, key string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return m.Get(key)
+}
+
+func (m *mapStore) Get(key string) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.err != nil {
+		return nil, m.err
+	}
+	return slices.Clone(m.data[key]), nil
+}
+
+func (m *mapStore) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return m.Set(key, val, exp)
+}
+
+func (m *mapStore) Set(key string, val []byte, exp time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.err != nil {
+		return m.err
+	}
+	if key == "" || len(val) == 0 {
+		return nil
+	}
+	m.data[key] = slices.Clone(val)
+	m.exps[key] = exp
+	return nil
+}
+
+func (m *mapStore) DeleteWithContext(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return m.Delete(key)
+}
+
+func (m *mapStore) Delete(key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.err != nil {
+		return m.err
+	}
+	delete(m.data, key)
+	delete(m.exps, key)
+	return nil
+}
+
+func (m *mapStore) ResetWithContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return m.Reset()
+}
+
+func (m *mapStore) Reset() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.err != nil {
+		return m.err
+	}
+	clear(m.data)
+	clear(m.exps)
+	return nil
+}
+
+func (m *mapStore) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.err != nil {
+		return m.err
+	}
+	m.closed = true
+	return nil
+}
+
+// counterStore is a mapStore with atomic counters, as the Redis and Memory drivers have.
+type counterStore struct{ *mapStore }
+
+func (c counterStore) IncrementWithContext(_ context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var count int64
+	if v, ok := c.data[key]; ok {
+		n, err := strconv.ParseInt(string(v), 10, 64)
+		if err != nil {
+			return 0, 0, err
+		}
+		count = n
+	}
+	count += delta
+	c.data[key] = strconv.AppendInt(nil, count, 10)
+	c.exps[key] = exp
+	return count, exp, nil
+}
+
+func Test_New_Panics(t *testing.T) {
+	t.Parallel()
+	require.PanicsWithValue(t, "compression: nil store", func() { New(nil) })
+	require.PanicsWithError(t, "compression: unknown algorithm 9", func() { New(newMapStore(), Config{Algorithm: 9}) })
+}
+
+func Test_New_UnknownLevelCompressesAtTheDefault(t *testing.T) {
+	t.Parallel()
+	inner, val := newMapStore(), textValue(16<<10)
+	require.NoError(t, New(inner, Config{Level: 7}).Set("k", val, 0))
+	require.Equal(t, []byte("\xc1GFZ\x01"), inner.raw("k")[:5])
+	require.Equal(t, mustCodec(t, Config{}).encode(val), inner.raw("k"))
+}
+
+func Test_Storage_CompressesLargeValues(t *testing.T) {
+	t.Parallel()
+	inner, ctx := newMapStore(), context.Background()
+	store, val := New(inner), textValue(16<<10)
+	require.NoError(t, store.Set("k", val, time.Minute))
+	require.NoError(t, store.SetWithContext(ctx, "c", val, 0))
+	for _, key := range []string{"k", "c"} {
+		require.Equal(t, []byte("\xc1GFZ\x01"), inner.raw(key)[:5])
+		require.Less(t, len(inner.raw(key)), len(val))
+	}
+	require.Equal(t, time.Minute, inner.exp("k"))
+	got, err := store.Get("k")
+	require.NoError(t, err)
+	require.Equal(t, val, got)
+	got, err = store.GetWithContext(ctx, "c")
+	require.NoError(t, err)
+	require.Equal(t, val, got)
+}
+
+func Test_Storage_StoresSmallValuesAsIs(t *testing.T) {
+	t.Parallel()
+	inner, val := newMapStore(), textValue(100)
+	require.NoError(t, New(inner).Set("k", val, 0))
+	require.Equal(t, val, inner.raw("k"))
+}
+
+func Test_Storage_ReadsValuesItDidNotWrite(t *testing.T) {
+	t.Parallel()
+	inner, legacy := newMapStore(), textValue(16<<10)
+	inner.put("legacy", legacy)
+	inner.put("counter", []byte("12"))
+	store := New(inner)
+	got, err := store.Get("legacy")
+	require.NoError(t, err)
+	require.Equal(t, legacy, got)
+	got, err = store.Get("counter")
+	require.NoError(t, err)
+	require.Equal(t, []byte("12"), got)
+}
+
+func Test_Storage_ReportsCorruptValues(t *testing.T) {
+	t.Parallel()
+	inner := newMapStore()
+	inner.put("bad", []byte("\xc1GFZ\x09junk"))
+	got, err := New(inner).Get("bad")
+	require.ErrorIs(t, err, ErrCorrupt)
+	require.Nil(t, got)
+}
+
+func Test_Storage_ReadsWhateverAlgorithmWrote(t *testing.T) {
+	t.Parallel()
+	inner, val := newMapStore(), textValue(16<<10)
+	for _, a := range allAlgorithms {
+		require.NoError(t, New(inner, Config{Algorithm: a, Level: LevelBestCompression, MinSize: 1}).Set(a.String(), val, 0))
+	}
+	for _, reader := range []Storage{New(inner, Config{Algorithm: LZ4, MinSize: 4096}), New(inner, Config{Level: LevelDisabled})} {
+		for _, a := range allAlgorithms {
+			got, err := reader.Get(a.String())
+			require.NoError(t, err)
+			require.Equal(t, val, got)
+		}
+	}
+	require.NoError(t, New(inner, Config{Level: LevelDisabled}).Set("raw", val, 0))
+	require.Equal(t, val, inner.raw("raw"))
+}
+
+func Test_Storage_MissingAndEmpty(t *testing.T) {
+	t.Parallel()
+	inner := newMapStore()
+	store := New(inner)
+	got, err := store.Get("missing")
+	require.NoError(t, err)
+	require.Nil(t, got)
+	require.NoError(t, store.Set("empty", nil, 0))
+	require.Nil(t, inner.raw("empty"))
+	inner.put("blank", []byte{})
+	got, err = store.Get("blank")
+	require.NoError(t, err)
+	require.Equal(t, []byte{}, got)
+}
+
+func Test_Storage_ForwardsDeleteResetAndClose(t *testing.T) {
+	t.Parallel()
+	inner, ctx := newMapStore(), context.Background()
+	store, val := New(inner), textValue(4096)
+	require.NoError(t, store.Set("a", val, 0))
+	require.NoError(t, store.Set("b", val, 0))
+	require.NoError(t, store.Delete("a"))
+	require.Nil(t, inner.raw("a"))
+	require.NoError(t, store.DeleteWithContext(ctx, "b"))
+	require.Nil(t, inner.raw("b"))
+	require.NoError(t, store.Set("c", val, 0))
+	require.NoError(t, store.Reset())
+	require.Nil(t, inner.raw("c"))
+	require.NoError(t, store.Set("d", val, 0))
+	require.NoError(t, store.ResetWithContext(ctx))
+	require.Nil(t, inner.raw("d"))
+	require.NoError(t, store.Close())
+	require.True(t, inner.isClosed())
+}
+
+func Test_Storage_PassesContextThrough(t *testing.T) {
+	t.Parallel()
+	inner, val := newMapStore(), textValue(4096)
+	store := New(inner)
+	require.NoError(t, store.Set("k", val, 0))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	got, err := store.GetWithContext(ctx, "k")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, got)
+	require.ErrorIs(t, store.SetWithContext(ctx, "other", val, 0), context.Canceled)
+	require.Nil(t, inner.raw("other"))
+	require.ErrorIs(t, store.DeleteWithContext(ctx, "k"), context.Canceled)
+	require.ErrorIs(t, store.ResetWithContext(ctx), context.Canceled)
+	require.NotNil(t, inner.raw("k"))
+}
+
+func Test_Storage_MaxSize(t *testing.T) {
+	t.Parallel()
+	inner, val := newMapStore(), textValue(16<<10)
+	small := New(inner, Config{MaxSize: 8 << 10})
+	require.NoError(t, small.Set("raw", val, 0))
+	require.Equal(t, val, inner.raw("raw"), "a value over MaxSize is stored as it is")
+	require.NoError(t, New(inner).Set("big", val, 0))
+	require.True(t, hasMagic(inner.raw("big")), "the default MaxSize compresses it")
+	// A reader with a smaller MaxSize refuses it before allocating; one with the default reads it.
+	got, err := small.Get("big")
+	require.ErrorIs(t, err, ErrTooLarge)
+	require.Nil(t, got)
+	got, err = New(inner).Get("big")
+	require.NoError(t, err)
+	require.Equal(t, val, got)
+}
+
+func Test_Storage_SetWithContextChecksTheContextFirst(t *testing.T) {
+	t.Parallel()
+	inner := newMapStore()
+	w, ok := New(inner).(*wrapper)
+	require.True(t, ok)
+	calls := 0
+	compress := w.codec.compress
+	w.codec.compress = func(dst, src []byte) ([]byte, error) {
+		calls++
+		return compress(dst, src)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, w.SetWithContext(ctx, "k", textValue(64<<10), 0), context.Canceled)
+	require.Zero(t, calls, "a done context must not pay for compression")
+	require.Nil(t, inner.raw("k"))
+}
+
+func Test_Storage_SetIntegersStayIncrementable(t *testing.T) {
+	t.Parallel()
+	// zlib's higher levels shrink a run of 19 digits, which IncrementWithContext could then no longer parse.
+	store := New(counterStore{newMapStore()}, Config{Algorithm: Zlib, Level: LevelBestCompression, MinSize: 1})
+	require.NoError(t, store.Set("n", []byte("1111111111111111111"), time.Minute))
+	c, ok := store.(counters)
+	require.True(t, ok)
+	count, _, err := c.IncrementWithContext(context.Background(), "n", 1, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(1111111111111111112), count)
+}
+
+func Test_Storage_ReturnsInnerErrors(t *testing.T) {
+	t.Parallel()
+	boom := errors.New("boom")
+	inner, ctx, val := newMapStore(), context.Background(), textValue(4096)
+	inner.err = boom
+	store := New(inner)
+	_, err := store.Get("k")
+	require.ErrorIs(t, err, boom)
+	_, err = store.GetWithContext(ctx, "k")
+	require.ErrorIs(t, err, boom)
+	for _, err := range []error{
+		store.Set("k", val, 0), store.SetWithContext(ctx, "k", val, 0),
+		store.Delete("k"), store.DeleteWithContext(ctx, "k"),
+		store.Reset(), store.ResetWithContext(ctx), store.Close(),
+	} {
+		require.ErrorIs(t, err, boom)
+	}
+}
+
+func Test_Storage_ForwardsCounters(t *testing.T) {
+	t.Parallel()
+	type counters interface {
+		IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error)
+	}
+	_, ok := New(newMapStore()).(counters)
+	require.False(t, ok)
+	store := New(counterStore{newMapStore()})
+	c, ok := store.(counters)
+	require.True(t, ok)
+	count, ttl, err := c.IncrementWithContext(context.Background(), "hits", 1, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+	require.Equal(t, time.Minute, ttl)
+	count, _, err = c.IncrementWithContext(context.Background(), "hits", 2, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(3), count)
+	got, err := store.Get("hits")
+	require.NoError(t, err)
+	require.Equal(t, []byte("3"), got)
+}
+
+func Test_Storage_Concurrent(t *testing.T) {
+	t.Parallel()
+	inner := newMapStore()
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			for j := range 50 {
+				store := New(inner, Config{Algorithm: allAlgorithms[(i+j)%len(allAlgorithms)]})
+				// Each value starts with its own key, so a buffer leaking between values shows.
+				key := fmt.Sprint(i, "-", j)
+				val := append([]byte(key+":"), textValue(1024+97*(i+j))...)
+				if !assert.NoError(t, store.Set(key, val, 0)) {
+					return
+				}
+				got, err := store.Get(key)
+				assert.NoError(t, err)
+				assert.Equal(t, val, got)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func Benchmark_Compression_Set(b *testing.B) {
+	for _, a := range allAlgorithms {
+		for _, size := range []int{1 << 10, 16 << 10} {
+			b.Run(fmt.Sprintf("%s/%dKiB", a, size>>10), func(b *testing.B) {
+				store, val := New(newMapStore(), Config{Algorithm: a}), textValue(size)
+				b.ReportAllocs()
+				b.SetBytes(int64(size))
+				for b.Loop() {
+					_ = store.Set("k", val, 0)
+				}
+			})
+		}
+	}
+}
+
+func Benchmark_Compression_Get(b *testing.B) {
+	for _, a := range allAlgorithms {
+		for _, size := range []int{1 << 10, 16 << 10} {
+			b.Run(fmt.Sprintf("%s/%dKiB", a, size>>10), func(b *testing.B) {
+				store := New(newMapStore(), Config{Algorithm: a})
+				require.NoError(b, store.Set("k", textValue(size), 0))
+				b.ReportAllocs()
+				b.SetBytes(int64(size))
+				for b.Loop() {
+					_, _ = store.Get("k")
+				}
+			})
+		}
+	}
+}
+
+// Benchmark_Compression_Get_Raw reads a value below MinSize, which is stored as it is.
+func Benchmark_Compression_Get_Raw(b *testing.B) {
+	store := New(newMapStore())
+	require.NoError(b, store.Set("k", textValue(100), 0))
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _ = store.Get("k")
+	}
+}
