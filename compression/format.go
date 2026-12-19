@@ -90,12 +90,12 @@ func isInteger(val []byte) bool {
 	if len(digits) == 0 {
 		return false
 	}
-	// Leading zeros change nothing; an int64 has at most 19 significant digits.
+	// Leading zeros change nothing; an int64 has at most 19 significant digits, and a sign only comes first.
 	significant := bytes.TrimLeft(digits, "0")
 	if len(significant) == 0 {
 		return true
 	}
-	if len(significant) > 19 {
+	if len(significant) > 19 || significant[0] < '1' || significant[0] > '9' {
 		return false
 	}
 	_, err := strconv.ParseInt(string(val[:len(val)-len(digits)])+string(significant), 10, 64)

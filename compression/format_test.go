@@ -8,6 +8,8 @@ import (
 	"io"
 	"runtime"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"weak"
 
@@ -123,6 +125,33 @@ func Test_Encode_StoresZeroPaddedIntegersAsIs(t *testing.T) {
 	}
 	// One more than the largest int64 is no integer, and compresses like any other value.
 	require.Equal(t, byte(Zstd), c.encode(append(zeros(1024), "9223372036854775808"...))[4])
+}
+
+// isIntegerCases are inputs where a classifier and strconv.ParseInt could disagree.
+var isIntegerCases = []string{
+	"", "-", "+", "0", "-0", "+0", "000", "007", "-007", "+007", "00-1", "00+5", "0-0", "+-1", "--1", "-+1",
+	"9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809",
+	"0009223372036854775807", "-0009223372036854775808", "1_000", " 1", "1 ", "0x10", "\u0661",
+	strings.Repeat("0", 1024) + "-1", strings.Repeat("0", 1024) + "+1", strings.Repeat("0", 1024) + "42",
+	"-" + strings.Repeat("0", 1024) + "9223372036854775808",
+}
+
+func Test_IsInteger_AgreesWithParseInt(t *testing.T) {
+	t.Parallel()
+	for _, v := range isIntegerCases {
+		_, err := strconv.ParseInt(v, 10, 64)
+		require.Equal(t, err == nil, isInteger([]byte(v)), "%.40q", v)
+	}
+}
+
+func FuzzIsInteger(f *testing.F) {
+	for _, v := range isIntegerCases {
+		f.Add(v)
+	}
+	f.Fuzz(func(t *testing.T, v string) {
+		_, err := strconv.ParseInt(v, 10, 64)
+		require.Equal(t, err == nil, isInteger([]byte(v)), "%.40q", v)
+	})
 }
 
 // Not parallel: it watches what the collector frees.
