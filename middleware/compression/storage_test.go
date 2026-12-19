@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"sync"
@@ -158,6 +159,69 @@ func (c counterStore) IncrementWithContext(_ context.Context, key string, delta 
 	return count, exp, nil
 }
 
+// ctxMarker is a context key whose value shows which context a store method was called with.
+type ctxMarker struct{}
+
+// storeCall is what recordingStore saw in one method: the ctxMarker value of its context (nil when the method takes
+// no context) and the expiration it was given.
+type storeCall struct {
+	marker any
+	exp    time.Duration
+}
+
+// recordingStore is a counterStore that records, per method, the context and expiration it was called with.
+type recordingStore struct {
+	counterStore
+	calls map[string]storeCall
+	mu    sync.Mutex
+}
+
+func newRecordingStore() *recordingStore {
+	return &recordingStore{counterStore: counterStore{newMapStore()}, calls: map[string]storeCall{}}
+}
+
+func (r *recordingStore) record(method string, c storeCall) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls[method] = c
+}
+
+func (r *recordingStore) seen() map[string]storeCall {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return maps.Clone(r.calls)
+}
+
+func (r *recordingStore) GetWithContext(ctx context.Context, key string) ([]byte, error) {
+	r.record("GetWithContext", storeCall{marker: ctx.Value(ctxMarker{})})
+	return r.counterStore.GetWithContext(ctx, key)
+}
+
+func (r *recordingStore) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
+	r.record("SetWithContext", storeCall{marker: ctx.Value(ctxMarker{}), exp: exp})
+	return r.counterStore.SetWithContext(ctx, key, val, exp)
+}
+
+func (r *recordingStore) Set(key string, val []byte, exp time.Duration) error {
+	r.record("Set", storeCall{exp: exp})
+	return r.counterStore.Set(key, val, exp)
+}
+
+func (r *recordingStore) DeleteWithContext(ctx context.Context, key string) error {
+	r.record("DeleteWithContext", storeCall{marker: ctx.Value(ctxMarker{})})
+	return r.counterStore.DeleteWithContext(ctx, key)
+}
+
+func (r *recordingStore) ResetWithContext(ctx context.Context) error {
+	r.record("ResetWithContext", storeCall{marker: ctx.Value(ctxMarker{})})
+	return r.counterStore.ResetWithContext(ctx)
+}
+
+func (r *recordingStore) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
+	r.record("IncrementWithContext", storeCall{marker: ctx.Value(ctxMarker{}), exp: exp})
+	return r.counterStore.IncrementWithContext(ctx, key, delta, exp)
+}
+
 func Test_New_Panics(t *testing.T) {
 	t.Parallel()
 	require.PanicsWithValue(t, "compression: nil store", func() { New(nil) })
@@ -310,6 +374,34 @@ func Test_Storage_ForwardsDeleteResetAndClose(t *testing.T) {
 	require.Nil(t, inner.raw("d"))
 	require.NoError(t, store.Close())
 	require.True(t, inner.isClosed())
+}
+
+// Every write in Fiber's cache, session, csrf, idempotency and limiter middleware is SetWithContext with an expiration,
+// so the context and expiration of each call must reach the wrapped store unchanged.
+func Test_Storage_ForwardsContextAndExpiration(t *testing.T) {
+	t.Parallel()
+	inner := newRecordingStore()
+	store := New(inner)
+	c, ok := store.(counters)
+	require.True(t, ok)
+	ctx := context.WithValue(context.Background(), ctxMarker{}, "request")
+	val := textValue(4096)
+	require.NoError(t, store.SetWithContext(ctx, "k", val, 3*time.Minute))
+	require.NoError(t, store.Set("s", val, 5*time.Minute))
+	_, err := store.GetWithContext(ctx, "k")
+	require.NoError(t, err)
+	_, _, err = c.IncrementWithContext(ctx, "n", 1, 7*time.Minute)
+	require.NoError(t, err)
+	require.NoError(t, store.DeleteWithContext(ctx, "k"))
+	require.NoError(t, store.ResetWithContext(ctx))
+	require.Equal(t, map[string]storeCall{
+		"SetWithContext":       {marker: "request", exp: 3 * time.Minute},
+		"Set":                  {exp: 5 * time.Minute},
+		"GetWithContext":       {marker: "request"},
+		"IncrementWithContext": {marker: "request", exp: 7 * time.Minute},
+		"DeleteWithContext":    {marker: "request"},
+		"ResetWithContext":     {marker: "request"},
+	}, inner.seen())
 }
 
 func Test_Storage_PassesContextThrough(t *testing.T) {
