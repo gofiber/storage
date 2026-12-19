@@ -290,6 +290,36 @@ func Test_Storage_PassesContextThrough(t *testing.T) {
 	require.NotNil(t, inner.raw("k"))
 }
 
+func Test_Storage_SetWithContextChecksTheContextFirst(t *testing.T) {
+	t.Parallel()
+	inner := newMapStore()
+	w, ok := New(inner).(*wrapper)
+	require.True(t, ok)
+	calls := 0
+	compress := w.codec.compress
+	w.codec.compress = func(dst, src []byte) ([]byte, error) {
+		calls++
+		return compress(dst, src)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, w.SetWithContext(ctx, "k", textValue(64<<10), 0), context.Canceled)
+	require.Zero(t, calls, "a done context must not pay for compression")
+	require.Nil(t, inner.raw("k"))
+}
+
+func Test_Storage_SetIntegersStayIncrementable(t *testing.T) {
+	t.Parallel()
+	// zlib's higher levels shrink a run of 19 digits, which IncrementWithContext could then no longer parse.
+	store := New(counterStore{newMapStore()}, Config{Algorithm: Zlib, Level: LevelBestCompression, MinSize: 1})
+	require.NoError(t, store.Set("n", []byte("1111111111111111111"), time.Minute))
+	c, ok := store.(counters)
+	require.True(t, ok)
+	count, _, err := c.IncrementWithContext(context.Background(), "n", 1, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(1111111111111111112), count)
+}
+
 func Test_Storage_ReturnsInnerErrors(t *testing.T) {
 	t.Parallel()
 	boom := errors.New("boom")

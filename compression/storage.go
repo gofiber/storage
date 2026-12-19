@@ -73,6 +73,10 @@ func (w *wrapper) Get(key string) ([]byte, error) {
 // SetWithContext stores the given value for the given key with a context, compressed when it is at least
 // Config.MinSize bytes and compression makes it smaller.
 func (w *wrapper) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
+	// A context that is already done gets its error before any compression work.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return w.store.SetWithContext(ctx, key, w.encode(key, val), exp)
 }
 

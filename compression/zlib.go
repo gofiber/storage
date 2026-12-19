@@ -84,7 +84,9 @@ func zlibDecompress(src []byte, size int) ([]byte, error) {
 	if err == nil {
 		err = zlibEnd(zr, br)
 	}
-	// A reader is reset before every use, so one that met corrupt data goes back too.
+	// The pooled reader keeps br, so br lets go of the payload first. A reader is reset before every use, so one that
+	// met corrupt data goes back too.
+	br.Reset(nil)
 	zlibReaders.Put(zr)
 	if err != nil {
 		return nil, err

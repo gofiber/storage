@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+	"weak"
 
 	"github.com/stretchr/testify/require"
 )
@@ -88,6 +89,39 @@ func Test_Encode_ReturnsExactlySizedValues(t *testing.T) {
 	for _, a := range allAlgorithms {
 		stored := mustCodec(t, Config{Algorithm: a}).encode(textValue(16 << 10))
 		require.Equal(t, len(stored), cap(stored), a.String())
+	}
+}
+
+func Test_Encode_StoresIntegersAsIs(t *testing.T) {
+	t.Parallel()
+	// An integer stays readable by a store's IncrementWithContext even where MinSize lets it be compressed; zlib's
+	// higher levels would otherwise shrink these.
+	for _, l := range allLevels {
+		c := mustCodec(t, Config{Algorithm: Zlib, Level: l, MinSize: 1})
+		for _, v := range []string{"1111111111111111111", "-1111111111111111111", "0000000000000000000"} {
+			require.Equal(t, []byte(v), c.encode([]byte(v)), "level %d %q", l, v)
+		}
+	}
+	// A longer run of digits is no int64, and compresses like any other value (zlib's faster levels store inputs this
+	// short as they are, so the best level shows it).
+	c := mustCodec(t, Config{Algorithm: Zlib, Level: LevelBestCompression, MinSize: 1})
+	require.Equal(t, byte(Zlib), c.encode(bytes.Repeat([]byte("1"), 64))[4])
+}
+
+// Not parallel: it watches what the collector frees.
+func Test_Zlib_PoolDoesNotKeepThePayload(t *testing.T) {
+	stored := mustCodec(t, Config{Algorithm: Zlib, MinSize: 1}).encode(textValue(64 << 10))
+	for name, input := range map[string][]byte{"valid": stored, "trailing data": append(slices.Clone(stored), "junk"...)} {
+		payload := func() weak.Pointer[byte] {
+			buf := make([]byte, len(input)) // only decode, and the reader it pools, can reach this array
+			copy(buf, input)
+			p := weak.Make(&buf[0])
+			_, _ = decode(buf, maxValueSize)
+			return p
+		}()
+		// The reader goes back to a sync.Pool, which keeps it through one collection.
+		runtime.GC()
+		require.Nil(t, payload.Value(), "%s: the pooled zlib reader still holds the payload", name)
 	}
 }
 
