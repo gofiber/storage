@@ -65,8 +65,18 @@ expires, so rewrite or delete it.
 compressed values. A compressed value starts with the bytes `0xC1 'G' 'F' 'Z'`, then the algorithm (`1` zstd, `2` zlib,
 `3` lz4, `4` snappy), then the original length as a varint, then the compressed data.
 
+**Note:** Those four bytes are reserved. Text, JSON, numbers and MessagePack never start with `0xC1`, but other binary
+data can:
+
+- A value that was in the store before the wrapper was added and starts with these bytes is read as one of the
+  wrapper's own values. Rewrite such values before adding the wrapper.
+- The wrapper stores a value that starts with these bytes behind a 5-byte prefix, at every level including
+  `LevelDisabled`. An instance without the wrapper reads that prefix too, so during the rollout above such values look
+  different to it. Before removing the wrapper, rewrite them without it as well.
+
 **Note:** When the wrapped storage has atomic counters (`IncrementWithContext`, as Redis and Memory do), the wrapper
-passes them through unchanged, so the limiter's `AtomicFixedWindow` keeps working. Counters are never compressed.
+passes them through unchanged, so the limiter's `AtomicFixedWindow` keeps working. Counters are never compressed, and
+an integer of up to 20 bytes written with `Set` is stored as it is, so it can still be incremented.
 
 **Note:** `Close` closes the wrapped storage. `Conn()` and `Keys()` are not on the wrapper: call them on the wrapped
 storage.
