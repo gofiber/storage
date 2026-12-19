@@ -86,9 +86,11 @@ an integer written with `Set`, leading zeros included, is stored as it is, so it
 storage.
 
 **Note:** One `Get` never decompresses more than `MaxSize` (8 MiB by default). A compressed value that claims more is
-refused with an error wrapping `compression.ErrTooLarge` before anything is allocated, so a value planted in the store
-cannot make a read allocate more. An instance that reads a store needs a `MaxSize` at least as large as that of every
-instance that writes it, or it refuses their larger values.
+refused with an error wrapping `compression.ErrTooLarge` before it is decompressed, so a small value planted in the
+store cannot make a read allocate more than `MaxSize` to decompress it. `MaxSize` does not limit what the wrapped
+storage reads: it returns each stored value at its full size, and an uncompressed value of any size passes through. An
+instance that reads a store needs a `MaxSize` at least as large as that of every instance that writes it, or it refuses
+their larger values.
 
 **Note:** A value that cannot be decoded, because it was corrupted or written by a later version with an algorithm this
 one does not know, makes `Get` return an error that wraps `compression.ErrCorrupt`.
@@ -181,7 +183,7 @@ type Config struct {
 	MinSize int
 
 	// MaxSize is the size in bytes above which a value is stored uncompressed. On Get, a compressed value that claims
-	// more is refused with ErrTooLarge before anything is allocated, so one Get never decompresses more than this.
+	// more is refused with ErrTooLarge before it is decompressed, so one Get never decompresses more than this.
 	// An instance that reads a store needs a MaxSize at least as large as that of every instance that writes it.
 	//
 	// Optional. Default is 8 MiB (8 << 20); at most 512 MiB

@@ -145,7 +145,7 @@ func decode(stored []byte, maxSize int) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %s: unreadable length", ErrCorrupt, a)
 	}
 	payload := rest[n:]
-	// All checked before anything is allocated, so no length can make Get allocate more than maxSize. A length no
+	// All checked before anything is allocated, so no length can make decode allocate more than maxSize. A length no
 	// valid value has is corruption; one over maxSize is a value written with a larger MaxSize.
 	if size > maxValueSize {
 		return nil, fmt.Errorf("%w: %s: length %d is over the format's limit of %d", ErrCorrupt, a, size, maxValueSize)

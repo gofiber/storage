@@ -75,7 +75,7 @@ type Config struct {
 	MinSize int
 
 	// MaxSize is the size in bytes above which a value is stored uncompressed. On Get, a compressed value that claims
-	// more is refused with ErrTooLarge before anything is allocated, so one Get never decompresses more than this.
+	// more is refused with ErrTooLarge before it is decompressed, so one Get never decompresses more than this.
 	// An instance that reads a store needs a MaxSize at least as large as that of every instance that writes it.
 	//
 	// Optional. Default is 8 MiB (8 << 20); at most 512 MiB
