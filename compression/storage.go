@@ -39,7 +39,7 @@ type counterWrapper struct {
 // New wraps store so that values of at least Config.MinSize bytes are compressed when that makes them smaller, and
 // decompressed when read. Every other value is stored as it is, so values written without the wrapper stay readable.
 // A value is read with the algorithm it was written with, whatever the Config. New panics on a nil store and on an
-// unknown Algorithm or Level.
+// unknown Algorithm; an unknown Level falls back to LevelDefault.
 //
 // The result has IncrementWithContext, unchanged, exactly when store has it. Close closes store. Conn and Keys stay
 // on store, where values appear as stored: compressed.

@@ -46,6 +46,10 @@ IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Dura
 such as a small session, a counter or a body that is already gzip-compressed, is stored exactly as it is. So values
 written before the wrapper was added stay readable.
 
+**Note:** Compressed values are binary, so the wrapped storage must keep values byte for byte. The ArangoDB storage
+does not: it passes values to the database as JSON strings, which replace bytes that are not valid UTF-8, so a
+compressed value would come back altered, with no error. Don't use the wrapper with the ArangoDB storage.
+
 **Note:** Each compressed value records its algorithm, so you can change `Algorithm` or `Level` at any time: a value is
 always read with the algorithm that wrote it. `LevelDisabled` stores new values uncompressed and still reads compressed
 ones.
@@ -76,7 +80,7 @@ data can:
 
 **Note:** When the wrapped storage has atomic counters (`IncrementWithContext`, as Redis and Memory do), the wrapper
 passes them through unchanged, so the limiter's `AtomicFixedWindow` keeps working. Counters are never compressed, and
-an integer of up to 20 bytes written with `Set` is stored as it is, so it can still be incremented.
+an integer written with `Set`, leading zeros included, is stored as it is, so it can still be incremented.
 
 **Note:** `Close` closes the wrapped storage. `Conn()` and `Keys()` are not on the wrapper: call them on the wrapped
 storage.
