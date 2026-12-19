@@ -92,9 +92,9 @@ var ConfigDefault = Config{
 
 // configDefault is a helper function to set default values
 func configDefault(config ...Config) Config {
-	// Return default config if nothing provided
+	// Return default config if nothing provided, normalized too: an application may have changed ConfigDefault.
 	if len(config) < 1 {
-		return ConfigDefault
+		return configDefault(ConfigDefault)
 	}
 
 	// Override default config

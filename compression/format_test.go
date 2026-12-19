@@ -22,13 +22,23 @@ func Test_ConfigDefault(t *testing.T) {
 	require.Equal(t, Config{Algorithm: Zstd, Level: LevelDefault, MinSize: 1024, MaxSize: 8 << 20}, configDefault(Config{}))
 	require.Equal(t, 1024, configDefault(Config{MinSize: -5}).MinSize)
 	require.Equal(t, 8<<20, configDefault(Config{MaxSize: -1}).MaxSize)
-	require.Equal(t, 512<<20, configDefault(Config{MaxSize: 1 << 40}).MaxSize, "MaxSize stops at the format's limit")
+	require.Equal(t, 512<<20, configDefault(Config{MaxSize: 1 << 30}).MaxSize, "MaxSize stops at the format's limit")
 	require.Equal(t, Config{Algorithm: Zstd, Level: LevelDisabled, MinSize: 1, MaxSize: 4096},
 		configDefault(Config{Level: LevelDisabled, MinSize: 1, MaxSize: 4096}))
 	// An unknown level falls back to the default, as in Fiber's compress middleware.
 	for _, l := range []Level{-2, 4, 7} {
 		require.Equal(t, LevelDefault, configDefault(Config{Level: l}).Level, "level %d", l)
 	}
+}
+
+// Not parallel: it changes ConfigDefault.
+func Test_ConfigDefault_CapsAChangedDefault(t *testing.T) {
+	saved := ConfigDefault
+	defer func() { ConfigDefault = saved }()
+	// An application may raise ConfigDefault.MaxSize and call New without a Config; values over the format's limit
+	// would then be compressed into headers that decode refuses.
+	ConfigDefault.MaxSize = 1 << 30
+	require.Equal(t, 512<<20, configDefault().MaxSize)
 }
 
 func Test_Levels_MatchFiberCompress(t *testing.T) {
