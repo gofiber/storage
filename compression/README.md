@@ -42,7 +42,7 @@ type Storage interface {
 IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error)
 ```
 
-**Note:** Only a value of at least `MinSize` bytes that compression makes smaller is compressed. Every other value,
+**Note:** Only a value of `MinSize` to `MaxSize` bytes that compression makes smaller is compressed. Every other value,
 such as a small session, a counter or a body that is already gzip-compressed, is stored exactly as it is. So values
 written before the wrapper was added stay readable.
 
@@ -84,6 +84,11 @@ an integer written with `Set`, leading zeros included, is stored as it is, so it
 
 **Note:** `Close` closes the wrapped storage. `Conn()` and `Keys()` are not on the wrapper: call them on the wrapped
 storage.
+
+**Note:** One `Get` never decompresses more than `MaxSize` (8 MiB by default). A compressed value that claims more is
+refused with an error wrapping `compression.ErrTooLarge` before anything is allocated, so a value planted in the store
+cannot make a read allocate more. An instance that reads a store needs a `MaxSize` at least as large as that of every
+instance that writes it, or it refuses their larger values.
 
 **Note:** A value that cannot be decoded, because it was corrupted or written by a later version with an algorithm this
 one does not know, makes `Get` return an error that wraps `compression.ErrCorrupt`.
@@ -174,6 +179,13 @@ type Config struct {
 	//
 	// Optional. Default is 1024
 	MinSize int
+
+	// MaxSize is the size in bytes above which a value is stored uncompressed. On Get, a compressed value that claims
+	// more is refused with ErrTooLarge before anything is allocated, so one Get never decompresses more than this.
+	// An instance that reads a store needs a MaxSize at least as large as that of every instance that writes it.
+	//
+	// Optional. Default is 8 MiB (8 << 20); at most 512 MiB
+	MaxSize int
 }
 ```
 
@@ -187,5 +199,6 @@ var ConfigDefault = Config{
 	Algorithm: Zstd,
 	Level:     LevelDefault,
 	MinSize:   1024,
+	MaxSize:   8 << 20,
 }
 ```

@@ -16,12 +16,16 @@ const (
 	// escaped is the id byte of a raw value that itself begins with magic: magic, this byte, then the value.
 	escaped = 0
 
-	// maxValueSize is the largest value that is compressed, and the largest length a header may claim.
+	// maxValueSize is the format's limit: the largest MaxSize, and the largest length a valid header claims.
 	maxValueSize = 512 << 20
 )
 
 // ErrCorrupt is returned for a stored value that carries this package's header but cannot be decoded.
 var ErrCorrupt = errors.New("compression: corrupt value")
+
+// ErrTooLarge is returned for a compressed value that claims more than the reader's MaxSize. It is not damaged: it was
+// written by an instance with a larger MaxSize.
+var ErrTooLarge = errors.New("compression: value is larger than MaxSize")
 
 // codec turns values into the bytes the wrapped store keeps.
 type codec struct {
@@ -44,7 +48,7 @@ func newCodec(cfg Config) (codec, error) {
 	c := codec{
 		algorithm: cfg.Algorithm,
 		minSize:   cfg.MinSize,
-		maxSize:   maxValueSize,
+		maxSize:   cfg.MaxSize,
 		disabled:  cfg.Level == LevelDisabled,
 	}
 	// A disabled codec only stores values as they are, so it builds no compressor.
@@ -141,12 +145,16 @@ func decode(stored []byte, maxSize int) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %s: unreadable length", ErrCorrupt, a)
 	}
 	payload := rest[n:]
-	// Both checked before anything is allocated, so a corrupt length cannot make Get allocate it.
-	if size > uint64(maxSize) {
-		return nil, fmt.Errorf("%w: %s: length %d is over the limit of %d", ErrCorrupt, a, size, maxSize)
+	// All checked before anything is allocated, so no length can make Get allocate more than maxSize. A length no
+	// valid value has is corruption; one over maxSize is a value written with a larger MaxSize.
+	if size > maxValueSize {
+		return nil, fmt.Errorf("%w: %s: length %d is over the format's limit of %d", ErrCorrupt, a, size, maxValueSize)
 	}
 	if size > im.maxRatio*uint64(len(payload)) {
 		return nil, fmt.Errorf("%w: %s: length %d is more than a %d-byte payload can hold", ErrCorrupt, a, size, len(payload))
+	}
+	if size > uint64(maxSize) {
+		return nil, fmt.Errorf("%w: %s: %d bytes, and MaxSize is %d", ErrTooLarge, a, size, maxSize)
 	}
 	val, err := im.decompress(payload, int(size))
 	if err != nil {

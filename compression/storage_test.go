@@ -290,6 +290,23 @@ func Test_Storage_PassesContextThrough(t *testing.T) {
 	require.NotNil(t, inner.raw("k"))
 }
 
+func Test_Storage_MaxSize(t *testing.T) {
+	t.Parallel()
+	inner, val := newMapStore(), textValue(16<<10)
+	small := New(inner, Config{MaxSize: 8 << 10})
+	require.NoError(t, small.Set("raw", val, 0))
+	require.Equal(t, val, inner.raw("raw"), "a value over MaxSize is stored as it is")
+	require.NoError(t, New(inner).Set("big", val, 0))
+	require.True(t, hasMagic(inner.raw("big")), "the default MaxSize compresses it")
+	// A reader with a smaller MaxSize refuses it before allocating; one with the default reads it.
+	got, err := small.Get("big")
+	require.ErrorIs(t, err, ErrTooLarge)
+	require.Nil(t, got)
+	got, err = New(inner).Get("big")
+	require.NoError(t, err)
+	require.Equal(t, val, got)
+}
+
 func Test_Storage_SetWithContextChecksTheContextFirst(t *testing.T) {
 	t.Parallel()
 	inner := newMapStore()

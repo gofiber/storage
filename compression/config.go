@@ -73,6 +73,13 @@ type Config struct {
 	//
 	// Optional. Default is 1024
 	MinSize int
+
+	// MaxSize is the size in bytes above which a value is stored uncompressed. On Get, a compressed value that claims
+	// more is refused with ErrTooLarge before anything is allocated, so one Get never decompresses more than this.
+	// An instance that reads a store needs a MaxSize at least as large as that of every instance that writes it.
+	//
+	// Optional. Default is 8 MiB (8 << 20); at most 512 MiB
+	MaxSize int
 }
 
 // ConfigDefault is the default config
@@ -80,6 +87,7 @@ var ConfigDefault = Config{
 	Algorithm: Zstd,
 	Level:     LevelDefault,
 	MinSize:   1024,
+	MaxSize:   8 << 20,
 }
 
 // configDefault is a helper function to set default values
@@ -98,6 +106,12 @@ func configDefault(config ...Config) Config {
 	}
 	if cfg.MinSize <= 0 {
 		cfg.MinSize = ConfigDefault.MinSize
+	}
+	if cfg.MaxSize <= 0 {
+		cfg.MaxSize = ConfigDefault.MaxSize
+	}
+	if cfg.MaxSize > maxValueSize {
+		cfg.MaxSize = maxValueSize
 	}
 	// As Fiber's compress middleware does, an unknown level falls back to the default.
 	if cfg.Level < LevelDisabled || cfg.Level > LevelBetter {

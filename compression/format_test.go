@@ -19,10 +19,12 @@ import (
 func Test_ConfigDefault(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, ConfigDefault, configDefault())
-	require.Equal(t, Config{Algorithm: Zstd, Level: LevelDefault, MinSize: 1024}, configDefault(Config{}))
+	require.Equal(t, Config{Algorithm: Zstd, Level: LevelDefault, MinSize: 1024, MaxSize: 8 << 20}, configDefault(Config{}))
 	require.Equal(t, 1024, configDefault(Config{MinSize: -5}).MinSize)
-	require.Equal(t, Config{Algorithm: Zstd, Level: LevelDisabled, MinSize: 1},
-		configDefault(Config{Level: LevelDisabled, MinSize: 1}))
+	require.Equal(t, 8<<20, configDefault(Config{MaxSize: -1}).MaxSize)
+	require.Equal(t, 512<<20, configDefault(Config{MaxSize: 1 << 40}).MaxSize, "MaxSize stops at the format's limit")
+	require.Equal(t, Config{Algorithm: Zstd, Level: LevelDisabled, MinSize: 1, MaxSize: 4096},
+		configDefault(Config{Level: LevelDisabled, MinSize: 1, MaxSize: 4096}))
 	// An unknown level falls back to the default, as in Fiber's compress middleware.
 	for _, l := range []Level{-2, 4, 7} {
 		require.Equal(t, LevelDefault, configDefault(Config{Level: l}).Level, "level %d", l)
@@ -70,11 +72,30 @@ func Test_Encode_StoresIncompressibleAsIs(t *testing.T) {
 
 func Test_Encode_StoresValuesOverMaxSizeAsIs(t *testing.T) {
 	t.Parallel()
-	c := mustCodec(t, Config{MinSize: 1})
-	c.maxSize = 2048
+	c := mustCodec(t, Config{MinSize: 1, MaxSize: 2048})
 	val := textValue(4096)
 	require.Equal(t, val, c.encode(val))
-	require.Equal(t, byte(Zstd), c.encode(textValue(2048))[len(magic)], "a value of exactly maxSize is compressed")
+	require.Equal(t, byte(Zstd), c.encode(textValue(2048))[len(magic)], "a value of exactly MaxSize is compressed")
+	// The default MaxSize is 8 MiB.
+	over := textValue(8<<20 + 1)
+	require.Equal(t, over, mustCodec(t, Config{}).encode(over))
+}
+
+// Not parallel: it measures the bytes the process allocates while decode runs.
+func Test_Decode_RefusesClaimsOverMaxSize(t *testing.T) {
+	val := textValue(4 << 20)
+	stored := mustCodec(t, Config{MinSize: 1}).encode(val)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got, err := decode(stored, 1<<20)
+	runtime.ReadMemStats(&after)
+	require.ErrorIs(t, err, ErrTooLarge)
+	require.NotErrorIs(t, err, ErrCorrupt, "a value over MaxSize is not damaged")
+	require.Nil(t, got)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(64<<10), "refused before the value is allocated")
+	got, err = decode(stored, 4<<20)
+	require.NoError(t, err, "a value of exactly MaxSize is read")
+	require.Equal(t, val, got)
 }
 
 func Test_Encode_StoresAsIsWhenCompressionFails(t *testing.T) {
@@ -304,7 +325,7 @@ func FuzzDecode(f *testing.F) {
 		// The small cap keeps any input from allocating more than 1 MiB for the value.
 		got, err := decode(stored, 1<<20)
 		if err != nil {
-			require.ErrorIs(t, err, ErrCorrupt)
+			require.True(t, errors.Is(err, ErrCorrupt) || errors.Is(err, ErrTooLarge), "%v", err)
 			require.Nil(t, got)
 			return
 		}

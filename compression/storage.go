@@ -61,13 +61,13 @@ func New(store Storage, config ...Config) Storage {
 // GetWithContext gets the value for the given key with a context, decompressed.
 // `nil, nil` is returned when the key does not exist
 func (w *wrapper) GetWithContext(ctx context.Context, key string) ([]byte, error) {
-	return decoded(w.store.GetWithContext(ctx, key))
+	return w.decoded(w.store.GetWithContext(ctx, key))
 }
 
 // Get gets the value for the given key, decompressed.
 // `nil, nil` is returned when the key does not exist
 func (w *wrapper) Get(key string) ([]byte, error) {
-	return decoded(w.store.Get(key))
+	return w.decoded(w.store.Get(key))
 }
 
 // SetWithContext stores the given value for the given key with a context, compressed when it is at least
@@ -124,10 +124,10 @@ func (w *wrapper) encode(key string, val []byte) []byte {
 	return w.codec.encode(val)
 }
 
-// decoded decompresses what the wrapped store's Get returned.
-func decoded(val []byte, err error) ([]byte, error) {
+// decoded decompresses what the wrapped store's Get returned, up to MaxSize.
+func (w *wrapper) decoded(val []byte, err error) ([]byte, error) {
 	if err != nil || val == nil {
 		return val, err
 	}
-	return decode(val, maxValueSize)
+	return decode(val, w.codec.maxSize)
 }
