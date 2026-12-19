@@ -244,9 +244,6 @@ updates:
           - "/j*"
           - "/k*"
           - "/l*"
-          # middleware/* modules sit one level down, where /m* does not reach; they are
-          # listed here because the /m* /n* block already covers nine directories
-          - "/middleware/*"
       labels:
           - "🤖 Dependencies"
       schedule:
@@ -356,7 +353,10 @@ updates:
           - dependency-type: "all"
       directories:
           - "/m*"
-          - "/n*"
+          # /m* does not reach the nested middleware/* modules. Their pattern has to sit in
+          # the same block as /m*, since Dependabot refuses blocks whose patterns may
+          # overlap, so /n* moved to the next block to keep this one within ~9 directories.
+          - "/middleware/*"
       labels:
           - "🤖 Dependencies"
       schedule:
@@ -462,6 +462,7 @@ updates:
       allow:
           - dependency-type: "all"
       directories:
+          - "/n*"
           - "/o*"
           - "/p*"
           - "/q*"
