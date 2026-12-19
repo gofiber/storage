@@ -162,7 +162,14 @@ func Test_New_Panics(t *testing.T) {
 	t.Parallel()
 	require.PanicsWithValue(t, "compression: nil store", func() { New(nil) })
 	require.PanicsWithError(t, "compression: unknown algorithm 9", func() { New(newMapStore(), Config{Algorithm: 9}) })
-	require.PanicsWithError(t, "compression: unknown level 7", func() { New(newMapStore(), Config{Level: 7}) })
+}
+
+func Test_New_UnknownLevelCompressesAtTheDefault(t *testing.T) {
+	t.Parallel()
+	inner, val := newMapStore(), textValue(16<<10)
+	require.NoError(t, New(inner, Config{Level: 7}).Set("k", val, 0))
+	require.Equal(t, []byte("\xc1GFZ\x01"), inner.raw("k")[:5])
+	require.Equal(t, mustCodec(t, Config{}).encode(val), inner.raw("k"))
 }
 
 func Test_Storage_CompressesLargeValues(t *testing.T) {
@@ -218,16 +225,16 @@ func Test_Storage_ReadsWhateverAlgorithmWrote(t *testing.T) {
 	t.Parallel()
 	inner, val := newMapStore(), textValue(16<<10)
 	for _, a := range allAlgorithms {
-		require.NoError(t, New(inner, Config{Algorithm: a, Level: LevelBest, MinSize: 1}).Set(a.String(), val, 0))
+		require.NoError(t, New(inner, Config{Algorithm: a, Level: LevelBestCompression, MinSize: 1}).Set(a.String(), val, 0))
 	}
-	for _, reader := range []Storage{New(inner, Config{Algorithm: LZ4, MinSize: 4096}), New(inner, Config{DecodeOnly: true})} {
+	for _, reader := range []Storage{New(inner, Config{Algorithm: LZ4, MinSize: 4096}), New(inner, Config{Level: LevelDisabled})} {
 		for _, a := range allAlgorithms {
 			got, err := reader.Get(a.String())
 			require.NoError(t, err)
 			require.Equal(t, val, got)
 		}
 	}
-	require.NoError(t, New(inner, Config{DecodeOnly: true}).Set("raw", val, 0))
+	require.NoError(t, New(inner, Config{Level: LevelDisabled}).Set("raw", val, 0))
 	require.Equal(t, val, inner.raw("raw"))
 }
 

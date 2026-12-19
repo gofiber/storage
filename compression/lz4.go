@@ -13,13 +13,13 @@ type lz4Block interface {
 	CompressBlock(src, dst []byte) (int, error)
 }
 
-// lz4Pools keeps the compressors of each level: the fast one for Fastest and Default, the high-compression one at
-// depths 4 and 9 for Better and Best.
+// lz4Pools keeps the compressors of each level: the fast one for LevelBestSpeed and LevelDefault, the
+// high-compression one at depth 4 for LevelBetter and 9 for LevelBestCompression.
 var lz4Pools = [...]sync.Pool{
-	LevelDefault: {New: func() any { return new(lz4.Compressor) }},
-	LevelFastest: {New: func() any { return new(lz4.Compressor) }},
-	LevelBetter:  {New: func() any { return &lz4.CompressorHC{Level: lz4.Level4} }},
-	LevelBest:    {New: func() any { return &lz4.CompressorHC{Level: lz4.Level9} }},
+	LevelDefault:         {New: func() any { return new(lz4.Compressor) }},
+	LevelBestSpeed:       {New: func() any { return new(lz4.Compressor) }},
+	LevelBestCompression: {New: func() any { return &lz4.CompressorHC{Level: lz4.Level9} }},
+	LevelBetter:          {New: func() any { return &lz4.CompressorHC{Level: lz4.Level4} }},
 }
 
 func lz4Compressor(l Level) (compressFunc, error) {

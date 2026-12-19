@@ -10,10 +10,10 @@ import (
 
 // snappyEncoders maps each Level to an s2 encoder that writes the snappy block format.
 var snappyEncoders = [...]func(dst, src []byte) []byte{
-	LevelDefault: s2.EncodeSnappy,
-	LevelFastest: s2.EncodeSnappy,
-	LevelBetter:  s2.EncodeSnappyBetter,
-	LevelBest:    s2.EncodeSnappyBest,
+	LevelDefault:         s2.EncodeSnappy,
+	LevelBestSpeed:       s2.EncodeSnappy,
+	LevelBestCompression: s2.EncodeSnappyBest,
+	LevelBetter:          s2.EncodeSnappyBetter,
 }
 
 func snappyCompressor(l Level) (compressFunc, error) {

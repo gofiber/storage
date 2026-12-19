@@ -12,10 +12,10 @@ import (
 
 // zlibLevels maps each Level to a zlib level.
 var zlibLevels = [...]int{
-	LevelDefault: 6,
-	LevelFastest: 1,
-	LevelBetter:  8,
-	LevelBest:    9,
+	LevelDefault:         6,
+	LevelBestSpeed:       1,
+	LevelBestCompression: 9,
+	LevelBetter:          8,
 }
 
 // zlibWriters keeps the writers of each level, so the deflate state is not allocated anew for every value.

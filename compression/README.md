@@ -47,16 +47,16 @@ such as a small session, a counter or a body that is already gzip-compressed, is
 written before the wrapper was added stay readable.
 
 **Note:** Each compressed value records its algorithm, so you can change `Algorithm` or `Level` at any time: a value is
-always read with the algorithm that wrote it. `DecodeOnly` stores new values uncompressed and still reads compressed
+always read with the algorithm that wrote it. `LevelDisabled` stores new values uncompressed and still reads compressed
 ones.
 
 **Note:** On a store that several instances of an app share, an instance without the wrapper reads a compressed value
 as its raw bytes, so it would serve a cached page as garbage. Turn compression on in two steps:
 
-1. Deploy every instance with `DecodeOnly: true`.
+1. Deploy every instance with `Level: compression.LevelDisabled`.
 2. Once all of them run it, deploy with compression on.
 
-To remove the wrapper, deploy every instance with `DecodeOnly: true`. Then wait until every compressed value has
+To remove the wrapper, deploy every instance with `Level: compression.LevelDisabled`. Then wait until every compressed value has
 expired, been rewritten or been deleted, and only then remove the wrapper. A key stored without an expiration never
 expires, so rewrite or delete it.
 
@@ -101,7 +101,7 @@ store := compression.New(redis.New())
 // Initialize custom config
 store := compression.New(redis.New(), compression.Config{
 	Algorithm: compression.LZ4,
-	Level:     compression.LevelFastest,
+	Level:     compression.LevelBestSpeed,
 	MinSize:   2048,
 })
 
@@ -129,11 +129,11 @@ is why `MinSize` defaults to 1024.
 - **Zlib** saves about as much as Zstd but compresses up to 2.7 times slower on larger values. Choose it when other
   readers need zlib.
 
-`LevelBetter` and `LevelBest` save a few percent more and cost much more:
+`LevelBetter` and `LevelBestCompression` save a few percent more and cost much more:
 
-- Zstd's encoders hold about 20 MB (`LevelBetter`) and 50 MB (`LevelBest`) each. At most 4 of them are kept, so those
-  levels compress at most 4 values at a time.
-- Snappy's `LevelBest` takes about 0.5 ms per 16 KB value.
+- Zstd's encoders hold about 20 MB (`LevelBetter`) and 50 MB (`LevelBestCompression`) each. At most 4 of them are kept,
+  so those levels compress at most 4 values at a time.
+- Snappy's `LevelBestCompression` takes about 0.5 ms per 16 KB value.
 
 Decompression costs about the same whatever the level.
 
@@ -145,33 +145,33 @@ type Config struct {
 	// Optional. Default is Zstd
 	Algorithm Algorithm
 
-	// Level trades compression speed for size.
+	// Level sets how new values are compressed. LevelDisabled stores them uncompressed and still reads compressed
+	// ones. An unknown level is replaced by the default.
 	//
 	// Optional. Default is LevelDefault
+	// LevelDisabled:        -1
+	// LevelDefault:          0
+	// LevelBestSpeed:        1
+	// LevelBestCompression:  2
+	// LevelBetter:           3
 	Level Level
 
 	// MinSize is the size in bytes from which a value is compressed. Smaller values are stored as they are.
 	//
 	// Optional. Default is 1024
 	MinSize int
-
-	// DecodeOnly stores new values uncompressed and still reads compressed ones. Turn it on everywhere before
-	// compression is turned on across instances that share a store, and to turn compression off without losing data.
-	//
-	// Optional. Default is false
-	DecodeOnly bool
 }
 ```
 
-`Algorithm` is one of `compression.Zstd`, `compression.Zlib`, `compression.LZ4` and `compression.Snappy`. `Level` is one
-of `compression.LevelDefault`, `compression.LevelFastest`, `compression.LevelBetter` and `compression.LevelBest`.
+`Algorithm` is one of `compression.Zstd`, `compression.Zlib`, `compression.LZ4` and `compression.Snappy`. The levels
+have the names and values of Fiber's compress middleware, with `compression.LevelBetter` added between the default and
+the best compression.
 
 ### Default Config
 ```go
 var ConfigDefault = Config{
-	Algorithm:  Zstd,
-	Level:      LevelDefault,
-	MinSize:    1024,
-	DecodeOnly: false,
+	Algorithm: Zstd,
+	Level:     LevelDefault,
+	MinSize:   1024,
 }
 ```

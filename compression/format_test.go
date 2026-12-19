@@ -18,8 +18,21 @@ func Test_ConfigDefault(t *testing.T) {
 	require.Equal(t, ConfigDefault, configDefault())
 	require.Equal(t, Config{Algorithm: Zstd, Level: LevelDefault, MinSize: 1024}, configDefault(Config{}))
 	require.Equal(t, 1024, configDefault(Config{MinSize: -5}).MinSize)
-	require.Equal(t, Config{Algorithm: Zstd, Level: LevelBest, MinSize: 1, DecodeOnly: true},
-		configDefault(Config{Level: LevelBest, MinSize: 1, DecodeOnly: true}))
+	require.Equal(t, Config{Algorithm: Zstd, Level: LevelDisabled, MinSize: 1},
+		configDefault(Config{Level: LevelDisabled, MinSize: 1}))
+	// An unknown level falls back to the default, as in Fiber's compress middleware.
+	for _, l := range []Level{-2, 4, 7} {
+		require.Equal(t, LevelDefault, configDefault(Config{Level: l}).Level, "level %d", l)
+	}
+}
+
+func Test_Levels_MatchFiberCompress(t *testing.T) {
+	t.Parallel()
+	// The names and values of Fiber's middleware/compress levels, so a level means the same in both; LevelBetter
+	// comes after them.
+	for want, l := range map[int]Level{-1: LevelDisabled, 0: LevelDefault, 1: LevelBestSpeed, 2: LevelBestCompression, 3: LevelBetter} {
+		require.Equal(t, want, int(l))
+	}
 }
 
 func Test_NewCodec_RejectsUnknownSettings(t *testing.T) {
@@ -28,8 +41,8 @@ func Test_NewCodec_RejectsUnknownSettings(t *testing.T) {
 	require.EqualError(t, err, "compression: unknown algorithm 9")
 	_, err = newCodec(Config{Algorithm: Zstd, Level: 7, MinSize: 1024})
 	require.EqualError(t, err, "compression: unknown level 7")
-	_, err = newCodec(Config{Algorithm: Zstd, Level: -1, MinSize: 1024})
-	require.EqualError(t, err, "compression: unknown level -1")
+	_, err = newCodec(Config{Algorithm: Zstd, Level: -2, MinSize: 1024})
+	require.EqualError(t, err, "compression: unknown level -2")
 }
 
 func Test_Encode_StoresSmallValuesAsIs(t *testing.T) {
@@ -38,10 +51,10 @@ func Test_Encode_StoresSmallValuesAsIs(t *testing.T) {
 	require.Equal(t, val, mustCodec(t, Config{}).encode(val))
 }
 
-func Test_Encode_DecodeOnlyStoresAsIs(t *testing.T) {
+func Test_Encode_LevelDisabledStoresAsIs(t *testing.T) {
 	t.Parallel()
 	val := textValue(16 << 10)
-	require.Equal(t, val, mustCodec(t, Config{MinSize: 1, DecodeOnly: true}).encode(val))
+	require.Equal(t, val, mustCodec(t, Config{MinSize: 1, Level: LevelDisabled}).encode(val))
 }
 
 func Test_Encode_StoresIncompressibleAsIs(t *testing.T) {
@@ -244,8 +257,8 @@ func Test_Levels_TradeSpeedForSize(t *testing.T) {
 	t.Parallel()
 	val := textValue(64 << 10)
 	for _, a := range allAlgorithms {
-		fastest := mustCodec(t, Config{Algorithm: a, Level: LevelFastest}).encode(val)
-		best := mustCodec(t, Config{Algorithm: a, Level: LevelBest}).encode(val)
+		fastest := mustCodec(t, Config{Algorithm: a, Level: LevelBestSpeed}).encode(val)
+		best := mustCodec(t, Config{Algorithm: a, Level: LevelBestCompression}).encode(val)
 		require.Less(t, len(best), len(fastest), a.String())
 	}
 }

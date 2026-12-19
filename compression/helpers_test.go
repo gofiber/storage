@@ -16,7 +16,7 @@ import (
 var allAlgorithms = []Algorithm{Zstd, Zlib, LZ4, Snappy}
 
 // allLevels lists every level, the default included.
-var allLevels = []Level{LevelFastest, LevelDefault, LevelBetter, LevelBest}
+var allLevels = []Level{LevelBestSpeed, LevelDefault, LevelBetter, LevelBestCompression}
 
 // textValue returns exactly n bytes of HTML-like text, which compresses like a real page.
 func textValue(n int) []byte {

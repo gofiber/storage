@@ -23,39 +23,44 @@ var ErrCorrupt = errors.New("compression: corrupt value")
 
 // codec turns values into the bytes the wrapped store keeps.
 type codec struct {
-	compress   compressFunc
-	algorithm  Algorithm
-	minSize    int
-	maxSize    int
-	decodeOnly bool
+	compress  compressFunc
+	algorithm Algorithm
+	minSize   int
+	maxSize   int
+	disabled  bool
 }
 
 // newCodec builds the codec for a config whose defaults are filled in.
 func newCodec(cfg Config) (codec, error) {
-	if cfg.Level < LevelDefault || cfg.Level > LevelBest {
+	if cfg.Level < LevelDisabled || cfg.Level > LevelBetter {
 		return codec{}, fmt.Errorf("compression: unknown level %d", cfg.Level)
 	}
 	im, ok := implFor(cfg.Algorithm)
 	if !ok {
 		return codec{}, fmt.Errorf("compression: unknown algorithm %d", cfg.Algorithm)
 	}
+	c := codec{
+		algorithm: cfg.Algorithm,
+		minSize:   cfg.MinSize,
+		maxSize:   maxValueSize,
+		disabled:  cfg.Level == LevelDisabled,
+	}
+	// A disabled codec only stores values as they are, so it builds no compressor.
+	if c.disabled {
+		return c, nil
+	}
 	compress, err := im.newCompressor(cfg.Level)
 	if err != nil {
 		return codec{}, fmt.Errorf("compression: %s: %w", cfg.Algorithm, err)
 	}
-	return codec{
-		compress:   compress,
-		algorithm:  cfg.Algorithm,
-		minSize:    cfg.MinSize,
-		maxSize:    maxValueSize,
-		decodeOnly: cfg.DecodeOnly,
-	}, nil
+	c.compress = compress
+	return c, nil
 }
 
 // encode returns the bytes to store for val, which is not empty: val compressed behind a header when that makes it
 // smaller, and val as it is otherwise.
 func (c codec) encode(val []byte) []byte {
-	if c.decodeOnly || len(val) < c.minSize || len(val) > c.maxSize {
+	if c.disabled || len(val) < c.minSize || len(val) > c.maxSize {
 		return raw(val)
 	}
 	dst := make([]byte, 0, len(magic)+1+binary.MaxVarintLen64+len(val))

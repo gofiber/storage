@@ -12,10 +12,10 @@ import (
 // zstdEncoders builds one encoder per level on first use. EncodeAll is safe for concurrent use and starts no
 // goroutines, so each encoder is shared by every wrapper and never closed.
 var zstdEncoders = [...]func() (*zstd.Encoder, error){
-	LevelDefault: newZstdEncoder(LevelDefault, zstd.SpeedDefault),
-	LevelFastest: newZstdEncoder(LevelFastest, zstd.SpeedFastest),
-	LevelBetter:  newZstdEncoder(LevelBetter, zstd.SpeedBetterCompression),
-	LevelBest:    newZstdEncoder(LevelBest, zstd.SpeedBestCompression),
+	LevelDefault:         newZstdEncoder(LevelDefault, zstd.SpeedDefault),
+	LevelBestSpeed:       newZstdEncoder(LevelBestSpeed, zstd.SpeedFastest),
+	LevelBestCompression: newZstdEncoder(LevelBestCompression, zstd.SpeedBestCompression),
+	LevelBetter:          newZstdEncoder(LevelBetter, zstd.SpeedBetterCompression),
 }
 
 func newZstdEncoder(l Level, level zstd.EncoderLevel) func() (*zstd.Encoder, error) {
@@ -27,14 +27,14 @@ func newZstdEncoder(l Level, level zstd.EncoderLevel) func() (*zstd.Encoder, err
 	})
 }
 
-// zstdHeavyEncoders is the most encoders LevelBetter and LevelBest keep. Each holds about 20 MB and 50 MB of match
-// tables, and the library keeps one per CPU by default: 0.6 and 1.6 GB on a 32-core server.
+// zstdHeavyEncoders is the most encoders LevelBetter and LevelBestCompression keep. Each holds about 20 MB and 50 MB
+// of match tables, and the library keeps one per CPU by default: 0.6 and 1.6 GB on a 32-core server.
 const zstdHeavyEncoders = 4
 
 // zstdEncoderConcurrency returns how many encoders level l keeps, and so how many values it compresses at once,
 // given procs CPUs.
 func zstdEncoderConcurrency(l Level, procs int) int {
-	if l == LevelBetter || l == LevelBest {
+	if l == LevelBetter || l == LevelBestCompression {
 		return min(procs, zstdHeavyEncoders)
 	}
 	return procs

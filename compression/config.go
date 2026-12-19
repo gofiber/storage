@@ -33,18 +33,22 @@ func (a Algorithm) String() string {
 	}
 }
 
-// Level trades compression speed for size. Reading a value never depends on the level that wrote it.
+// Level trades compression speed for size. Its names and values are those of Fiber's compress middleware, with
+// LevelBetter after them. Reading a value never depends on the level that wrote it.
 type Level int
 
 const (
+	// LevelDisabled stores new values uncompressed and still reads compressed ones. Use it on every instance before
+	// compression is turned on across instances that share a store, and to turn compression off without losing data.
+	LevelDisabled Level = -1
 	// LevelDefault is each algorithm's usual balance of speed and size.
-	LevelDefault Level = iota
-	// LevelFastest compresses fastest and saves the least.
-	LevelFastest
-	// LevelBetter saves more than LevelDefault and takes longer.
-	LevelBetter
-	// LevelBest saves the most and is the slowest to compress.
-	LevelBest
+	LevelDefault Level = 0
+	// LevelBestSpeed compresses fastest and saves the least.
+	LevelBestSpeed Level = 1
+	// LevelBestCompression saves the most and is the slowest to compress.
+	LevelBestCompression Level = 2
+	// LevelBetter saves more than LevelDefault and takes less time than LevelBestCompression.
+	LevelBetter Level = 3
 )
 
 // Config defines the config for storage.
@@ -54,29 +58,28 @@ type Config struct {
 	// Optional. Default is Zstd
 	Algorithm Algorithm
 
-	// Level trades compression speed for size.
+	// Level sets how new values are compressed. LevelDisabled stores them uncompressed and still reads compressed
+	// ones. An unknown level is replaced by the default.
 	//
 	// Optional. Default is LevelDefault
+	// LevelDisabled:        -1
+	// LevelDefault:          0
+	// LevelBestSpeed:        1
+	// LevelBestCompression:  2
+	// LevelBetter:           3
 	Level Level
 
 	// MinSize is the size in bytes from which a value is compressed. Smaller values are stored as they are.
 	//
 	// Optional. Default is 1024
 	MinSize int
-
-	// DecodeOnly stores new values uncompressed and still reads compressed ones. Turn it on everywhere before
-	// compression is turned on across instances that share a store, and to turn compression off without losing data.
-	//
-	// Optional. Default is false
-	DecodeOnly bool
 }
 
 // ConfigDefault is the default config
 var ConfigDefault = Config{
-	Algorithm:  Zstd,
-	Level:      LevelDefault,
-	MinSize:    1024,
-	DecodeOnly: false,
+	Algorithm: Zstd,
+	Level:     LevelDefault,
+	MinSize:   1024,
 }
 
 // configDefault is a helper function to set default values
@@ -95,6 +98,10 @@ func configDefault(config ...Config) Config {
 	}
 	if cfg.MinSize <= 0 {
 		cfg.MinSize = ConfigDefault.MinSize
+	}
+	// As Fiber's compress middleware does, an unknown level falls back to the default.
+	if cfg.Level < LevelDisabled || cfg.Level > LevelBetter {
+		cfg.Level = ConfigDefault.Level
 	}
 	return cfg
 }
