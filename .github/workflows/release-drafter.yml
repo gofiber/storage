@@ -31,7 +31,7 @@ jobs:
                   filters="core: [\"*.go\", \"*.md\", \"go.mod\", \"go.sum\"]"
                   filters+=$'\n'
                   # Add filters for subdirectories
-                  filters+=$(find . -maxdepth 1 -type d ! -path ./.git ! -path . ! -path ./testhelpers -exec basename {} \; | grep -v '^\.' | awk '{printf "%s: \"%s/**\"\n", $1, $1}')
+                  filters+=$({ find . -maxdepth 1 -type d ! -path ./.git ! -path . ! -path ./testhelpers ! -path ./middleware -exec basename {} \; | grep -v '^\.'; find middleware -mindepth 1 -maxdepth 1 -type d ! -name '.*'; } | awk '{printf "%s: \"%s/**\"\n", $1, $1}')
                   {
                     echo "filters<<EOF"
                     echo "$filters"

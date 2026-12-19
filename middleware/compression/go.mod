@@ -1,4 +1,4 @@
-module github.com/gofiber/storage/compression
+module github.com/gofiber/storage/middleware/compression
 
 go 1.26.0
 

@@ -244,6 +244,9 @@ updates:
           - "/j*"
           - "/k*"
           - "/l*"
+          # middleware/* modules sit one level down, where /m* does not reach; they are
+          # listed here because the /m* /n* block already covers nine directories
+          - "/middleware/*"
       labels:
           - "🤖 Dependencies"
       schedule:

@@ -4,12 +4,12 @@ on:
       - master
       - main
     paths:
-      - 'compression/**'
-      - '.github/workflows/test-compression.yml'
+      - 'middleware/compression/**'
+      - '.github/workflows/test-middleware-compression.yml'
   pull_request:
     paths:
-      - 'compression/**'
-      - '.github/workflows/test-compression.yml'
+      - 'middleware/compression/**'
+      - '.github/workflows/test-middleware-compression.yml'
   workflow_dispatch:
 name: "Tests Compression"
 
@@ -37,11 +37,11 @@ jobs:
         with:
           go-version: '${{ matrix.go-version }}'
           check-latest: true
-          cache-dependency-path: compression/go.sum
+          cache-dependency-path: middleware/compression/go.sum
       - name: Test Compression
         uses: gofiber/.github/.github/actions/gotestsum@main
         with:
-          working-directory: ./compression
+          working-directory: ./middleware/compression
           packages: ./...
           rerun-fails: '2'
           args: -race -count=1

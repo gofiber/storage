@@ -1,7 +1,7 @@
 #!/bin/bash
 
-# Loop over all directories except dot-directories
-for dir in */ ; do
+# Loop over all directories except dot-directories, and the middleware modules
+for dir in */ middleware/*/ ; do
   # Skip hidden directories
   [[ "$dir" == .* ]] && continue
 

@@ -80,7 +80,6 @@ type Storage interface {
 - [ClickHouse](./clickhouse/README.md) <a href="https://github.com/gofiber/storage/actions?query=workflow%3A%22Tests+Clickhouse%22"> <img src="https://img.shields.io/github/actions/workflow/status/gofiber/storage/test-clickhouse.yml?branch=main&label=%F0%9F%A7%AA%20&style=flat&color=75C46B" /> </a>
 - [CloudflareKV](./cloudflarekv/README.md) <a href="https://github.com/gofiber/storage/actions?query=workflow%3A%22Tests+CloudflareKV%22"> <img src="https://img.shields.io/github/actions/workflow/status/gofiber/storage/test-cloudflarekv.yml?branch=main&label=%F0%9F%A7%AA%20&style=flat&color=75C46B" /> </a>
 - [Coherence](./coherence/README.md) <a href="https://github.com/gofiber/storage/actions?query=workflow%3A%22Tests+Coherence%22"> <img src="https://img.shields.io/github/actions/workflow/status/gofiber/storage/test-coherence.yml?branch=main&label=%F0%9F%A7%AA%20&style=flat&color=75C46B" /> </a>
-- [Compression](./compression/README.md) <a href="https://github.com/gofiber/storage/actions?query=workflow%3A%22Tests+Compression%22"> <img src="https://img.shields.io/github/actions/workflow/status/gofiber/storage/test-compression.yml?branch=main&label=%F0%9F%A7%AA%20&style=flat&color=75C46B" /> </a>
 - [CosmosDB](./cosmosdb/README.md) <a href="https://github.com/gofiber/storage/actions?query=workflow%3A%22Tests+Cosmos+DB%22"> <img src="https://img.shields.io/github/actions/workflow/status/gofiber/storage/test-cosmosdb.yml?branch=main&label=%F0%9F%A7%AA%20&style=flat&color=75C46B" /> </a>
 - [Couchbase](./couchbase/README.md) <a href="https://github.com/gofiber/storage/actions?query=workflow%3A%22Tests+Couchbase%22"> <img src="https://img.shields.io/github/actions/workflow/status/gofiber/storage/test-couchbase.yml?branch=main&label=%F0%9F%A7%AA%20&style=flat&color=75C46B" /> </a>
 - [DynamoDB](./dynamodb/README.md) <a href="https://github.com/gofiber/storage/actions?query=workflow%3A%22Tests+DynamoDB%22"> <img src="https://img.shields.io/github/actions/workflow/status/gofiber/storage/test-dynamodb.yml?branch=main&label=%F0%9F%A7%AA%20&style=flat&color=75C46B" /> </a>
@@ -109,6 +108,12 @@ type Storage interface {
 
 
 See the benchmarks under https://gofiber.github.io/storage/benchmarks
+
+## 🧩 Middleware
+
+Middleware wraps any of the storages above and adds a feature to it.
+
+- [Compression](./middleware/compression/README.md) <a href="https://github.com/gofiber/storage/actions?query=workflow%3A%22Tests+Compression%22"> <img src="https://img.shields.io/github/actions/workflow/status/gofiber/storage/test-middleware-compression.yml?branch=main&label=%F0%9F%A7%AA%20&style=flat&color=75C46B" /> </a>
 
 <!-- skip-docs -->
 ## ☕ Supporters

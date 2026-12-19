@@ -4,9 +4,9 @@ title: Compression
 ---
 
 
-![Release](https://img.shields.io/github/v/tag/gofiber/storage?filter=compression*)
+![Release](https://img.shields.io/github/v/tag/gofiber/storage?filter=middleware/compression*)
 [![Discord](https://img.shields.io/discord/704680098577514527?style=flat&label=%F0%9F%92%AC%20discord&color=00ACD7)](https://gofiber.io/discord)
-![Test](https://img.shields.io/github/actions/workflow/status/gofiber/storage/test-compression.yml?label=Tests)
+![Test](https://img.shields.io/github/actions/workflow/status/gofiber/storage/test-middleware-compression.yml?label=Tests)
 
 A wrapper that compresses the values of any storage in this repository with zstd, zlib, lz4 or snappy, and decompresses
 them when they are read. Large values such as the response bodies of the cache middleware take less memory in Redis,
@@ -102,14 +102,14 @@ go mod init github.com/<user>/<repo>
 ```
 And then install the compression wrapper, along with the storage it wraps:
 ```bash
-go get github.com/gofiber/storage/compression
+go get github.com/gofiber/storage/middleware/compression
 ```
 
 ### Examples
 Import the wrapper and a storage package.
 ```go
 import (
-	"github.com/gofiber/storage/compression"
+	"github.com/gofiber/storage/middleware/compression"
 	"github.com/gofiber/storage/redis/v3"
 )
 ```
