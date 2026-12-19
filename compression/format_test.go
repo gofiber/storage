@@ -108,6 +108,23 @@ func Test_Encode_StoresIntegersAsIs(t *testing.T) {
 	require.Equal(t, byte(Zlib), c.encode(bytes.Repeat([]byte("1"), 64))[4])
 }
 
+func Test_Encode_StoresZeroPaddedIntegersAsIs(t *testing.T) {
+	t.Parallel()
+	// strconv.ParseInt, which the Memory store's IncrementWithContext uses, reads any number of leading zeros, so these
+	// are integers however long they are.
+	c := mustCodec(t, Config{})
+	zeros := func(n int) []byte { return bytes.Repeat([]byte("0"), n) }
+	for _, v := range [][]byte{
+		zeros(1024),
+		append(append([]byte("-"), zeros(2000)...), "42"...),
+		append(append([]byte("+"), zeros(4096)...), "9223372036854775807"...),
+	} {
+		require.Equal(t, v, c.encode(v), "%.12q... (%d bytes)", v, len(v))
+	}
+	// One more than the largest int64 is no integer, and compresses like any other value.
+	require.Equal(t, byte(Zstd), c.encode(append(zeros(1024), "9223372036854775808"...))[4])
+}
+
 // Not parallel: it watches what the collector frees.
 func Test_Zlib_PoolDoesNotKeepThePayload(t *testing.T) {
 	stored := mustCodec(t, Config{Algorithm: Zlib, MinSize: 1}).encode(textValue(64 << 10))

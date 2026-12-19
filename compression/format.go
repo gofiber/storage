@@ -1,6 +1,7 @@
 package compression
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -79,13 +80,25 @@ func (c codec) encode(val []byte) []byte {
 	return exact
 }
 
-// isInteger reports whether val is a decimal int64. Such a value is never compressed, so a store's
-// IncrementWithContext can still read it.
+// isInteger reports whether val is a decimal int64 as strconv.ParseInt reads it, with any number of leading zeros.
+// Such a value is never compressed, so a store's IncrementWithContext can still read it.
 func isInteger(val []byte) bool {
-	if len(val) > 20 {
+	digits := val
+	if len(digits) > 0 && (digits[0] == '+' || digits[0] == '-') {
+		digits = digits[1:]
+	}
+	if len(digits) == 0 {
 		return false
 	}
-	_, err := strconv.ParseInt(string(val), 10, 64)
+	// Leading zeros change nothing; an int64 has at most 19 significant digits.
+	significant := bytes.TrimLeft(digits, "0")
+	if len(significant) == 0 {
+		return true
+	}
+	if len(significant) > 19 {
+		return false
+	}
+	_, err := strconv.ParseInt(string(val[:len(val)-len(digits)])+string(significant), 10, 64)
 	return err == nil
 }
 
