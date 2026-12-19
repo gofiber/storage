@@ -5,10 +5,14 @@ on:
       - main
     paths:
       - 'middleware/compression/**'
+      # its tests run over the Memory driver in this repository
+      - 'memory/**'
       - '.github/workflows/test-middleware-compression.yml'
   pull_request:
     paths:
       - 'middleware/compression/**'
+      # its tests run over the Memory driver in this repository
+      - 'memory/**'
       - '.github/workflows/test-middleware-compression.yml'
   workflow_dispatch:
 name: "Tests Compression"
