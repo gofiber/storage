@@ -50,6 +50,9 @@ written before the wrapper was added stay readable.
 does not: it passes values to the database as JSON strings, which replace bytes that are not valid UTF-8, so a
 compressed value would come back altered, with no error. Don't use the wrapper with the ArangoDB storage.
 
+**Note:** The ClickHouse storage already compresses its values: its table stores them with `CODEC(ZSTD(1))`. Wrapping it
+still shrinks what goes over the network, but saves little storage, and each value is compressed twice.
+
 **Note:** Each compressed value records its algorithm, so you can change `Algorithm` or `Level` at any time: a value is
 always read with the algorithm that wrote it. `LevelDisabled` stores new values uncompressed and still reads compressed
 ones.
