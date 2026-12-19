@@ -47,7 +47,7 @@ func New(store Storage, config ...Config) Storage {
 	if store == nil {
 		panic("compression: nil store")
 	}
-	c, err := newCodec(configDefault(config...))
+	c, err := newCodec(config...)
 	if err != nil {
 		panic(err)
 	}
@@ -129,5 +129,5 @@ func (w *wrapper) decoded(val []byte, err error) ([]byte, error) {
 	if err != nil || val == nil {
 		return val, err
 	}
-	return decode(val, w.codec.maxSize)
+	return w.codec.decode(val)
 }

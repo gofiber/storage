@@ -50,14 +50,26 @@ func Test_Levels_MatchFiberCompress(t *testing.T) {
 	}
 }
 
-func Test_NewCodec_RejectsUnknownSettings(t *testing.T) {
+func Test_NewCodec_RejectsAnUnknownAlgorithm(t *testing.T) {
 	t.Parallel()
-	_, err := newCodec(Config{Algorithm: 9, MinSize: 1024})
+	_, err := newCodec(Config{Algorithm: 9})
 	require.EqualError(t, err, "compression: unknown algorithm 9")
-	_, err = newCodec(Config{Algorithm: Zstd, Level: 7, MinSize: 1024})
-	require.EqualError(t, err, "compression: unknown level 7")
-	_, err = newCodec(Config{Algorithm: Zstd, Level: -2, MinSize: 1024})
-	require.EqualError(t, err, "compression: unknown level -2")
+}
+
+func Test_NewCodec_FillsAndChecksTheConfigItself(t *testing.T) {
+	t.Parallel()
+	val := textValue(16 << 10)
+	want := mustCodec(t, Config{Algorithm: Zstd, Level: LevelDefault, MinSize: 1024, MaxSize: 8 << 20}).encode(val)
+	require.Equal(t, []byte("\xc1GFZ\x01"), want[:5])
+	// No Config, an empty one and unknown levels all give the default codec, with no error.
+	c, err := newCodec()
+	require.NoError(t, err)
+	require.Equal(t, want, c.encode(val))
+	for _, cfg := range []Config{{}, {Level: 7}, {Level: -2}, {MinSize: -1, MaxSize: -1}} {
+		c, err := newCodec(cfg)
+		require.NoError(t, err, "%+v", cfg)
+		require.Equal(t, want, c.encode(val), "%+v", cfg)
+	}
 }
 
 func Test_Encode_StoresSmallValuesAsIs(t *testing.T) {
@@ -95,15 +107,16 @@ func Test_Encode_StoresValuesOverMaxSizeAsIs(t *testing.T) {
 func Test_Decode_RefusesClaimsOverMaxSize(t *testing.T) {
 	val := textValue(4 << 20)
 	stored := mustCodec(t, Config{MinSize: 1}).encode(val)
+	small := reader(t, 1<<20)
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	got, err := decode(stored, 1<<20)
+	got, err := small.decode(stored)
 	runtime.ReadMemStats(&after)
 	require.ErrorIs(t, err, ErrTooLarge)
 	require.NotErrorIs(t, err, ErrCorrupt, "a value over MaxSize is not damaged")
 	require.Nil(t, got)
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(64<<10), "refused before the value is allocated")
-	got, err = decode(stored, 4<<20)
+	got, err = reader(t, 4<<20).decode(stored)
 	require.NoError(t, err, "a value of exactly MaxSize is read")
 	require.Equal(t, val, got)
 }
@@ -193,7 +206,7 @@ func Test_Zlib_PoolDoesNotKeepThePayload(t *testing.T) {
 			buf := make([]byte, len(input)) // only decode, and the reader it pools, can reach this array
 			copy(buf, input)
 			p := weak.Make(&buf[0])
-			_, _ = decode(buf, maxValueSize)
+			_, _ = reader(t, maxValueSize).decode(buf)
 			return p
 		}()
 		// The reader goes back to a sync.Pool, which keeps it through one collection.
@@ -222,14 +235,14 @@ func Test_Encode_EscapesValuesThatStartWithMagic(t *testing.T) {
 	} {
 		stored := c.encode(val)
 		require.Equal(t, append([]byte("\xc1GFZ\x00"), val...), stored)
-		got, err := decode(stored, maxValueSize)
+		got, err := reader(t, maxValueSize).decode(stored)
 		require.NoError(t, err)
 		require.Equal(t, val, got)
 	}
 	val := append([]byte("\xc1GFZ"), textValue(16<<10)...) // compressible: compressed like any other value
 	stored := c.encode(val)
 	require.Equal(t, byte(Zstd), stored[4])
-	got, err := decode(stored, maxValueSize)
+	got, err := reader(t, maxValueSize).decode(stored)
 	require.NoError(t, err)
 	require.Equal(t, val, got)
 }
@@ -240,7 +253,7 @@ func Test_Decode_ReturnsRawValuesUnchanged(t *testing.T) {
 		[]byte("12345"), []byte(`{"a":1}`), stampedValue(2048), gzipped(textValue(4096)),
 		randomValue(64), {}, []byte("\xc1GF"),
 	} {
-		got, err := decode(raw, maxValueSize)
+		got, err := reader(t, maxValueSize).decode(raw)
 		require.NoError(t, err)
 		require.Equal(t, raw, got)
 	}
@@ -267,7 +280,7 @@ func Test_Decode_RejectsCorruptValues(t *testing.T) {
 	for name, stored := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			got, err := decode(stored, maxValueSize)
+			got, err := reader(t, maxValueSize).decode(stored)
 			require.ErrorIs(t, err, ErrCorrupt)
 			require.Nil(t, got)
 		})
@@ -276,11 +289,12 @@ func Test_Decode_RejectsCorruptValues(t *testing.T) {
 
 // Not parallel: it measures the bytes the process allocates while decode runs.
 func Test_Decode_RefusesLengthsThePayloadCannotReach(t *testing.T) {
+	r := reader(t, maxValueSize)
 	for _, a := range allAlgorithms {
 		stored := append(binary.AppendUvarint([]byte(magic+string(byte(a))), maxValueSize), "tiny"...)
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
-		got, err := decode(stored, maxValueSize)
+		got, err := r.decode(stored)
 		runtime.ReadMemStats(&after)
 		require.ErrorIs(t, err, ErrCorrupt)
 		require.Nil(t, got)
@@ -297,7 +311,7 @@ func Test_MaxRatio_HoldsForTheEncoders(t *testing.T) {
 		for _, l := range allLevels {
 			stored := mustCodec(t, Config{Algorithm: a, Level: l, MinSize: 1}).encode(zeros)
 			require.LessOrEqual(t, uint64(len(zeros)), im.maxRatio*uint64(len(payloadOf(stored))), "%s %d", a, l)
-			got, err := decode(stored, maxValueSize)
+			got, err := reader(t, maxValueSize).decode(stored)
 			require.NoError(t, err)
 			require.Equal(t, zeros, got)
 		}
@@ -312,7 +326,7 @@ func Test_RoundTrip(t *testing.T) {
 			for _, size := range []int{1, 1023, 1024, 64 << 10, 1 << 20} {
 				for kind, val := range map[string][]byte{"text": textValue(size), "random": randomValue(size), "stamped": stampedValue(size)} {
 					stored := c.encode(val)
-					got, err := decode(stored, maxValueSize)
+					got, err := reader(t, maxValueSize).decode(stored)
 					require.NoError(t, err, "%s %d %s %d", a, l, kind, size)
 					require.Equal(t, val, got)
 					if kind == "text" && size >= 1024 {
@@ -333,7 +347,7 @@ func FuzzDecode(f *testing.F) {
 	f.Add([]byte("plain"))
 	f.Fuzz(func(t *testing.T, stored []byte) {
 		// The small cap keeps any input from allocating more than 1 MiB for the value.
-		got, err := decode(stored, 1<<20)
+		got, err := reader(t, 1<<20).decode(stored)
 		if err != nil {
 			require.True(t, errors.Is(err, ErrCorrupt) || errors.Is(err, ErrTooLarge), "%v", err)
 			require.Nil(t, got)
@@ -358,7 +372,7 @@ func FuzzRoundTrip(f *testing.F) {
 			Level:     allLevels[int(level)%len(allLevels)],
 			MinSize:   1,
 		})
-		got, err := decode(c.encode(val), maxValueSize)
+		got, err := reader(t, maxValueSize).decode(c.encode(val))
 		require.NoError(t, err)
 		require.Equal(t, val, got)
 	})

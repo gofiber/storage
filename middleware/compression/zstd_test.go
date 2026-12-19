@@ -40,7 +40,7 @@ func Test_Decode_ZstdRefusesClaimsItsFrameContradicts(t *testing.T) {
 	require.NoError(t, h.Decode(payloadOf(unsized)))
 	require.False(t, h.HasFCS, "values under 256 bytes are written without their size")
 
-	half := payloadOf(c.encode(textValue(2048)))
+	half, r := payloadOf(c.encode(textValue(2048))), reader(t, maxValueSize)
 	for name, stored := range map[string][]byte{
 		"junk payload with a large claim":      append(binary.AppendUvarint([]byte(magic+"\x01"), 64<<20), randomValue(16<<10)...),
 		"sized frame with an inflated claim":   withLength(sized, 16<<20),
@@ -50,7 +50,7 @@ func Test_Decode_ZstdRefusesClaimsItsFrameContradicts(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
-			got, err := decode(stored, maxValueSize)
+			got, err := r.decode(stored)
 			runtime.ReadMemStats(&after)
 			require.ErrorIs(t, err, ErrCorrupt)
 			require.Nil(t, got)

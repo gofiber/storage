@@ -36,11 +36,10 @@ type codec struct {
 	disabled  bool
 }
 
-// newCodec builds the codec for a config whose defaults are filled in.
-func newCodec(cfg Config) (codec, error) {
-	if cfg.Level < LevelDisabled || cfg.Level > LevelBetter {
-		return codec{}, fmt.Errorf("compression: unknown level %d", cfg.Level)
-	}
+// newCodec builds the codec for a config as New was given it. configDefault fills in its defaults and keeps its
+// level and sizes within range, so the only setting left to refuse is an unknown algorithm.
+func newCodec(config ...Config) (codec, error) {
+	cfg := configDefault(config...)
 	im, ok := implFor(cfg.Algorithm)
 	if !ok {
 		return codec{}, fmt.Errorf("compression: unknown algorithm %d", cfg.Algorithm)
@@ -123,8 +122,8 @@ func hasMagic(b []byte) bool {
 }
 
 // decode returns the value behind stored bytes, whichever algorithm wrote them. A value without the header is
-// returned as it is. maxSize bounds the decoded size.
-func decode(stored []byte, maxSize int) ([]byte, error) {
+// returned as it is. The codec's maxSize bounds the decoded size.
+func (c codec) decode(stored []byte) ([]byte, error) {
 	if !hasMagic(stored) {
 		return stored, nil
 	}
@@ -153,8 +152,8 @@ func decode(stored []byte, maxSize int) ([]byte, error) {
 	if size > im.maxRatio*uint64(len(payload)) {
 		return nil, fmt.Errorf("%w: %s: length %d is more than a %d-byte payload can hold", ErrCorrupt, a, size, len(payload))
 	}
-	if size > uint64(maxSize) {
-		return nil, fmt.Errorf("%w: %s: %d bytes, and MaxSize is %d", ErrTooLarge, a, size, maxSize)
+	if size > uint64(c.maxSize) {
+		return nil, fmt.Errorf("%w: %s: %d bytes, and MaxSize is %d", ErrTooLarge, a, size, c.maxSize)
 	}
 	val, err := im.decompress(payload, int(size))
 	if err != nil {

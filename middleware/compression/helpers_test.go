@@ -66,10 +66,16 @@ func payloadOf(stored []byte) []byte {
 	return stored[len(magic)+1+n:]
 }
 
-// mustCodec returns the codec for cfg, with its defaults filled in.
+// mustCodec returns the codec for cfg.
 func mustCodec(tb testing.TB, cfg Config) codec {
 	tb.Helper()
-	c, err := newCodec(configDefault(cfg))
+	c, err := newCodec(cfg)
 	require.NoError(tb, err)
 	return c
+}
+
+// reader returns a codec that reads values of up to maxSize bytes. It is disabled, so it builds no compressor.
+func reader(tb testing.TB, maxSize int) codec {
+	tb.Helper()
+	return mustCodec(tb, Config{Level: LevelDisabled, MaxSize: maxSize})
 }
