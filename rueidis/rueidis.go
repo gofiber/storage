@@ -289,13 +289,8 @@ func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta in
 	if ctx.Done() != nil {
 		key = strings.Clone(key)
 	}
-	// Rounded up, so a credit's bound never falls below the PTTL it is compared with, short of the
-	// longest Duration, whose milliseconds would overflow the ttl returned.
-	ms := exp.Milliseconds()
-	if exp%time.Millisecond != 0 && ms < math.MaxInt64/int64(time.Millisecond) {
-		ms++
-	}
-	args := []string{strconv.FormatInt(delta, 10), strconv.FormatInt(ms, 10)}
+	// Rounded up, so a credit's bound never falls below the PTTL it is compared with.
+	args := []string{strconv.FormatInt(delta, 10), strconv.FormatInt(expirationMilliseconds(exp), 10)}
 	res, err := incrementScript.Exec(ctx, s.db, []string{key}, args).AsIntSlice()
 	if err != nil {
 		return 0, 0, err

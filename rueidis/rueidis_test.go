@@ -963,6 +963,10 @@ func rawPTTL(t testing.TB, db rueidis.Client, key string) time.Duration {
 	t.Helper()
 	ms, err := db.Do(context.Background(), db.B().Pttl().Key(key).Build()).AsInt64()
 	require.NoError(t, err)
+	// Capped as the driver caps it: a PX rounded up from the longest Duration exceeds it.
+	if ms > math.MaxInt64/int64(time.Millisecond) {
+		return time.Duration(math.MaxInt64)
+	}
 	return time.Duration(ms) * time.Millisecond
 }
 
@@ -1104,8 +1108,7 @@ func Test_Rueidis_Increment_LongExpiry(t *testing.T) {
 	count, ttl, err := testStore.IncrementWithContext(ctx, "c", 1, time.Duration(math.MaxInt64))
 	require.NoError(t, err)
 	require.Equal(t, int64(1), count)
-	require.Positive(t, ttl)
-	require.LessOrEqual(t, ttl, time.Duration(math.MaxInt64))
+	require.Equal(t, time.Duration(math.MaxInt64), ttl, "exp is rounded up past the longest Duration")
 	require.Positive(t, rawPTTL(t, testStore.Conn(), "c"))
 }
 
@@ -1534,7 +1537,6 @@ func Test_Rueidis_Increment_LostReply(t *testing.T) {
 			ctx := context.Background()
 			key := "lost:" + tc.name
 
-			// Also leaves the script on the server, so the call below is an EVALSHA that runs it.
 			count, _, err := store.IncrementWithContext(ctx, key, 3, time.Minute)
 			require.NoError(t, err)
 			require.Equal(t, int64(3), count)
