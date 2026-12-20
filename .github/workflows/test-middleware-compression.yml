@@ -1,0 +1,57 @@
+on:
+  push:
+    branches:
+      - master
+      - main
+    paths:
+      - 'middleware/compression/**'
+      # its tests run over the Memory driver in this repository
+      - 'memory/**'
+      - '.github/workflows/test-middleware-compression.yml'
+  pull_request:
+    paths:
+      - 'middleware/compression/**'
+      # its tests run over the Memory driver in this repository
+      - 'memory/**'
+      - '.github/workflows/test-middleware-compression.yml'
+  workflow_dispatch:
+name: "Tests Compression"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  Tests:
+    strategy:
+      matrix:
+        go-version:
+          - 1.26.x
+          - 1.27.x
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 30
+    steps:
+      - name: Fetch Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '${{ matrix.go-version }}'
+          check-latest: true
+          cache-dependency-path: middleware/compression/go.sum
+      - name: Test Compression
+        uses: gofiber/.github/.github/actions/gotestsum@main
+        with:
+          working-directory: ./middleware/compression
+          packages: ./...
+          rerun-fails: '2'
+          args: -race -count=1
+      # The race detector does not support 386, so the 32-bit run goes without it.
+      - name: Test Compression on 32-bit
+        working-directory: ./middleware/compression
+        env:
+          GOARCH: '386'
+        run: go test ./... -count=1

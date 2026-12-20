@@ -109,6 +109,13 @@ type Storage interface {
 
 See the benchmarks under https://gofiber.github.io/storage/benchmarks
 
+## 🧩 Middleware
+
+Middleware wraps one of the storages above and adds a feature to it. Not every storage suits every middleware: each
+middleware's README says which ones it works with.
+
+- [Compression](./middleware/compression/README.md) <a href="https://github.com/gofiber/storage/actions?query=workflow%3A%22Tests+Compression%22"> <img src="https://img.shields.io/github/actions/workflow/status/gofiber/storage/test-middleware-compression.yml?branch=main&label=%F0%9F%A7%AA%20&style=flat&color=75C46B" alt="Compression Tests Status"/> </a>
+
 <!-- skip-docs -->
 ## ☕ Supporters
 

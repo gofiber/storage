@@ -41,7 +41,7 @@ jobs:
       - name: Generate filters
         id: filter-setup
         run: |
-          filters=$(find . -maxdepth 1 -type d ! -path ./.git ! -path . ! -path ./testhelpers -exec basename {} \; | grep -v '^\.' | awk '{printf "%s: \"%s/**\"\n", $1, $1}')
+          filters=$({ find . -maxdepth 1 -type d ! -path ./.git ! -path . ! -path ./testhelpers ! -path ./middleware -exec basename {} \; | grep -v '^\.'; find middleware -mindepth 1 -maxdepth 1 -type d ! -name '.*'; } | awk '{printf "%s: \"%s/**\"\n", $1, $1}')
           {
             echo "filters<<EOF"
             echo "$filters"
@@ -61,10 +61,20 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
-          packages=$(find . -maxdepth 1 -type d ! -path ./.git ! -path . ! -path ./testhelpers -exec basename {} \; | grep -v '^\.' | jq -R -s -c 'split("\n") | map(select(length > 0)) | sort')
+          packages=$({ find . -maxdepth 1 -type d ! -path ./.git ! -path . ! -path ./testhelpers ! -path ./middleware -exec basename {} \; | grep -v '^\.'; find middleware -mindepth 1 -maxdepth 1 -type d ! -name '.*'; } | jq -R -s -c 'split("\n") | map(select(length > 0)) | sort')
           echo "packages=$packages" >> "$GITHUB_OUTPUT"
+      # The shared benchmark page lists only the top-level folders under
+      # benchmarks/, so a nested module publishes to a flat folder:
+      # middleware/compression -> benchmarks/middleware-compression.
+      - name: Map nested data folders
+        id: data-dirs
+        shell: bash
+        run: |
+          dirs=$(find middleware -mindepth 1 -maxdepth 1 -type d ! -name '.*' | jq -R -s -c 'split("\n") | map(select(length > 0) | {key: ., value: gsub("/"; "-")}) | from_entries')
+          echo "dirs=$dirs" >> "$GITHUB_OUTPUT"
     outputs:
       packages: ${{ github.event_name == 'workflow_dispatch' && steps.all-packages.outputs.packages || steps.filter.outputs.changes || '[]' }}
+      data-dirs: ${{ steps.data-dirs.outputs.dirs || '{}' }}
 
   compare:
     needs: changes
@@ -82,7 +92,7 @@ jobs:
       # stays on x64 while the org default is arm64: mcr.microsoft.com/mssql/server ships amd64 only
       runs-on: blacksmith-2vcpu-ubuntu-2404
       working-directory: ${{ matrix.package }}
-      benchmark-data-dir-path: benchmarks/${{ matrix.package }}
+      benchmark-data-dir-path: benchmarks/${{ fromJSON(needs.changes.outputs.data-dirs)[matrix.package] || matrix.package }}
       go-test-flags: "-timeout 900s"
       alert-threshold: "300%"
       # ~9 months of per-package publishes (24-27 in the 90 days before 2026-07)

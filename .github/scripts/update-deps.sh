@@ -1,9 +1,10 @@
 #!/bin/bash
 
-# Loop over all directories except dot-directories
-for dir in */ ; do
-  # Skip hidden directories
+# Loop over all module directories except dot-directories, including those under middleware/
+for dir in */ middleware/*/ ; do
+  # Skip hidden directories and middleware/ itself
   [[ "$dir" == .* ]] && continue
+  [ -f "$dir/go.mod" ] || continue
 
   if [ -d "$dir" ]; then
     echo "Processing $dir"
