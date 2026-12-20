@@ -32,11 +32,14 @@ func (s *Storage) Delete(key string) error
 func (s *Storage) DeleteWithContext(ctx context.Context, key string) error
 func (s *Storage) Reset() error
 func (s *Storage) ResetWithContext(ctx context.Context) error
+func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error)
 func (s *Storage) Close() error
 func (s *Storage) Conn() valkey.Client
 ```
 
 **Note:** `AlwaysPipelining` defaults to true and this config reads a zero value as "not set", so setting it to false has no effect. Use `DisableAlwaysPipelining: true` to turn it off, the same way `DisableRetry` and `DisableCache` work.
+
+**Note:** `IncrementWithContext` sends its script once and never retries it, whatever `DisableRetry` says. If the reply is lost, for example when the connection drops after the server ran the script, the call returns an error and the increment may or may not have been applied, but never more than once: a lost reply never gives back or counts more than one hit. The one exception is a client passed to `NewFromConnection` or `NewFromConnectionWithContext` with `ConnLifetime` set: if its connection expires while a reply is outstanding and the server does not answer within about a second, the client sends the script again, so it can run more than once. The script calls `PTTL`, `GET`, `SET` and `INCRBY`, so an ACL user needs `EVAL` and those commands.
 
 ### Installation
 
