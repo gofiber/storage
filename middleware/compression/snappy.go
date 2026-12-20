@@ -8,6 +8,15 @@ import (
 	"github.com/klauspost/compress/s2"
 )
 
+// snappyImpl is the Snappy implementation.
+var snappyImpl = impl{
+	name:          "snappy",
+	newCompressor: snappyCompressor,
+	decompress:    snappyDecompress,
+	// A 3-byte copy writes at most 64 bytes.
+	maxRatio: 22,
+}
+
 // snappyEncoders maps each Level to an s2 encoder that writes the snappy block format.
 var snappyEncoders = [...]func(dst, src []byte) []byte{
 	LevelDefault:         s2.EncodeSnappy,

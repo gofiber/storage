@@ -8,6 +8,15 @@ import (
 	"github.com/pierrec/lz4/v4"
 )
 
+// lz4Impl is the LZ4 implementation.
+var lz4Impl = impl{
+	name:          "lz4",
+	newCompressor: lz4Compressor,
+	decompress:    lz4Decompress,
+	// Each extra byte of a match's length adds at most 255 to it.
+	maxRatio: 255,
+}
+
 // lz4Block is an lz4 block compressor. Each keeps a hash table between calls and is not safe for concurrent use.
 type lz4Block interface {
 	CompressBlock(src, dst []byte) (int, error)

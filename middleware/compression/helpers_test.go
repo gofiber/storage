@@ -12,8 +12,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// allAlgorithms lists the algorithms the tests run against.
-var allAlgorithms = []Algorithm{Zstd, Zlib, LZ4, Snappy}
+// allAlgorithms lists every algorithm that has an implementation, so the tests cover a new one without it being
+// added here. Test_Algorithms_KeepTheirIdsAndNames checks the list itself.
+var allAlgorithms = func() []Algorithm {
+	var all []Algorithm
+	for id := range impls {
+		if _, ok := implFor(Algorithm(id)); ok {
+			all = append(all, Algorithm(id))
+		}
+	}
+	return all
+}()
 
 // allLevels lists every level, the default included.
 var allLevels = []Level{LevelBestSpeed, LevelDefault, LevelBetter, LevelBestCompression}

@@ -6,9 +6,13 @@ type compressFunc func(dst, src []byte) ([]byte, error)
 // decompressFunc returns the size bytes that src decodes to, and an error if it decodes to anything else.
 type decompressFunc func(src []byte, size int) ([]byte, error)
 
-// impl is one algorithm's implementation.
+// impl is one algorithm's implementation. Each algorithm's file declares its own.
 type impl struct {
-	// newCompressor returns the compressor for a level.
+	// name is what Algorithm.String returns.
+	name string
+
+	// newCompressor returns the compressor for a level, which is one configDefault lets through and is not
+	// LevelDisabled.
 	newCompressor func(Level) (compressFunc, error)
 
 	// decompress decodes a payload.
@@ -19,16 +23,13 @@ type impl struct {
 	maxRatio uint64
 }
 
-// impls holds the implementations, indexed by Algorithm.
+// impls holds the implementations, indexed by Algorithm. A new algorithm adds its id to config.go, its
+// implementation in a file of its own, and one line here; the tests then run against it.
 var impls = [...]impl{
-	// A 4-byte RLE block decodes to 128 KiB.
-	Zstd: {newCompressor: zstdCompressor, decompress: zstdDecompress, maxRatio: 32768},
-	// Deflate's limit.
-	Zlib: {newCompressor: zlibCompressor, decompress: zlibDecompress, maxRatio: 1032},
-	// Each extra byte of a match's length adds at most 255 to it.
-	LZ4: {newCompressor: lz4Compressor, decompress: lz4Decompress, maxRatio: 255},
-	// A 3-byte copy writes at most 64 bytes.
-	Snappy: {newCompressor: snappyCompressor, decompress: snappyDecompress, maxRatio: 22},
+	Zstd:   zstdImpl,
+	Zlib:   zlibImpl,
+	LZ4:    lz4Impl,
+	Snappy: snappyImpl,
 }
 
 // implFor returns the implementation of a, and false when there is none.

@@ -19,18 +19,10 @@ const (
 
 // String returns the algorithm's name.
 func (a Algorithm) String() string {
-	switch a {
-	case Zstd:
-		return "zstd"
-	case Zlib:
-		return "zlib"
-	case LZ4:
-		return "lz4"
-	case Snappy:
-		return "snappy"
-	default:
-		return fmt.Sprintf("algorithm(%d)", uint8(a))
+	if im, ok := implFor(a); ok {
+		return im.name
 	}
+	return fmt.Sprintf("algorithm(%d)", uint8(a))
 }
 
 // Level trades compression speed for size. Its names and values are those of Fiber's compress middleware, with

@@ -39,6 +39,21 @@ func Test_ConfigDefault_CapsAChangedDefault(t *testing.T) {
 	require.Equal(t, 512<<20, configDefault().MaxSize)
 }
 
+func Test_Algorithms_KeepTheirIdsAndNames(t *testing.T) {
+	t.Parallel()
+	// The id is stored in front of every compressed value, so it never changes; a new algorithm gets the next one.
+	names := map[Algorithm]string{}
+	for _, a := range allAlgorithms {
+		names[a] = a.String()
+	}
+	require.Equal(t, map[Algorithm]string{1: "zstd", 2: "zlib", 3: "lz4", 4: "snappy"}, names)
+	require.Equal(t, map[Algorithm]string{1: "zstd", 2: "zlib", 3: "lz4", 4: "snappy"},
+		map[Algorithm]string{Zstd: "zstd", Zlib: "zlib", LZ4: "lz4", Snappy: "snappy"})
+	// The id 0 is the escape for raw values, and an id without an implementation has no name of its own.
+	require.Equal(t, "algorithm(0)", Algorithm(0).String())
+	require.Equal(t, "algorithm(9)", Algorithm(9).String())
+}
+
 func Test_Levels_MatchFiberCompress(t *testing.T) {
 	t.Parallel()
 	// The names and values of Fiber's middleware/compress levels, so a level means the same in both; LevelBetter

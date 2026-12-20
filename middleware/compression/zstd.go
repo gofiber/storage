@@ -9,6 +9,15 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
+// zstdImpl is the Zstd implementation.
+var zstdImpl = impl{
+	name:          "zstd",
+	newCompressor: zstdCompressor,
+	decompress:    zstdDecompress,
+	// A 4-byte RLE block decodes to 128 KiB.
+	maxRatio: 32768,
+}
+
 // zstdEncoders builds one encoder per level on first use. EncodeAll is safe for concurrent use and starts no
 // goroutines, so each encoder is shared by every wrapper and never closed.
 var zstdEncoders = [...]func() (*zstd.Encoder, error){

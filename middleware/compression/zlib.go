@@ -10,6 +10,15 @@ import (
 	"github.com/klauspost/compress/zlib"
 )
 
+// zlibImpl is the Zlib implementation.
+var zlibImpl = impl{
+	name:          "zlib",
+	newCompressor: zlibCompressor,
+	decompress:    zlibDecompress,
+	// Deflate's limit.
+	maxRatio: 1032,
+}
+
 // zlibLevels maps each Level to a zlib level.
 var zlibLevels = [...]int{
 	LevelDefault:         6,
