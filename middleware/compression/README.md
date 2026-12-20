@@ -96,7 +96,9 @@ instance that reads a store needs a `MaxSize` at least as large as that of every
 their larger values.
 
 **Note:** A value that cannot be decoded, because it was corrupted or written by a later version with an algorithm this
-one does not know, makes `Get` return an error that wraps `compression.ErrCorrupt`.
+one does not know, makes `Get` return an error that wraps `compression.ErrCorrupt`. Zstd and Zlib carry a checksum
+and refuse corrupted data. LZ4 and Snappy store blocks without one: they catch a broken structure, but a flipped bit
+can decode to wrong data without an error.
 
 ### Installation
 Compression is tested on the 2 last [Go versions](https://golang.org/dl/) with support for modules. So make sure to initialize one first if you didn't do that yet:
@@ -150,8 +152,7 @@ is why `MinSize` defaults to 1024.
 - **Zstd**, the default, saves the most for its speed.
 - **LZ4** and **Snappy** decompress several times faster and save less. They suit stores read far more often than
   written, and the Memory storage, where there is no network to hide the time.
-- **Zlib** saves about as much as Zstd but compresses up to 2.7 times slower on larger values. Choose it when other
-  readers need zlib.
+- **Zlib** saves about as much as Zstd but compresses up to 2.7 times slower on larger values.
 
 `LevelBetter` and `LevelBestCompression` save a few percent more and cost much more:
 

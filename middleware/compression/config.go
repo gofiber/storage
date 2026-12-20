@@ -11,9 +11,9 @@ const (
 	Zstd Algorithm = 1
 	// Zlib is zlib, a deflate stream: about the saving of Zstd, but slower to compress.
 	Zlib Algorithm = 2
-	// LZ4 is the lz4 block format: the fastest to decompress, and the smallest saving.
+	// LZ4 is the lz4 block format: the fastest to decompress, and the smallest saving. It has no checksum.
 	LZ4 Algorithm = 3
-	// Snappy is the snappy block format: fast both ways, saving between LZ4 and Zstd.
+	// Snappy is the snappy block format: fast both ways, saving between LZ4 and Zstd. It has no checksum.
 	Snappy Algorithm = 4
 )
 
