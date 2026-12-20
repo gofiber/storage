@@ -8,8 +8,6 @@ import (
 	"io"
 	"runtime"
 	"slices"
-	"strconv"
-	"strings"
 	"testing"
 	"weak"
 
@@ -136,66 +134,6 @@ func Test_Encode_ReturnsExactlySizedValues(t *testing.T) {
 		stored := mustCodec(t, Config{Algorithm: a}).encode(textValue(16 << 10))
 		require.Equal(t, len(stored), cap(stored), a.String())
 	}
-}
-
-func Test_Encode_StoresIntegersAsIs(t *testing.T) {
-	t.Parallel()
-	// An integer stays readable by a store's IncrementWithContext even where MinSize lets it be compressed; zlib's
-	// higher levels would otherwise shrink these.
-	for _, l := range allLevels {
-		c := mustCodec(t, Config{Algorithm: Zlib, Level: l, MinSize: 1})
-		for _, v := range []string{"1111111111111111111", "-1111111111111111111", "0000000000000000000"} {
-			require.Equal(t, []byte(v), c.encode([]byte(v)), "level %d %q", l, v)
-		}
-	}
-	// A longer run of digits is no int64, and compresses like any other value (zlib's faster levels store inputs this
-	// short as they are, so the best level shows it).
-	c := mustCodec(t, Config{Algorithm: Zlib, Level: LevelBestCompression, MinSize: 1})
-	require.Equal(t, byte(Zlib), c.encode(bytes.Repeat([]byte("1"), 64))[4])
-}
-
-func Test_Encode_StoresZeroPaddedIntegersAsIs(t *testing.T) {
-	t.Parallel()
-	// strconv.ParseInt, which the Memory store's IncrementWithContext uses, reads any number of leading zeros, so these
-	// are integers however long they are.
-	c := mustCodec(t, Config{})
-	zeros := func(n int) []byte { return bytes.Repeat([]byte("0"), n) }
-	for _, v := range [][]byte{
-		zeros(1024),
-		append(append([]byte("-"), zeros(2000)...), "42"...),
-		append(append([]byte("+"), zeros(4096)...), "9223372036854775807"...),
-	} {
-		require.Equal(t, v, c.encode(v), "%.12q... (%d bytes)", v, len(v))
-	}
-	// One more than the largest int64 is no integer, and compresses like any other value.
-	require.Equal(t, byte(Zstd), c.encode(append(zeros(1024), "9223372036854775808"...))[4])
-}
-
-// isIntegerCases are inputs where a classifier and strconv.ParseInt could disagree.
-var isIntegerCases = []string{
-	"", "-", "+", "0", "-0", "+0", "000", "007", "-007", "+007", "00-1", "00+5", "0-0", "+-1", "--1", "-+1",
-	"9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809",
-	"0009223372036854775807", "-0009223372036854775808", "1_000", " 1", "1 ", "0x10", "\u0661",
-	strings.Repeat("0", 1024) + "-1", strings.Repeat("0", 1024) + "+1", strings.Repeat("0", 1024) + "42",
-	"-" + strings.Repeat("0", 1024) + "9223372036854775808",
-}
-
-func Test_IsInteger_AgreesWithParseInt(t *testing.T) {
-	t.Parallel()
-	for _, v := range isIntegerCases {
-		_, err := strconv.ParseInt(v, 10, 64)
-		require.Equal(t, err == nil, isInteger([]byte(v)), "%.40q", v)
-	}
-}
-
-func FuzzIsInteger(f *testing.F) {
-	for _, v := range isIntegerCases {
-		f.Add(v)
-	}
-	f.Fuzz(func(t *testing.T, v string) {
-		_, err := strconv.ParseInt(v, 10, 64)
-		require.Equal(t, err == nil, isInteger([]byte(v)), "%.40q", v)
-	})
 }
 
 // Not parallel: it watches what the collector frees.

@@ -1,12 +1,14 @@
 package compression
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -454,6 +456,73 @@ func Test_Storage_SetWithContextChecksTheContextFirst(t *testing.T) {
 	require.ErrorIs(t, w.SetWithContext(ctx, "k", textValue(64<<10), 0), context.Canceled)
 	require.Zero(t, calls, "a done context must not pay for compression")
 	require.Nil(t, inner.raw("k"))
+}
+
+func Test_Storage_StoresIntegersAsIs(t *testing.T) {
+	t.Parallel()
+	// An integer stays readable by a store's IncrementWithContext even where MinSize lets it be compressed; zlib's
+	// higher levels would otherwise shrink these.
+	for _, l := range allLevels {
+		inner := newMapStore()
+		store := New(inner, Config{Algorithm: Zlib, Level: l, MinSize: 1})
+		for _, v := range []string{"1111111111111111111", "-1111111111111111111", "0000000000000000000"} {
+			require.NoError(t, store.Set("n", []byte(v), 0))
+			require.Equal(t, []byte(v), inner.raw("n"), "level %d %q", l, v)
+		}
+	}
+	// A longer run of digits is no int64, and compresses like any other value (zlib's faster levels store inputs this
+	// short as they are, so the best level shows it).
+	inner := newMapStore()
+	store := New(inner, Config{Algorithm: Zlib, Level: LevelBestCompression, MinSize: 1})
+	require.NoError(t, store.Set("n", bytes.Repeat([]byte("1"), 64), 0))
+	require.Equal(t, byte(Zlib), inner.raw("n")[4])
+}
+
+func Test_Storage_StoresZeroPaddedIntegersAsIs(t *testing.T) {
+	t.Parallel()
+	// strconv.ParseInt, which the Memory store's IncrementWithContext uses, reads any number of leading zeros, so these
+	// are integers however long they are.
+	inner := newMapStore()
+	store := New(inner)
+	zeros := func(n int) []byte { return bytes.Repeat([]byte("0"), n) }
+	for _, v := range [][]byte{
+		zeros(1024),
+		append(append([]byte("-"), zeros(2000)...), "42"...),
+		append(append([]byte("+"), zeros(4096)...), "9223372036854775807"...),
+	} {
+		require.NoError(t, store.Set("n", v, 0))
+		require.Equal(t, v, inner.raw("n"), "%.12q... (%d bytes)", v, len(v))
+	}
+	// One more than the largest int64 is no integer, and compresses like any other value.
+	require.NoError(t, store.Set("n", append(zeros(1024), "9223372036854775808"...), 0))
+	require.Equal(t, byte(Zstd), inner.raw("n")[4])
+}
+
+// isIntegerCases are inputs where a classifier and strconv.ParseInt could disagree.
+var isIntegerCases = []string{
+	"", "-", "+", "0", "-0", "+0", "000", "007", "-007", "+007", "00-1", "00+5", "0-0", "+-1", "--1", "-+1",
+	"9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809",
+	"0009223372036854775807", "-0009223372036854775808", "1_000", " 1", "1 ", "0x10", "\u0661",
+	strings.Repeat("0", 1024) + "-1", strings.Repeat("0", 1024) + "+1", strings.Repeat("0", 1024) + "42",
+	"-" + strings.Repeat("0", 1024) + "9223372036854775808",
+}
+
+func Test_IsInteger_AgreesWithParseInt(t *testing.T) {
+	t.Parallel()
+	for _, v := range isIntegerCases {
+		_, err := strconv.ParseInt(v, 10, 64)
+		require.Equal(t, err == nil, isInteger([]byte(v)), "%.40q", v)
+	}
+}
+
+func FuzzIsInteger(f *testing.F) {
+	for _, v := range isIntegerCases {
+		f.Add(v)
+	}
+	f.Fuzz(func(t *testing.T, v string) {
+		_, err := strconv.ParseInt(v, 10, 64)
+		require.Equal(t, err == nil, isInteger([]byte(v)), "%.40q", v)
+	})
 }
 
 func Test_Storage_SetIntegersStayIncrementable(t *testing.T) {

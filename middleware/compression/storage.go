@@ -1,7 +1,9 @@
 package compression
 
 import (
+	"bytes"
 	"context"
+	"strconv"
 	"time"
 )
 
@@ -116,9 +118,10 @@ func (w *counterWrapper) IncrementWithContext(ctx context.Context, key string, d
 	return w.counters.IncrementWithContext(ctx, key, delta, exp)
 }
 
-// encode returns what to store for val. An empty key or value is passed on as it is, for the store to ignore.
+// encode returns what to store for val. An empty key or value is passed on as it is, for the store to ignore, and so
+// is an integer, for the store's counters to read.
 func (w *wrapper) encode(key string, val []byte) []byte {
-	if key == "" || len(val) == 0 {
+	if key == "" || len(val) == 0 || isInteger(val) {
 		return val
 	}
 	return w.codec.encode(val)
@@ -130,4 +133,26 @@ func (w *wrapper) decoded(val []byte, err error) ([]byte, error) {
 		return val, err
 	}
 	return w.codec.decode(val)
+}
+
+// isInteger reports whether val is a decimal int64 as strconv.ParseInt reads it, with any number of leading zeros.
+// Such a value is never compressed, so a store's IncrementWithContext can still read it.
+func isInteger(val []byte) bool {
+	digits := val
+	if len(digits) > 0 && (digits[0] == '+' || digits[0] == '-') {
+		digits = digits[1:]
+	}
+	if len(digits) == 0 {
+		return false
+	}
+	// Leading zeros change nothing; an int64 has at most 19 significant digits, and a sign only comes first.
+	significant := bytes.TrimLeft(digits, "0")
+	if len(significant) == 0 {
+		return true
+	}
+	if len(significant) > 19 || significant[0] < '1' || significant[0] > '9' {
+		return false
+	}
+	_, err := strconv.ParseInt(string(val[:len(val)-len(digits)])+string(significant), 10, 64)
+	return err == nil
 }

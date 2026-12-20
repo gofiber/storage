@@ -1,11 +1,9 @@
 package compression
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"strconv"
 )
 
 const (
@@ -65,7 +63,7 @@ func newCodec(config ...Config) (codec, error) {
 // encode returns the bytes to store for val, which is not empty: val compressed behind a header when that makes it
 // smaller, and val as it is otherwise.
 func (c codec) encode(val []byte) []byte {
-	if c.disabled || len(val) < c.minSize || len(val) > c.maxSize || isInteger(val) {
+	if c.disabled || len(val) < c.minSize || len(val) > c.maxSize {
 		return raw(val)
 	}
 	dst := make([]byte, 0, len(magic)+1+binary.MaxVarintLen64+len(val))
@@ -81,28 +79,6 @@ func (c codec) encode(val []byte) []byte {
 	exact := make([]byte, len(out))
 	copy(exact, out)
 	return exact
-}
-
-// isInteger reports whether val is a decimal int64 as strconv.ParseInt reads it, with any number of leading zeros.
-// Such a value is never compressed, so a store's IncrementWithContext can still read it.
-func isInteger(val []byte) bool {
-	digits := val
-	if len(digits) > 0 && (digits[0] == '+' || digits[0] == '-') {
-		digits = digits[1:]
-	}
-	if len(digits) == 0 {
-		return false
-	}
-	// Leading zeros change nothing; an int64 has at most 19 significant digits, and a sign only comes first.
-	significant := bytes.TrimLeft(digits, "0")
-	if len(significant) == 0 {
-		return true
-	}
-	if len(significant) > 19 || significant[0] < '1' || significant[0] > '9' {
-		return false
-	}
-	_, err := strconv.ParseInt(string(val[:len(val)-len(digits)])+string(significant), 10, 64)
-	return err == nil
 }
 
 // raw returns val as it is stored uncompressed: unchanged, unless it begins with magic and so would be misread.
