@@ -913,7 +913,7 @@ func (c *recordingClient) DoCache(_ context.Context, cmd rueidis.Cacheable, _ ti
 	return rueidis.RedisResult{}
 }
 
-func Test_Rueidis_Commands_Copy_Key(t *testing.T) {
+func Test_Rueidis_Commands_Copy_Key_And_Value(t *testing.T) {
 	// Nothing listens there: ForceSingleClient still returns a client, and only its command builder is used.
 	offline, err := rueidis.NewClient(rueidis.ClientOption{InitAddress: []string{"127.0.0.1:1"}, ForceSingleClient: true})
 	require.Error(t, err)
@@ -924,14 +924,15 @@ func Test_Rueidis_Commands_Copy_Key(t *testing.T) {
 		client := &recordingClient{Client: offline}
 		testStore := NewFromConnection(client, Config{CacheTTL: ttl})
 
-		// Fiber passes keys that point into a request buffer, which it reuses once the call returned.
+		// Fiber passes keys and values that point into request buffers, which it reuses once the call returned.
 		buf := []byte("victim")
 		key := unsafe.String(&buf[0], len(buf))
+		val := []byte("doe")
 
 		// A context that can end: when it does, the real client leaves the command queued.
 		ctx, cancel := context.WithCancel(context.Background())
-		require.NoError(t, testStore.SetWithContext(ctx, key, []byte("doe"), 0))
-		require.NoError(t, testStore.SetWithContext(ctx, key, []byte("doe"), time.Minute))
+		require.NoError(t, testStore.SetWithContext(ctx, key, val, 0))
+		require.NoError(t, testStore.SetWithContext(ctx, key, val, time.Minute))
 		require.NoError(t, testStore.DeleteWithContext(ctx, key))
 		_, _ = testStore.GetWithContext(ctx, key)
 		cancel()
@@ -942,10 +943,14 @@ func Test_Rueidis_Commands_Copy_Key(t *testing.T) {
 			want++
 		}
 		copy(buf, "attack")
+		copy(val, "bad")
 
 		require.Len(t, client.sent, want, "CacheTTL %v", ttl)
 		for _, cmd := range client.sent {
 			require.Equal(t, "victim", cmd[1], "CacheTTL %v: %v", ttl, cmd)
+			if cmd[0] == "SET" {
+				require.Equal(t, "doe", cmd[2], "CacheTTL %v: %v", ttl, cmd)
+			}
 		}
 		require.NoError(t, testStore.Close())
 	}
