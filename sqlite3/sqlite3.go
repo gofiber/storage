@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -69,7 +70,7 @@ func New(config ...Config) *Storage {
 	cfg := configDefault(config...)
 
 	// Create db
-	db, err := sql.Open("sqlite3", cfg.Database)
+	db, err := sql.Open("sqlite3", withStmtCache(cfg.Database))
 	if err != nil {
 		panic(err)
 	}
@@ -80,6 +81,19 @@ func New(config ...Config) *Storage {
 	db.SetConnMaxLifetime(cfg.ConnMaxLifetime)
 
 	return newStorage(db, true, cfg)
+}
+
+// stmtCacheParam makes go-sqlite3 keep the prepared statements of each connection. Without it every call compiles
+// its SQL again, about half the time of a Get. The storage uses four, the rest is room for statements sent through Conn.
+const stmtCacheParam = "_stmt_cache_size=8"
+
+// withStmtCache adds stmtCacheParam to dsn. A size dsn sets itself is kept: go-sqlite3 reads the first one.
+func withStmtCache(dsn string) string {
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	return dsn + sep + stmtCacheParam
 }
 
 // NewFromConnection creates a new storage on an existing database handle, which stays the caller's to close.

@@ -890,3 +890,23 @@ func Test_SQLite3_WAL_Shared_Cache(t *testing.T) {
 		})
 	}
 }
+
+func Test_SQLite3_StatementCache(t *testing.T) {
+	require.Equal(t, "x.db?_stmt_cache_size=8", withStmtCache("x.db"))
+	require.Equal(t, ":memory:?_stmt_cache_size=8", withStmtCache(":memory:"))
+	require.Equal(t, "file:x.db?cache=shared&_stmt_cache_size=8", withStmtCache("file:x.db?cache=shared"))
+
+	// allocs reports what a Get allocates, which is more when its statement is compiled each time.
+	allocs := func(params string) float64 {
+		store := New(Config{Database: filepath.Join(t.TempDir(), "x.db") + params, ConnMaxLifetime: time.Hour})
+		defer store.Close() //nolint:errcheck // best effort cleanup
+		require.NoError(t, store.Set("john", []byte("doe"), 0))
+
+		return testing.AllocsPerRun(100, func() {
+			val, err := store.Get("john")
+			require.NoError(t, err)
+			require.Equal(t, []byte("doe"), val)
+		})
+	}
+	require.Less(t, allocs(""), allocs("?_stmt_cache_size=0"), "a size in the DSN wins over the default")
+}
