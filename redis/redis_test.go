@@ -1280,6 +1280,43 @@ func Test_Redis_Increment_ScriptFlush(t *testing.T) {
 	}
 }
 
+// The script needs EVAL, PTTL, GET, SET and INCRBY only, and a user denied SET leaves no counter behind.
+func Test_Redis_Increment_ACL(t *testing.T) {
+	ctx := context.Background()
+	addr := newConfigFromContainer(t, testredis.WithAddress()).Addrs[0]
+	admin := goredis.NewClient(&goredis.Options{Addr: addr})
+	defer func() { require.NoError(t, admin.Close()) }()
+	user := func(name string, rules ...any) *Storage {
+		args := append([]any{"ACL", "SETUSER", name, "on", ">secret", "~counter:*", "-@all"}, rules...)
+		require.NoError(t, admin.Do(ctx, args...).Err())
+		// The connection check sends PING, which the user may not run.
+		store := New(Config{Addrs: []string{addr}, Username: name, Password: "secret", SkipConnectionCheck: true})
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		return store
+	}
+
+	store := user("counter", "+eval", "+pttl", "+get", "+set", "+incrby")
+	for _, tc := range []struct {
+		delta, want int64
+	}{{delta: 1, want: 1}, {delta: 2, want: 3}, {delta: -1, want: 2}} {
+		count, _, err := store.IncrementWithContext(ctx, "counter:n", tc.delta, time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, count)
+		require.Positive(t, admin.PTTL(ctx, "counter:n").Val(), "the counter has an expiry")
+	}
+
+	require.NoError(t, admin.Set(ctx, "counter:plain", "41", 0).Err())
+	count, ttl, err := store.IncrementWithContext(ctx, "counter:plain", 1, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count, "a key without an expiry is replaced")
+	require.Equal(t, time.Minute, ttl)
+	require.Positive(t, admin.PTTL(ctx, "counter:plain").Val())
+
+	_, _, err = user("noset", "+eval", "+pttl", "+get", "+incrby").IncrementWithContext(ctx, "counter:m", 1, time.Minute)
+	require.ErrorContains(t, err, "no permissions")
+	require.Zero(t, admin.Exists(ctx, "counter:m").Val(), "a refused SET leaves no counter")
+}
+
 // The package loads and counts under GODEBUG=fips140=only, where hashing the script on the client panics: this
 // runs Test_Redis_Increment again in a child process in that mode.
 func Test_Redis_Increment_FIPS140Only(t *testing.T) {
