@@ -3,13 +3,17 @@ package memory
 import (
 	"context"
 	"errors"
+	"hash/maphash"
 	"maps"
 	"math"
+	"math/bits"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 )
 
 // ErrClosed is returned after Close: a Set landing afterwards would never be reclaimed.
@@ -26,8 +30,10 @@ var (
 
 // Storage interface that is implemented by storage providers
 type Storage struct {
-	mux        sync.RWMutex
-	db         map[string]entry
+	// shards split the keys by hash, so operations on different keys seldom wait for the same lock.
+	// Their number is a power of two.
+	shards     []shard
+	seed       maphash.Seed
 	gcInterval time.Duration
 	done       chan struct{}
 	stopped    chan struct{}
@@ -36,7 +42,59 @@ type Storage struct {
 	closed atomic.Bool
 }
 
+// shardsPerCPU is how many shards New makes for each CPU, up to maxShards in all.
+const (
+	shardsPerCPU = 4
+	maxShards    = 256
+)
+
+// shard is a part of the store with a lock of its own.
+type shard struct {
+	mux sync.RWMutex
+	db  map[string]entry
+
+	// Keeps the locks of two shards off one cache line, which their holders would otherwise contend for.
+	_ [128 - (unsafe.Sizeof(sync.RWMutex{})+unsafe.Sizeof(map[string]entry(nil)))%128]byte
+}
+
+// shardCount returns the number of shards for cpus CPUs.
+func shardCount(cpus int) int {
+	return min(1<<bits.Len(uint(cpus*shardsPerCPU-1)), maxShards)
+}
+
+// shard returns the shard key belongs to.
+func (s *Storage) shard(key string) *shard {
+	return &s.shards[maphash.String(s.seed, key)&uint64(len(s.shards)-1)]
+}
+
+// lockAll locks every shard for an operation on the whole store. Always in the same order, so two of them cannot deadlock.
+func (s *Storage) lockAll() {
+	for i := range s.shards {
+		s.shards[i].mux.Lock()
+	}
+}
+
+func (s *Storage) unlockAll() {
+	for i := range s.shards {
+		s.shards[i].mux.Unlock()
+	}
+}
+
+// rLockAll is lockAll for reading, which gives a view of the whole store at one moment.
+func (s *Storage) rLockAll() {
+	for i := range s.shards {
+		s.shards[i].mux.RLock()
+	}
+}
+
+func (s *Storage) rUnlockAll() {
+	for i := range s.shards {
+		s.shards[i].mux.RUnlock()
+	}
+}
+
 type entry struct {
+	// data is never written to once stored: Get copies it after releasing the lock.
 	data []byte
 
 	// expiry is the Unix nanosecond the entry expires at, 0 meaning never.
@@ -60,10 +118,14 @@ func New(config ...Config) *Storage {
 
 	// Create storage
 	store := &Storage{
-		db:         make(map[string]entry),
+		shards:     make([]shard, shardCount(runtime.GOMAXPROCS(0))),
+		seed:       maphash.MakeSeed(),
 		gcInterval: cfg.GCInterval,
 		done:       make(chan struct{}),
 		stopped:    make(chan struct{}),
+	}
+	for i := range store.shards {
+		store.shards[i].db = make(map[string]entry)
 	}
 
 	// Start garbage collector
@@ -80,9 +142,10 @@ func (s *Storage) Get(key string) ([]byte, error) {
 	if len(key) <= 0 {
 		return nil, nil
 	}
-	s.mux.RLock()
-	v, ok := s.db[key]
-	s.mux.RUnlock()
+	sh := s.shard(key)
+	sh.mux.RLock()
+	v, ok := sh.db[key]
+	sh.mux.RUnlock()
 	if !ok || v.expired() {
 		return nil, nil
 	}
@@ -110,8 +173,7 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 	var expire int64
 
 	// Copy key and value: Fiber's pooled buffers may be reused once the call returns.
-	keyCopy := strings.Clone(key)
-	valCopy := cloneBytes(val)
+	keyCopy, valCopy := own(key, val)
 
 	// A negative expiration means none rather than a deadline in the past, as the other drivers read it.
 	if exp > 0 {
@@ -125,15 +187,16 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 	}
 
 	e := entry{valCopy, expire}
-	s.mux.Lock()
-	defer s.mux.Unlock()
+	sh := s.shard(key)
+	sh.mux.Lock()
+	defer sh.mux.Unlock()
 
 	// Re-checked under the lock: the check above can pass just before Close, leaving an entry nothing can reclaim.
 	if s.closed.Load() {
 		return ErrClosed
 	}
 
-	s.db[keyCopy] = e
+	sh.db[keyCopy] = e
 	return nil
 }
 
@@ -157,15 +220,19 @@ func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta in
 		return 0, 0, errIncrementExpiration
 	}
 
-	s.mux.Lock()
-	defer s.mux.Unlock()
+	sh := s.shard(key)
+	sh.mux.Lock()
+	defer sh.mux.Unlock()
 	if s.closed.Load() {
 		return 0, 0, ErrClosed
 	}
 
+	// Holds the count until own copies it.
+	var digits [20]byte
+
 	now := time.Now().UnixNano()
 	// Only a live entry with an expiry is a counter; one without an expiry is replaced, as in Redis.
-	if e, ok := s.db[key]; ok && e.expiry != 0 && !e.expiredAt(now) {
+	if e, ok := sh.db[key]; ok && e.expiry != 0 && !e.expiredAt(now) {
 		count, err := strconv.ParseInt(string(e.data), 10, 64)
 		if err != nil {
 			return 0, 0, errNotCounter
@@ -181,8 +248,9 @@ func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta in
 			return 0, 0, errCounterOverflow
 		}
 		count += delta
-		// A string key is stored anew on assignment, so it is cloned as Set clones it.
-		s.db[strings.Clone(key)] = entry{strconv.AppendInt(nil, count, 10), e.expiry}
+		// A string key is stored anew on assignment, so it is copied as Set copies it.
+		keyCopy, data := own(key, strconv.AppendInt(digits[:0], count, 10))
+		sh.db[keyCopy] = entry{data, e.expiry}
 		return count, left, nil
 	}
 	if delta < 1 {
@@ -193,7 +261,8 @@ func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta in
 	if int64(exp) > math.MaxInt64-now {
 		expiry = math.MaxInt64
 	}
-	s.db[strings.Clone(key)] = entry{strconv.AppendInt(nil, delta, 10), expiry}
+	keyCopy, data := own(key, strconv.AppendInt(digits[:0], delta, 10))
+	sh.db[keyCopy] = entry{data, expiry}
 	// The lifetime of the stored deadline, which a clamp above may have shortened.
 	return delta, time.Duration(expiry - now), nil
 }
@@ -211,14 +280,15 @@ func (s *Storage) Delete(key string) error {
 	if len(key) <= 0 {
 		return nil
 	}
-	s.mux.Lock()
-	defer s.mux.Unlock()
+	sh := s.shard(key)
+	sh.mux.Lock()
+	defer sh.mux.Unlock()
 
 	if s.closed.Load() {
 		return ErrClosed
 	}
 
-	delete(s.db, key)
+	delete(sh.db, key)
 	return nil
 }
 
@@ -235,15 +305,16 @@ func (s *Storage) Reset() error {
 	if s.closed.Load() {
 		return ErrClosed
 	}
-	ndb := make(map[string]entry)
-	s.mux.Lock()
-	defer s.mux.Unlock()
+	s.lockAll()
+	defer s.unlockAll()
 
 	if s.closed.Load() {
 		return ErrClosed
 	}
 
-	s.db = ndb
+	for i := range s.shards {
+		s.shards[i].db = make(map[string]entry)
+	}
 	return nil
 }
 
@@ -259,11 +330,11 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 func (s *Storage) Close() error {
 	s.closeOnce.Do(func() {
 		// Held only to publish the flag, so an operation either completes before this or sees the storage closed.
-		s.mux.Lock()
+		s.lockAll()
 		s.closed.Store(true)
-		s.mux.Unlock()
+		s.unlockAll()
 
-		// Released before waiting: the collector takes the same lock, so holding it would deadlock the handshake.
+		// Released before waiting: the collector takes the same locks, so holding them would deadlock the handshake.
 		close(s.done)
 		// Wait for the collector to return so it no longer touches the map.
 		<-s.stopped
@@ -284,31 +355,49 @@ func (s *Storage) gc() {
 			return
 		case <-ticker.C:
 			now := time.Now().UnixNano()
-			expired = expired[:0]
-			s.mux.RLock()
-			for id, v := range s.db {
-				if v.expiredAt(now) {
-					expired = append(expired, id)
-				}
+			for i := range s.shards {
+				expired = s.shards[i].collect(now, expired)
 			}
-			s.mux.RUnlock()
-			s.mux.Lock()
-			for i := range expired {
-				if s.db[expired[i]].expiredAt(now) {
-					delete(s.db, expired[i])
-				}
-			}
-			s.mux.Unlock()
 		}
 	}
 }
 
+// collect deletes the entries expired as of now. It gathers their keys in expired, which it returns empty for the next shard.
+func (sh *shard) collect(now int64, expired []string) []string {
+	sh.mux.RLock()
+	for id, v := range sh.db {
+		if v.expiredAt(now) {
+			expired = append(expired, id)
+		}
+	}
+	sh.mux.RUnlock()
+	if len(expired) == 0 {
+		return expired
+	}
+
+	sh.mux.Lock()
+	for _, id := range expired {
+		if sh.db[id].expiredAt(now) {
+			delete(sh.db, id)
+		}
+	}
+	sh.mux.Unlock()
+
+	// Cleared, or the keys deleted here would stay in memory until a later sweep overwrites them.
+	clear(expired)
+	return expired[:0]
+}
+
 // Conn returns a copy of the stored entries; the live map raced the collector.
 func (s *Storage) Conn() map[string]entry {
-	s.mux.RLock()
-	defer s.mux.RUnlock()
+	s.rLockAll()
+	defer s.rUnlockAll()
 
-	return maps.Clone(s.db)
+	db := make(map[string]entry, s.lenLocked())
+	for i := range s.shards {
+		maps.Copy(db, s.shards[i].db)
+	}
+	return db
 }
 
 // Keys returns all the keys
@@ -317,18 +406,21 @@ func (s *Storage) Keys() ([][]byte, error) {
 		return nil, ErrClosed
 	}
 
-	s.mux.RLock()
-	defer s.mux.RUnlock()
+	s.rLockAll()
+	defer s.rUnlockAll()
 
-	if len(s.db) == 0 {
+	n := s.lenLocked()
+	if n == 0 {
 		return nil, nil
 	}
 
 	now := time.Now().UnixNano()
-	keys := make([][]byte, 0, len(s.db))
-	for key, v := range s.db {
-		if !v.expiredAt(now) {
-			keys = append(keys, []byte(key))
+	keys := make([][]byte, 0, n)
+	for i := range s.shards {
+		for key, v := range s.shards[i].db {
+			if !v.expiredAt(now) {
+				keys = append(keys, []byte(key))
+			}
 		}
 	}
 
@@ -337,6 +429,31 @@ func (s *Storage) Keys() ([][]byte, error) {
 	}
 
 	return keys, nil
+}
+
+// lenLocked returns the number of entries, expired ones included. Callers hold every shard's lock.
+func (s *Storage) lenLocked() int {
+	var n int
+	for i := range s.shards {
+		n += len(s.shards[i].db)
+	}
+	return n
+}
+
+// maxJoined is the most bytes own puts in one allocation. Above it the allocator's size classes grow so far apart
+// that joining a value the size of one to its key could waste a quarter of the memory.
+const maxJoined = 512
+
+// own returns copies of key and val for the store to keep, in a single allocation when they are small.
+func own(key string, val []byte) (string, []byte) {
+	if len(key)+len(val) > maxJoined {
+		return strings.Clone(key), cloneBytes(val)
+	}
+	buf := make([]byte, len(key)+len(val))
+	copy(buf, key)
+	copy(buf[len(key):], val)
+	// Nothing writes to buf from here on, as a string's bytes require.
+	return unsafe.String(unsafe.SliceData(buf), len(key)), buf[len(key):]
 }
 
 // cloneBytes returns a copy of b sized exactly to it.

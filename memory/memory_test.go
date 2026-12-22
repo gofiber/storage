@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math"
@@ -8,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 )
@@ -347,9 +349,7 @@ func Test_Storage_Memory_GC_Reclaims_Expired(t *testing.T) {
 	require.NoError(t, testStore.Set("john", []byte("doe"), 50*time.Millisecond))
 
 	require.Eventually(t, func() bool {
-		testStore.mux.RLock()
-		defer testStore.mux.RUnlock()
-		return len(testStore.db) == 0
+		return len(testStore.Conn()) == 0
 	}, 2*time.Second, 25*time.Millisecond, "the collector should reclaim the expired entry")
 }
 
@@ -820,4 +820,102 @@ func Test_Storage_Memory_Increment_Credit(t *testing.T) {
 	count, _, err = testStore.IncrementWithContext(ctx, "big", -9223372036854775806, time.Hour)
 	require.NoError(t, err)
 	require.Zero(t, count)
+}
+
+func Test_Storage_Memory_ShardCount(t *testing.T) {
+	for cpus, want := range map[int]int{1: 4, 2: 8, 3: 16, 4: 16, 6: 32, 64: 256, 1000: maxShards} {
+		require.Equal(t, want, shardCount(cpus), "%d CPUs", cpus)
+	}
+}
+
+// The store must own what it keeps on both sides of the size up to which key and value share an allocation.
+func Test_Storage_Memory_Set_Copies_Key_And_Value(t *testing.T) {
+	const keyLen = 8
+	for _, valLen := range []int{1, maxJoined - keyLen, maxJoined - keyLen + 1, 4 * maxJoined} {
+		testStore := New()
+
+		buf := bytes.Repeat([]byte("k"), keyLen)
+		val := bytes.Repeat([]byte("v"), valLen)
+		// Shares buf's memory, as the strings Fiber hands out share its pooled buffers.
+		require.NoError(t, testStore.Set(unsafe.String(unsafe.SliceData(buf), len(buf)), val, 0))
+		clear(buf)
+		clear(val)
+
+		got, err := testStore.Get("kkkkkkkk")
+		require.NoError(t, err)
+		require.Equal(t, bytes.Repeat([]byte("v"), valLen), got)
+
+		keys, err := testStore.Keys()
+		require.NoError(t, err)
+		require.Equal(t, [][]byte{[]byte("kkkkkkkk")}, keys)
+		require.NoError(t, testStore.Close())
+	}
+}
+
+// Conn, Keys, Reset and the collector work on the whole store, whichever shards the keys fall into.
+func Test_Storage_Memory_All_Shards(t *testing.T) {
+	const n = 1000
+	testStore := New(Config{GCInterval: 20 * time.Millisecond})
+	defer testStore.Close() //nolint:errcheck // best effort cleanup
+
+	want := make([][]byte, 0, n)
+	for i := range n {
+		key := strconv.Itoa(i)
+		want = append(want, []byte(key))
+		require.NoError(t, testStore.Set(key, []byte("live"), 0))
+		require.NoError(t, testStore.Set("expired:"+key, []byte("gone"), time.Millisecond))
+	}
+
+	require.Eventually(t, func() bool {
+		return len(testStore.Conn()) == n
+	}, 5*time.Second, 10*time.Millisecond, "the collector should reclaim every shard's expired entries")
+
+	keys, err := testStore.Keys()
+	require.NoError(t, err)
+	require.ElementsMatch(t, want, keys)
+
+	require.NoError(t, testStore.Reset())
+	require.Empty(t, testStore.Conn())
+}
+
+func Benchmark_Memory_Get_Parallel(b *testing.B) {
+	testStore := New()
+	defer testStore.Close() //nolint:errcheck // best effort cleanup
+
+	keys := make([]string, 256)
+	for i := range keys {
+		keys[i] = "session:" + strconv.Itoa(i)
+		require.NoError(b, testStore.Set(keys[i], []byte("doe"), time.Hour))
+	}
+
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for i := 0; pb.Next(); i++ {
+			if _, err := testStore.Get(keys[i%len(keys)]); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}
+
+func Benchmark_Memory_Set_Parallel(b *testing.B) {
+	testStore := New()
+	defer testStore.Close() //nolint:errcheck // best effort cleanup
+
+	keys := make([]string, 256)
+	for i := range keys {
+		keys[i] = "session:" + strconv.Itoa(i)
+	}
+	val := []byte("doe")
+
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for i := 0; pb.Next(); i++ {
+			if err := testStore.Set(keys[i%len(keys)], val, time.Hour); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
 }
