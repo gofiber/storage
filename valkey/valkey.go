@@ -180,16 +180,20 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	if len(key) <= 0 || len(val) <= 0 {
 		return nil
 	}
-	// Copy key when ctx can end: a command still queued then is written after the call returned,
-	// and Fiber's pooled buffers may be reused by that time. string(val) already copies the value.
+	// Copy key and val when ctx can end: a command still queued then is written after the call returned,
+	// and the caller's buffers may be reused by that time. Otherwise Do waits, so both are sent as they are.
+	var value string
 	if ctx.Done() != nil {
 		key = strings.Clone(key)
+		value = string(val)
+	} else {
+		value = valkey.BinaryString(val)
 	}
 	if exp <= 0 {
-		return s.db.Do(ctx, s.db.B().Set().Key(key).Value(string(val)).Build()).Error()
+		return s.db.Do(ctx, s.db.B().Set().Key(key).Value(value).Build()).Error()
 	}
 
-	return s.db.Do(ctx, s.db.B().Set().Key(key).Value(string(val)).PxMilliseconds(expirationMilliseconds(exp)).Build()).Error()
+	return s.db.Do(ctx, s.db.B().Set().Key(key).Value(value).PxMilliseconds(expirationMilliseconds(exp)).Build()).Error()
 }
 
 // expirationMilliseconds converts exp for PX: EX truncates to seconds, and a Duration round trip overflowed int64.
