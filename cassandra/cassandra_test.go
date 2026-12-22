@@ -488,6 +488,52 @@ func Benchmark_Cassandra_Set_And_Delete(b *testing.B) {
 	require.NoError(b, err)
 }
 
+func Test_Set_TTL(t *testing.T) {
+	store := newTestStore(t)
+	defer store.Close()
+
+	// row reads the TTL and the deadline of a key; both are zero when the key does not expire.
+	row := func(key string) (ttl int, expiresAt time.Time) {
+		t.Helper()
+		require.NoError(t, store.Conn().
+			Query("SELECT TTL(value), expires_at FROM test_cassandra.test_kv WHERE key = ?", key).
+			Scan(&ttl, &expiresAt))
+		return ttl, expiresAt
+	}
+
+	for i := range 20 {
+		exp := time.Duration(100+i) * time.Second
+		require.NoError(t, store.Set("john", []byte("doe"), exp))
+		ttl, expiresAt := row("john")
+		require.InDelta(t, exp.Seconds(), ttl, 10)
+		require.WithinDuration(t, time.Now().Add(exp), expiresAt, 10*time.Second)
+	}
+
+	// Each text is prepared on the server and kept there, so the TTL must not be part of it.
+	var stmt string
+	texts := make(map[string]struct{})
+	iter := store.Conn().Query("SELECT query_string FROM system.prepared_statements").Iter()
+	for iter.Scan(&stmt) {
+		if strings.HasPrefix(stmt, "INSERT INTO test_cassandra.test_kv ") {
+			texts[stmt] = struct{}{}
+		}
+	}
+	require.NoError(t, iter.Close())
+	require.Len(t, texts, 1)
+
+	// Setting the key again without an expiration removes the one it had.
+	require.NoError(t, store.Set("john", []byte("doe"), 0))
+	ttl, expiresAt := row("john")
+	require.Zero(t, ttl)
+	require.True(t, expiresAt.IsZero())
+
+	// A default TTL the caller gave the table still applies to keys set without one.
+	require.NoError(t, store.Conn().Query("ALTER TABLE test_cassandra.test_kv WITH default_time_to_live = 1000").Exec())
+	require.NoError(t, store.Set("jane", []byte("doe"), 0))
+	ttl, _ = row("jane")
+	require.InDelta(t, 1000, ttl, 10)
+}
+
 func Test_Cassandra_NewFromConnection(t *testing.T) {
 	store := newTestStore(t)
 	defer store.Close()
