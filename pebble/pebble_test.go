@@ -497,7 +497,7 @@ func Test_Pebble_SharedDB_OwnerCloseAndReset(t *testing.T) {
 	require.NoError(t, sibling.Close())
 }
 
-// rawEntry encodes an entry the way Set does, with an explicit deadline.
+// rawEntry encodes an entry the way earlier versions of Set did, with an explicit deadline.
 func rawEntry(t testing.TB, expires int64) []byte {
 	t.Helper()
 
@@ -925,4 +925,58 @@ func Test_Pebble_DeleteIfStillExpired_YieldsToWriters(t *testing.T) {
 	require.Equal(t, 1, countKeys(t, store.Conn()))
 	// Under one hold of the lock for the whole batch, a Set waits for as long as the batch takes.
 	require.Less(t, longest, elapsed/2, "a Set waited %s of the %s the batch took", longest, elapsed)
+}
+
+func Test_Pebble_Envelope(t *testing.T) {
+	store := newTempStore(t, pebble.NoSync)
+
+	require.NoError(t, store.Set("john", []byte("doe"), 0))
+	data, closer, err := store.Conn().Get([]byte("john"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("\x00FS\x01\x00\x00\x00\x00\x00\x00\x00\x00doe"), data)
+	require.NoError(t, closer.Close())
+
+	// A value that spells an envelope of either kind comes back as it was set.
+	for _, val := range [][]byte{[]byte(`{"data":"ZG9l","created":1,"expires":1}`), data, []byte("\x00FS")} {
+		require.NoError(t, store.Set("john", val, time.Hour))
+		got, err := store.Get("john")
+		require.NoError(t, err)
+		require.Equal(t, val, got)
+	}
+}
+
+func Test_Pebble_Envelope_Unreadable(t *testing.T) {
+	store := newTempStore(t, pebble.NoSync)
+
+	for data, want := range map[string]error{
+		"\x00FS": ErrCorruptEnvelope,
+		"\x00FS\x01\x00\x00\x00\x00\x00\x00\x00\x01":    ErrCorruptEnvelope,
+		"\x00FS\x02\x00\x00\x00\x00\x00\x00\x00\x01doe": ErrUnknownEnvelope,
+	} {
+		require.NoError(t, store.Conn().Set([]byte("john"), []byte(data), pebble.NoSync))
+		val, err := store.Get("john")
+		require.ErrorIs(t, err, want)
+		require.Nil(t, val)
+		require.False(t, expired([]byte(data), time.Now().Unix()), "left for Get to report")
+	}
+}
+
+// Entries earlier versions stored as JSON are read, expire and are reclaimed like the ones stored now.
+func Test_Pebble_Legacy_Entries(t *testing.T) {
+	store := newTempStore(t, pebble.NoSync)
+	now := time.Now().Unix()
+
+	require.NoError(t, store.Conn().Set([]byte("live"), rawEntry(t, now+60), pebble.NoSync))
+	require.NoError(t, store.Conn().Set([]byte("forever"), rawEntry(t, 0), pebble.NoSync))
+	require.NoError(t, store.Conn().Set([]byte("stale"), rawEntry(t, now-60), pebble.NoSync))
+	require.NoError(t, store.Set("new", []byte("doe"), time.Hour))
+
+	for key, want := range map[string][]byte{"live": []byte("doe"), "forever": []byte("doe"), "stale": nil, "new": []byte("doe")} {
+		val, err := store.Get(key)
+		require.NoError(t, err)
+		require.Equal(t, want, val, key)
+	}
+
+	store.collect()
+	require.Equal(t, 3, countKeys(t, store.Conn()))
 }
