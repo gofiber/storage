@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gofiber/utils/v2"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
@@ -84,9 +85,15 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 		return nil
 	}
 
+	// Not copied here: the client copies it into the request before it sends anything.
+	value := utils.UnsafeString(val)
+
+	// Each Put asks for the previous entry, to revoke its lease. Reading only the key before the Put would spare the
+	// transfer of the old value, but etcd 3.7 reports no lease for such a read, and the old one would be left behind.
+
 	// An expiration of 0 never expires, so no lease: etcd would raise the TTL to its minimum and drop the key.
 	if exp <= 0 {
-		resp, err := s.db.Put(ctx, key, string(val), clientv3.WithPrevKV())
+		resp, err := s.db.Put(ctx, key, value, clientv3.WithPrevKV())
 		if err != nil {
 			return err
 		}
@@ -100,7 +107,7 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 		return err
 	}
 
-	resp, err := s.db.Put(ctx, key, string(val), clientv3.WithLease(lease.ID), clientv3.WithPrevKV())
+	resp, err := s.db.Put(ctx, key, value, clientv3.WithLease(lease.ID), clientv3.WithPrevKV())
 	if err != nil {
 		// Revoked even after ctx ended rather than left on the server, unless the Put took effect after all.
 		s.revokeUnlessHeld(context.WithoutCancel(ctx), key, lease.ID)
