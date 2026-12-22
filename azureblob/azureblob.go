@@ -1,6 +1,7 @@
 package azureblob
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -28,6 +29,9 @@ type Storage struct {
 	// client given to NewFromConnection, which stays the caller's.
 	httpClient *http.Client
 }
+
+// maxPresize bounds how far Get trusts Content-Length for its up-front allocation.
+const maxPresize = 64 << 20
 
 // expMetadataKey is the blob metadata (x-ms-meta-exp) that holds an entry's deadline in Unix seconds.
 const expMetadataKey = "exp"
@@ -170,8 +174,13 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		return nil, nil
 	}
 
-	data, err := io.ReadAll(resp.Body)
-	return data, err
+	var data bytes.Buffer
+	if resp.ContentLength != nil && *resp.ContentLength > 0 && *resp.ContentLength <= maxPresize {
+		// MinRead spare bytes take the final EOF read, which would grow the buffer otherwise.
+		data.Grow(int(*resp.ContentLength) + bytes.MinRead)
+	}
+	_, err = data.ReadFrom(resp.Body)
+	return data.Bytes(), err
 }
 
 // Get gets value by key
