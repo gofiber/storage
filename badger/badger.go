@@ -175,7 +175,8 @@ func (s *Storage) Get(key string) ([]byte, error) {
 	var data []byte
 	var unread bool
 	view := func(txn *badger.Txn) error {
-		item, err := txn.Get([]byte(key))
+		// Badger only reads the key, and the item that refers to it does not outlive the transaction.
+		item, err := txn.Get(utils.UnsafeBytes(key))
 		if err != nil {
 			return err
 		}
