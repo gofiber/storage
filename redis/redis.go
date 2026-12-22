@@ -259,10 +259,9 @@ func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta in
 	if exp <= 0 {
 		return 0, 0, errIncrementExpiration
 	}
-	// Rounded up, so a credit's bound never falls below the PTTL it is compared with, short of the
-	// longest Duration, whose milliseconds would overflow the ttl returned.
+	// Rounded up, so a credit's bound never falls below the PTTL it is compared with.
 	ms := exp.Milliseconds()
-	if exp%time.Millisecond != 0 && ms < math.MaxInt64/int64(time.Millisecond) {
+	if exp%time.Millisecond != 0 {
 		ms++
 	}
 	res, err := s.db.Eval(ctx, incrementLua, []string{key}, delta, ms).Int64Slice()
@@ -272,7 +271,13 @@ func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta in
 	if len(res) != 2 {
 		return 0, 0, fmt.Errorf("redis: unexpected increment reply %v", res)
 	}
-	return res[0], time.Duration(res[1]) * time.Millisecond, nil
+	// The milliseconds left can exceed the longest Duration: after the round-up above, or when the key got its
+	// expiry outside this driver. Report the longest Duration then.
+	ttl := time.Duration(math.MaxInt64)
+	if res[1] <= math.MaxInt64/int64(time.Millisecond) {
+		ttl = time.Duration(res[1]) * time.Millisecond
+	}
+	return res[0], ttl, nil
 }
 
 // ResetWithContext all keys with context

@@ -1109,9 +1109,11 @@ func Test_Redis_Increment_LongExpiry(t *testing.T) {
 	count, ttl, err := testStore.IncrementWithContext(ctx, "c", 1, time.Duration(math.MaxInt64))
 	require.NoError(t, err)
 	require.Equal(t, int64(1), count)
-	require.Positive(t, ttl)
-	require.LessOrEqual(t, ttl, time.Duration(math.MaxInt64))
-	require.Positive(t, testStore.Conn().PTTL(ctx, "c").Val())
+	require.Equal(t, time.Duration(math.MaxInt64), ttl, "exp is rounded up past the longest Duration")
+	// The raw reply: go-redis's PTTL returns a Duration, which the rounded-up expiry can overflow.
+	pttl, err := testStore.Conn().Do(ctx, "PTTL", "c").Int64()
+	require.NoError(t, err)
+	require.Positive(t, pttl)
 }
 
 func Test_Redis_Increment_Expires(t *testing.T) {
@@ -1129,10 +1131,17 @@ func Test_Redis_Increment_Expires(t *testing.T) {
 	require.Equal(t, int64(1), count, "an expired counter starts over")
 	require.Equal(t, 300*time.Millisecond, ttl)
 
-	count, ttl, err = testStore.IncrementWithContext(ctx, "sub", 1, time.Microsecond)
-	require.NoError(t, err)
-	require.Equal(t, int64(1), count)
-	require.Equal(t, time.Millisecond, ttl, "a sub-millisecond expiry rounds up to 1ms; PEXPIRE 0 would delete the key")
+	for exp, want := range map[time.Duration]time.Duration{
+		1:                      time.Millisecond, // PX 0 would be an error
+		500 * time.Microsecond: time.Millisecond,
+		time.Millisecond:       time.Millisecond,
+		time.Millisecond + 1:   2 * time.Millisecond,
+	} {
+		count, ttl, err = testStore.IncrementWithContext(ctx, "round:"+exp.String(), 1, exp)
+		require.NoError(t, err)
+		require.Equal(t, int64(1), count)
+		require.Equal(t, want, ttl, "%s rounds up to whole milliseconds", exp)
+	}
 }
 
 func Test_Redis_Increment_ContextCanceled(t *testing.T) {
@@ -1278,6 +1287,29 @@ func Test_Redis_Increment_ScriptFlush(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []bool{true}, loaded, "EVAL cached the script")
 	}
+}
+
+// A counter given its expiry outside this driver, beyond the longest Duration, reports the longest Duration
+// rather than a negative one, and keeps its expiry.
+func Test_Redis_Increment_FarExpiry(t *testing.T) {
+	testStore := newTestStore(t)
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx := context.Background()
+	db := testStore.Conn()
+	const longestMs = math.MaxInt64 / int64(time.Millisecond)
+	require.NoError(t, db.Do(ctx, "SET", "far", "5", "PX", longestMs+time.Hour.Milliseconds()).Err())
+
+	count, ttl, err := testStore.IncrementWithContext(ctx, "far", 1, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(6), count)
+	require.Equal(t, time.Duration(math.MaxInt64), ttl)
+	count, ttl, err = testStore.IncrementWithContext(ctx, "far", -1, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(6), count, "the counter has more than exp left")
+	require.Equal(t, time.Duration(math.MaxInt64), ttl)
+	pttl, err := db.Do(ctx, "PTTL", "far").Int64()
+	require.NoError(t, err)
+	require.Greater(t, pttl, longestMs, "the stored expiry is unchanged")
 }
 
 // The script needs EVAL, PTTL, GET, SET and INCRBY only, and a user denied SET leaves no counter behind.
