@@ -38,10 +38,10 @@ type Storage struct {
 	stopOnce   sync.Once
 	closed     atomic.Bool
 
-	sqlSelect string
-	sqlInsert string
-	sqlDelete string
-	sqlReset  string
+	selectStmt statement
+	insertStmt statement
+	deleteStmt statement
+	sqlReset   string
 
 	sqlGCSelect string
 	sqlGCDelete string
@@ -139,9 +139,9 @@ func New(config ...Config) *Storage {
 		ownsDB:     ownsDB,
 		done:       make(chan struct{}),
 		stopped:    make(chan struct{}),
-		sqlSelect:  fmt.Sprintf("SELECT v, e FROM %s WHERE k=?;", cfg.Table),
-		sqlInsert:  fmt.Sprintf("INSERT INTO %s (k, v, e) VALUES (?,?,?) ON DUPLICATE KEY UPDATE v = ?, e = ?", cfg.Table),
-		sqlDelete:  fmt.Sprintf("DELETE FROM %s WHERE k=?", cfg.Table),
+		selectStmt: statement{db: db, query: fmt.Sprintf("SELECT v, e FROM %s WHERE k=?;", cfg.Table)},
+		insertStmt: statement{db: db, query: fmt.Sprintf("INSERT INTO %s (k, v, e) VALUES (?,?,?) ON DUPLICATE KEY UPDATE v = ?, e = ?", cfg.Table)},
+		deleteStmt: statement{db: db, query: fmt.Sprintf("DELETE FROM %s WHERE k=?", cfg.Table)},
 		sqlReset:   fmt.Sprintf("TRUNCATE TABLE %s;", cfg.Table),
 		// The sweep reads expired keys without locking and deletes them one by one, rechecking e so an entry set again survives.
 		sqlGCSelect: fmt.Sprintf("SELECT k FROM %s WHERE e > 0 AND e <= ? ORDER BY e LIMIT %d", cfg.Table, gcBatchSize),
@@ -163,6 +163,8 @@ func New(config ...Config) *Storage {
 			panic(err)
 		}
 	}()
+
+	store.prepare()
 
 	// Start garbage collector
 	go store.gcTicker()
@@ -194,16 +196,13 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 	if len(key) <= 0 {
 		return nil, nil
 	}
-	row := s.db.QueryRowContext(ctx, s.sqlSelect, key)
-
-	// Add db response to data
 
 	var (
 		data []byte
 		exp  int64
 	)
 
-	if err := row.Scan(&data, &exp); err != nil {
+	if err := s.selectStmt.scanRow(ctx, key, &data, &exp); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
@@ -245,8 +244,7 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 			expSeconds++
 		}
 	}
-	_, err := s.db.ExecContext(ctx, s.sqlInsert, key, val, expSeconds, val, expSeconds)
-	return err
+	return s.insertStmt.exec(ctx, key, val, expSeconds, val, expSeconds)
 }
 
 // Set key with value and expiration time
@@ -263,8 +261,7 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 	if len(key) <= 0 {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, s.sqlDelete, key)
-	return err
+	return s.deleteStmt.exec(ctx, key)
 }
 
 // Delete entry by key
@@ -304,6 +301,8 @@ func (s *Storage) Close() error {
 	}
 
 	if !s.ownsDB {
+		// Closing a statement waits for the calls still running it, and a stalled one must not hold Close open.
+		go s.closeStatements()
 		return nil
 	}
 

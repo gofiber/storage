@@ -133,7 +133,7 @@ func Test_MYSQL_GC(t *testing.T) {
 
 	// The deadline rounds up to a whole second, so collect as of a moment safely past it.
 	testStore.gc(context.Background(), time.Now().Add(2*time.Second))
-	row := testStore.db.QueryRow(testStore.sqlSelect, "john")
+	row := testStore.db.QueryRow(testStore.selectStmt.query, "john")
 	err = row.Scan(nil, nil)
 	require.Equal(t, sql.ErrNoRows, err)
 
@@ -167,7 +167,7 @@ func Test_MYSQL_GC_Does_Not_Block_Writes(t *testing.T) {
 	setAgain, err := testStore.db.Begin()
 	require.NoError(t, err)
 	defer setAgain.Rollback() //nolint:errcheck // best effort cleanup
-	_, err = setAgain.Exec(testStore.sqlInsert, "zz-expired", []byte("jane"), 0, []byte("jane"), 0)
+	_, err = setAgain.Exec(testStore.insertStmt.query, "zz-expired", []byte("jane"), 0, []byte("jane"), 0)
 	require.NoError(t, err)
 
 	swept := make(chan struct{})

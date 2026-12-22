@@ -1,0 +1,99 @@
+package mysql
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
+)
+
+const (
+	errUnknownStmtHandler = 1243 // ER_UNKNOWN_STMT_HANDLER
+	errNeedReprepare      = 1615 // ER_NEED_REPREPARE
+)
+
+// statement is a query with parameters. Running it through db makes database/sql prepare it, execute it and
+// close it again on every call, so it is kept prepared unless the connections put the parameters in themselves.
+type statement struct {
+	db    *sql.DB
+	stmt  *sql.Stmt // nil when query goes through db
+	query string
+}
+
+// exec runs the statement.
+func (q *statement) exec(ctx context.Context, args ...any) error {
+	if q.stmt != nil {
+		if _, err := q.stmt.ExecContext(ctx, args...); !isStatementLost(err) {
+			return err
+		}
+	}
+	_, err := q.db.ExecContext(ctx, q.query, args...)
+	return err
+}
+
+// scanRow runs the statement for key and copies the first row into dest.
+func (q *statement) scanRow(ctx context.Context, key string, dest ...any) error {
+	if q.stmt != nil {
+		if err := q.stmt.QueryRowContext(ctx, key).Scan(dest...); !isStatementLost(err) {
+			return err
+		}
+	}
+	return q.db.QueryRowContext(ctx, q.query, key).Scan(dest...)
+}
+
+// isStatementLost reports whether the server refused to run a prepared statement it no longer knows, as after
+// a failover behind a proxy, or could not prepare again. Nothing ran, so the query can be sent once more.
+func isStatementLost(err error) bool {
+	if err == nil {
+		return false
+	}
+	var myErr *mysqldriver.MySQLError
+	return errors.As(err, &myErr) && (myErr.Number == errUnknownStmtHandler || myErr.Number == errNeedReprepare)
+}
+
+// prepare prepares the statements Get, Set and Delete run. One that cannot be prepared keeps going through db.
+func (s *Storage) prepare() {
+	if interpolates(s.db) {
+		return
+	}
+	for _, q := range []*statement{&s.selectStmt, &s.insertStmt, &s.deleteStmt} {
+		if stmt, err := s.db.Prepare(q.query); err == nil {
+			q.stmt = stmt
+		}
+	}
+}
+
+// closeStatements releases the prepared statements on every connection of the pool.
+func (s *Storage) closeStatements() {
+	for _, q := range []*statement{&s.selectStmt, &s.insertStmt, &s.deleteStmt} {
+		if q.stmt != nil {
+			_ = q.stmt.Close()
+		}
+	}
+}
+
+// interpolates reports whether the connections put parameters into the query text (interpolateParams=true in the DSN).
+// Such a call is one round trip already, and the option may be set because a proxy cannot prepare statements.
+func interpolates(db *sql.DB) bool {
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return false
+	}
+	defer conn.Close() //nolint:errcheck // returns the connection to the pool
+
+	var direct bool
+	_ = conn.Raw(func(driverConn any) error {
+		execer, ok := driverConn.(driver.ExecerContext)
+		if !ok {
+			return nil
+		}
+		// A connection that does not interpolate answers ErrSkip without contacting the server.
+		_, err := execer.ExecContext(ctx, "DO ?", []driver.NamedValue{{Ordinal: 1, Value: int64(1)}})
+		direct = err == nil
+		return nil
+	})
+	return direct
+}
