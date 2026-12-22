@@ -1209,6 +1209,40 @@ func Test_Redis_Increment_ConcurrentClients(t *testing.T) {
 	require.Equal(t, fmt.Sprint(total), stores[0].Conn().Get(context.Background(), "shared").Val())
 }
 
+// Hits and credits from many goroutines cancel out exactly, and credits beyond the count stop at 0.
+func Test_Redis_Increment_ConcurrentCredits(t *testing.T) {
+	const workers, perWorker = 16, 25
+	testStore := newTestStore(t)
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx := context.Background()
+	run := func(deltas ...int64) {
+		var wg sync.WaitGroup
+		for _, delta := range deltas {
+			for range workers {
+				wg.Go(func() {
+					for range perWorker {
+						if count, _, err := testStore.IncrementWithContext(ctx, "n", delta, time.Minute); err != nil || count < 0 {
+							t.Errorf("delta %d: count %d, err %v", delta, count, err)
+							return
+						}
+					}
+				})
+			}
+		}
+		wg.Wait()
+	}
+
+	// Seeded with every credit below, so none is refused.
+	const seed = workers * perWorker
+	_, _, err := testStore.IncrementWithContext(ctx, "n", seed, time.Minute)
+	require.NoError(t, err)
+	run(1, -1)
+	require.Equal(t, strconv.Itoa(seed), testStore.Conn().Get(ctx, "n").Val())
+
+	run(-1, -1) // twice as many credits as hits left
+	require.Equal(t, "0", testStore.Conn().Get(ctx, "n").Val())
+}
+
 func Benchmark_Redis_Increment(b *testing.B) {
 	testStore := newTestStore(b)
 	defer func() { require.NoError(b, testStore.Close()) }()
