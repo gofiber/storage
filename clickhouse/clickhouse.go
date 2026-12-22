@@ -15,6 +15,7 @@ import (
 	"time"
 
 	driver "github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/gofiber/utils/v2"
 )
 
 // ErrClosed is returned by every operation attempted after Close.
@@ -172,7 +173,8 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, value []byte, 
 			insertDataString,
 			driver.Named("table", s.table),
 			driver.Named("key", key),
-			driver.Named("value", string(value)),
+			// Not copied here: the client encodes its parameters before it waits for the server.
+			driver.Named("value", utils.UnsafeString(value)),
 			driver.Named("expiration", exp),
 		)
 }
