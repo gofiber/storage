@@ -369,6 +369,10 @@ func forEachNode(ctx context.Context, db redis.UniversalClient, fn func(context.
 	return fn(ctx, db)
 }
 
+// scanCount is how many keys the server looks at per SCAN. Each one is a round trip, so its default of 10 makes
+// listing slow, while other clients wait for as long as one SCAN runs, which is well below a millisecond for this many.
+const scanCount = 1000
+
 // scanKeys walks one node's keyspace.
 func scanKeys(ctx context.Context, client redis.Cmdable) ([][]byte, error) {
 	var (
@@ -380,7 +384,7 @@ func scanKeys(ctx context.Context, client redis.Cmdable) ([][]byte, error) {
 	for {
 		var batch []string
 
-		if batch, cursor, err = client.Scan(ctx, cursor, "*", 10).Result(); err != nil {
+		if batch, cursor, err = client.Scan(ctx, cursor, "*", scanCount).Result(); err != nil {
 			return nil, err
 		}
 
