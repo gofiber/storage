@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"strconv"
 	"sync"
 	"testing"
@@ -1248,4 +1249,43 @@ func Test_Redis_Increment_Credit(t *testing.T) {
 	count, _, err = testStore.IncrementWithContext(ctx, "r", -1, exp)
 	require.NoError(t, err)
 	require.Zero(t, count, "a sub-millisecond bound rounds up to the PTTL it is compared with")
+}
+
+// After SCRIPT FLUSH, as after a failover, the script still runs once per call, and EVAL caches it again. The
+// digest comes from SCRIPT LOAD: hashing it here would panic under GODEBUG=fips140=only.
+func Test_Redis_Increment_ScriptFlush(t *testing.T) {
+	testStore := newTestStore(t)
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx := context.Background()
+	db := testStore.Conn()
+	sha, err := db.ScriptLoad(ctx, incrementLua).Result()
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		delta, want int64
+	}{{delta: 2, want: 2}, {delta: -1, want: 1}} {
+		require.NoError(t, db.ScriptFlush(ctx).Err())
+		loaded, err := db.ScriptExists(ctx, sha).Result()
+		require.NoError(t, err)
+		require.Equal(t, []bool{false}, loaded, "the server has no copy of the script")
+
+		count, _, err := testStore.IncrementWithContext(ctx, "n", tc.delta, time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, count)
+		require.Equal(t, strconv.FormatInt(tc.want, 10), db.Get(ctx, "n").Val(), "the script ran once")
+
+		loaded, err = db.ScriptExists(ctx, sha).Result()
+		require.NoError(t, err)
+		require.Equal(t, []bool{true}, loaded, "EVAL cached the script")
+	}
+}
+
+// The package loads and counts under GODEBUG=fips140=only, where hashing the script on the client panics: this
+// runs Test_Redis_Increment again in a child process in that mode.
+func Test_Redis_Increment_FIPS140Only(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^Test_Redis_Increment$", "-test.v") //nolint:gosec // the test binary itself
+	cmd.Env = append(os.Environ(), "GODEBUG=fips140=only")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	require.Contains(t, string(out), "--- PASS: Test_Redis_Increment ", "the child ran the test")
 }

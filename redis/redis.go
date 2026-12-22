@@ -211,13 +211,14 @@ func (s *Storage) Delete(key string) error {
 // errIncrementExpiration is returned by IncrementWithContext for an expiration that is not positive.
 var errIncrementExpiration = errors.New("redis: increment needs a positive expiration")
 
-// incrementScript adds ARGV[1] to the counter under KEYS[1] atomically. It sets
+// incrementLua adds ARGV[1] to the counter under KEYS[1] atomically. It sets
 // the expiry ARGV[2] (ms) only when it creates the counter, creates none for a
 // delta below 1, and replaces a key without an expiry. A credit, a delta below 0,
 // applies only while the counter has at most ARGV[2] left and stays at 0 or
 // above. It returns the count, read back as a string so it stays exact, and the
-// milliseconds left.
-var incrementScript = redis.NewScript(`
+// milliseconds left. It goes out with EVAL each time: redis.NewScript would hash it
+// when the package loads, which panics under GODEBUG=fips140=only.
+const incrementLua = `
 local ttl = redis.call('PTTL', KEYS[1])
 local delta = tonumber(ARGV[1])
 if ttl < 0 then
@@ -241,7 +242,7 @@ if ttl < 0 then
   redis.call('PEXPIRE', KEYS[1], ARGV[2])
 end
 return {redis.call('GET', KEYS[1]), ttl}
-`)
+`
 
 // IncrementWithContext atomically adds delta to the counter under key and returns
 // the new count and the time left until it expires (fiber.IncrementStorage). A
@@ -267,7 +268,7 @@ func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta in
 	if exp%time.Millisecond != 0 && ms < math.MaxInt64/int64(time.Millisecond) {
 		ms++
 	}
-	res, err := incrementScript.Run(ctx, s.db, []string{key}, delta, ms).Int64Slice()
+	res, err := s.db.Eval(ctx, incrementLua, []string{key}, delta, ms).Int64Slice()
 	if err != nil {
 		return 0, 0, err
 	}
