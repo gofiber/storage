@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -329,7 +330,23 @@ func (s *Storage) Set(key string, value []byte, exp time.Duration) error {
 	s.shared.mu.RLock()
 	defer s.shared.mu.RUnlock()
 
-	return s.db.Put(storedKey(key), encode(value, expireAt), nil)
+	buf, _ := putBuffers.Get().(*[]byte)
+	data := (*buf)[:0]
+	if isRawKey(key) {
+		data = append(data, key...)
+	} else {
+		data = append(data, digestKey(key)...)
+	}
+	keyLen := len(data)
+	data = encode(data, value, expireAt)
+
+	// goleveldb is done with both arguments once Put returns, so the buffer can be used again.
+	err := s.db.Put(data[:keyLen], data[keyLen:], nil)
+	if cap(data) <= maxPooledBuffer {
+		*buf = data
+	}
+	putBuffers.Put(buf)
+	return err
 }
 
 // SetWithContext sets key with value, aborting if ctx is already done.
@@ -491,21 +508,25 @@ func digestKey(key string) []byte {
 	return append(stored, sum[:]...)
 }
 
-// encode frames value with its deadline: magic, version, deadline, payload.
+// maxPooledBuffer is the largest buffer Set keeps for the next call, so one large value does not stay in memory.
+const maxPooledBuffer = 64 << 10
+
+// putBuffers holds the buffers Set builds a stored key and its entry in.
+var putBuffers = sync.Pool{New: func() any { return new([]byte) }}
+
+// encode appends value framed with its deadline to dst: magic, version, deadline, payload.
 //
 // Earlier builds wrapped the value in the JSON envelope above, and encoding/json
 // renders []byte as base64, so every write paid a marshal and every read a decode
 // while a 16-byte value took 104 bytes on disk. The framing carries the same
 // fields in 12 bytes and copies the payload through untouched.
-func encode(value []byte, expireAt int64) []byte {
-	buf := make([]byte, envelopeHeaderLen+len(value))
-
-	copy(buf, envelopeMagic[:])
-	buf[len(envelopeMagic)] = envelopeBinaryVersion
-	binary.BigEndian.PutUint64(buf[len(envelopeMagic)+1:], uint64(expireAt))
-	copy(buf[envelopeHeaderLen:], value)
-
-	return buf
+func encode(dst, value []byte, expireAt int64) []byte {
+	// Grown once for the whole entry, where the appends below could each grow it.
+	dst = slices.Grow(dst, envelopeHeaderLen+len(value))
+	dst = append(dst, envelopeMagic[:]...)
+	dst = append(dst, envelopeBinaryVersion)
+	dst = binary.BigEndian.AppendUint64(dst, uint64(expireAt))
+	return append(dst, value...)
 }
 
 // decodeBinary classifies an entry in this driver's framing and returns the deadline
