@@ -202,27 +202,57 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		return nil, ErrClosed
 	}
 
-	res := s.col.FindOne(ctx, bson.M{"key": key})
-	item := s.acquireItem()
-	defer s.releaseItem(item)
-
-	if err := res.Err(); err != nil {
+	res := s.col.FindOne(ctx, keyFilter(key))
+	doc, err := res.Raw()
+	if err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	if err := res.Decode(&item); err != nil {
-		return nil, err
+
+	val, expiration, ok := readDocument(doc)
+	if !ok {
+		var it item
+		if err := res.Decode(&it); err != nil {
+			return nil, err
+		}
+		val, expiration = it.Value, it.Expiration
 	}
 
 	// Compare the deadline itself: truncating both sides to seconds dropped entries up to a second early.
-	if !item.Expiration.IsZero() && !time.Now().Before(item.Expiration) {
+	if !expiration.IsZero() && !time.Now().Before(expiration) {
 		return nil, nil
 	}
 
-	// Copy before the item returns to the pool, which may hand the same buffer out again.
-	return cloneBytes(item.Value), nil
+	// Copied so the result does not depend on how long the driver leaves the response alone.
+	return cloneBytes(val), nil
+}
+
+// keyFilter matches the document of key.
+func keyFilter(key string) bson.D {
+	return bson.D{{Key: "key", Value: key}}
+}
+
+// readDocument returns the value and the expiration of a document as Set stores it, a binary value and a date
+// or none, without decoding it. A document with fields of other types is left to the decoder.
+func readDocument(doc bson.Raw) (val []byte, expiration time.Time, ok bool) {
+	rawVal, err := doc.LookupErr("value")
+	if err != nil {
+		return nil, time.Time{}, false
+	}
+	subtype, val, ok := rawVal.BinaryOK()
+	if !ok || subtype != bson.TypeBinaryGeneric {
+		return nil, time.Time{}, false
+	}
+
+	rawExp, err := doc.LookupErr("exp")
+	if err != nil {
+		// Missing, unless the document is malformed.
+		return val, time.Time{}, doc.Validate() == nil
+	}
+	millis, ok := rawExp.DateTimeOK()
+	return val, time.UnixMilli(millis), ok
 }
 
 // Get gets value by key
@@ -244,7 +274,6 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 		return ErrClosed
 	}
 
-	filter := bson.M{"key": key}
 	item := s.acquireItem()
 	item.Key = key
 	item.Value = val
@@ -252,7 +281,7 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	if exp > 0 {
 		item.Expiration = time.Now().Add(exp).UTC()
 	}
-	_, err := s.col.ReplaceOne(ctx, filter, item, options.Replace().SetUpsert(true))
+	_, err := s.col.ReplaceOne(ctx, keyFilter(key), item, options.Replace().SetUpsert(true))
 
 	s.releaseItem(item)
 	return err
@@ -277,7 +306,7 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 		return ErrClosed
 	}
 
-	_, err := s.col.DeleteOne(ctx, bson.M{"key": key})
+	_, err := s.col.DeleteOne(ctx, keyFilter(key))
 	return err
 }
 
@@ -346,7 +375,7 @@ func (s *Storage) acquireItem() *item {
 // Release item from pool
 func (s *Storage) releaseItem(item *item) {
 	if item != nil {
-		// Get decodes into the pooled item, so a leftover ObjectID would carry another document's _id into the next Set.
+		// Nothing of this document may reach the next Set, nor its value stay reachable from the pool.
 		item.ObjectID = bson.ObjectID{}
 		item.Key = ""
 		item.Value = nil
