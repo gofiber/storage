@@ -1,6 +1,7 @@
 package leveldb
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/comparer"
@@ -630,7 +632,7 @@ func Test_Get_UnknownBinaryVersion(t *testing.T) {
 	}()
 
 	// A frame from a newer driver must be reported rather than read as a payload.
-	future := encode([]byte("doe"), 0)
+	future := encode(nil, []byte("doe"), 0)
 	future[len(envelopeMagic)] = envelopeBinaryVersion + 1
 	require.Nil(t, db.Conn().Put([]byte("future"), future, nil))
 
@@ -651,7 +653,7 @@ func Test_Get_LegacyRawValueResemblingFrame(t *testing.T) {
 	for name, raw := range map[string][]byte{
 		"magic_only":  append([]byte{}, envelopeMagic[:]...),
 		"part_header": append(append([]byte{}, envelopeMagic[:]...), 2, 0, 0),
-		"header_only": encode(nil, 0),
+		"header_only": encode(nil, nil, 0),
 	} {
 		require.Nil(t, db.Conn().Put([]byte(name), raw, nil))
 
@@ -668,13 +670,13 @@ func Test_Get_BinaryFrame_Expiry(t *testing.T) {
 		require.Nil(t, removeAllFiles("./testdb_binary_expiry"))
 	}()
 
-	require.Nil(t, db.Conn().Put([]byte("live"), encode([]byte("doe"), time.Now().Add(time.Hour).UnixNano()), nil))
+	require.Nil(t, db.Conn().Put([]byte("live"), encode(nil, []byte("doe"), time.Now().Add(time.Hour).UnixNano()), nil))
 	result, err := db.Get("live")
 	require.Nil(t, err)
 	require.Equal(t, []byte("doe"), result)
 
 	// An expired frame is a miss; Get does not delete it, which could drop a concurrent Set.
-	require.Nil(t, db.Conn().Put([]byte("dead"), encode([]byte("doe"), time.Now().Add(-time.Hour).UnixNano()), nil))
+	require.Nil(t, db.Conn().Put([]byte("dead"), encode(nil, []byte("doe"), time.Now().Add(-time.Hour).UnixNano()), nil))
 	result, err = db.Get("dead")
 	require.Nil(t, err)
 	require.Zero(t, len(result))
@@ -871,7 +873,7 @@ func putEntries(t *testing.T, db *leveldb.DB, prefix string, n int, expireAt int
 
 	batch := new(leveldb.Batch)
 	for i := range n {
-		batch.Put([]byte(fmt.Sprintf("%s%06d", prefix, i)), encode([]byte("v"), expireAt))
+		batch.Put([]byte(fmt.Sprintf("%s%06d", prefix, i)), encode(nil, []byte("v"), expireAt))
 	}
 	require.NoError(t, db.Write(batch, nil))
 }
@@ -978,7 +980,7 @@ func Test_WithContext_Canceled_LeavesStateUntouched(t *testing.T) {
 func Test_Get_ExpiredEntryIsAMiss(t *testing.T) {
 	store := newTestStorage(t)
 
-	require.NoError(t, store.Conn().Put([]byte("john"), encode([]byte("doe"), time.Now().Add(-time.Minute).UnixNano()), nil))
+	require.NoError(t, store.Conn().Put([]byte("john"), encode(nil, []byte("doe"), time.Now().Add(-time.Minute).UnixNano()), nil))
 
 	value, err := store.Get("john")
 	require.NoError(t, err)
@@ -1040,7 +1042,7 @@ func Test_releaseDBState_UnknownHandle(t *testing.T) {
 func Test_decodeExpiry(t *testing.T) {
 	deadline := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
 
-	unknownBinary := encode([]byte("doe"), 0)
+	unknownBinary := encode(nil, []byte("doe"), 0)
 	unknownBinary[len(envelopeMagic)] = envelopeBinaryVersion + 1
 
 	tests := []struct {
@@ -1049,8 +1051,8 @@ func Test_decodeExpiry(t *testing.T) {
 		kind envelopeKind
 		at   time.Time
 	}{
-		{"binary with deadline", encode([]byte("doe"), deadline.UnixNano()), envelopeEntry, deadline},
-		{"binary without deadline", encode([]byte("doe"), 0), envelopeEntry, time.Time{}},
+		{"binary with deadline", encode(nil, []byte("doe"), deadline.UnixNano()), envelopeEntry, deadline},
+		{"binary without deadline", encode(nil, []byte("doe"), 0), envelopeEntry, time.Time{}},
 		{"binary unknown version", unknownBinary, envelopeUnknown, time.Time{}},
 		{"versioned json", []byte(`{"_fiber_storage_v":1,"value":"ZG9l","expire_at":"2100-01-01T00:00:00Z"}`), envelopeEntry, deadline},
 		{"versioned json without value", []byte(`{"_fiber_storage_v":1,"expire_at":"2100-01-01T00:00:00Z"}`), envelopeCorrupt, time.Time{}},
@@ -1098,7 +1100,7 @@ func Test_Collect_ReclaimsLegacyAndBinaryEntries(t *testing.T) {
 	require.NoError(t, store.Set("live", []byte("doe"), time.Hour))
 	require.NoError(t, store.Set("forever", []byte("doe"), 0))
 	require.NoError(t, store.Set("binary-expired", []byte("doe"), time.Hour))
-	require.NoError(t, db.Put([]byte("binary-expired"), encode([]byte("doe"), 1), nil))
+	require.NoError(t, db.Put([]byte("binary-expired"), encode(nil, []byte("doe"), 1), nil))
 	require.NoError(t, db.Put([]byte("json-expired"), []byte(`{"value":"ZG9l","expire_at":"2000-01-01T00:00:00Z"}`), nil))
 	require.NoError(t, db.Put([]byte("json-v1-expired"), []byte(`{"_fiber_storage_v":1,"value":"ZG9l","expire_at":"2000-01-01T00:00:00Z"}`), nil))
 	require.NoError(t, db.Put([]byte("json-live"), []byte(`{"value":"ZG9l","expire_at":"2100-01-01T00:00:00Z"}`), nil))
@@ -1386,7 +1388,7 @@ func Test_deleteIfStillExpired_YieldsToWriters(t *testing.T) {
 	batch := new(leveldb.Batch)
 	candidates := make([][]byte, collectBatchSize)
 	padding := strings.Repeat("k", 3000)
-	expired := encode([]byte("v"), time.Now().Add(-time.Minute).UnixNano())
+	expired := encode(nil, []byte("v"), time.Now().Add(-time.Minute).UnixNano())
 	for i := range candidates {
 		candidates[i] = []byte(fmt.Sprintf("%06d%s", i, padding))
 		batch.Put(candidates[i], expired)
@@ -1499,4 +1501,30 @@ func Test_LongKeys_ExpireAndAreCollected(t *testing.T) {
 	value, err = store.Get(long + "x")
 	require.NoError(t, err)
 	require.Equal(t, []byte("roe"), value)
+}
+
+// Set builds key and entry in pooled buffers, so concurrent calls must not see each other's bytes, whatever the
+// size of the values the buffers held before.
+func Test_LevelDB_Set_PooledBuffers(t *testing.T) {
+	db := New(Config{Path: t.TempDir()})
+	defer db.Close() //nolint:errcheck // best effort cleanup
+
+	var wg sync.WaitGroup
+	for w := range 8 {
+		wg.Go(func() {
+			for i := range 200 {
+				size := []int{1, 100, maxPooledBuffer, 2 * maxPooledBuffer, 7}[i%5]
+				key := fmt.Sprintf("%s-%d-%d", strings.Repeat("k", i%2*maxRawKeyLen), w, i)
+				want := bytes.Repeat([]byte{byte(w*31 + i)}, size)
+				if !assert.NoError(t, db.Set(key, want, time.Hour)) {
+					return
+				}
+				got, err := db.Get(key)
+				if !assert.NoError(t, err) || !assert.True(t, bytes.Equal(want, got), key) {
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }

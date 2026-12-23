@@ -215,10 +215,11 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 		done:       make(chan struct{}),
 		stopped:    make(chan struct{}),
 		sqlSelect:  fmt.Sprintf(`SELECT v, e FROM %s WHERE k=$1;`, fullTableName),
-		sqlInsert:  fmt.Sprintf("INSERT INTO %s (k, v, e) VALUES ($1, $2, $3) ON CONFLICT (k) DO UPDATE SET v = $4, e = $5", fullTableName),
-		sqlDelete:  fmt.Sprintf("DELETE FROM %s WHERE k=$1", fullTableName),
-		sqlReset:   fmt.Sprintf("TRUNCATE TABLE %s;", fullTableName),
-		sqlGC:      fmt.Sprintf("DELETE FROM %s WHERE e <= $1 AND e != 0", fullTableName),
+		// The update takes the parameters again: reading them from EXCLUDED needs the right to select v and e.
+		sqlInsert: fmt.Sprintf("INSERT INTO %s (k, v, e) VALUES ($1, $2, $3) ON CONFLICT (k) DO UPDATE SET v = $2, e = $3", fullTableName),
+		sqlDelete: fmt.Sprintf("DELETE FROM %s WHERE k=$1", fullTableName),
+		sqlReset:  fmt.Sprintf("TRUNCATE TABLE %s;", fullTableName),
+		sqlGC:     fmt.Sprintf("DELETE FROM %s WHERE e <= $1 AND e != 0", fullTableName),
 	}
 
 	// checkSchema panics on a mismatch, so release a pool this driver opened on the way out.
@@ -294,7 +295,7 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 			expSeconds++
 		}
 	}
-	_, err := s.db.Exec(ctx, s.sqlInsert, key, val, expSeconds, val, expSeconds)
+	_, err := s.db.Exec(ctx, s.sqlInsert, key, val, expSeconds)
 	if isInvalidKey(err) {
 		return ErrInvalidKey
 	}

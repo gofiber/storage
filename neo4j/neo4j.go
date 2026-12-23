@@ -240,20 +240,38 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		return nil, nil
 	}
 
-	// result model
-	var model model
-	bt, _ := json.Marshal(data)
-
-	if err := json.Unmarshal(bt, &model); err != nil {
+	val, exp, err := parseData(data)
+	if err != nil {
 		return nil, fmt.Errorf("error parsing result data: %v", err)
 	}
 
 	// If the expiration time has already passed, then return nil
-	if model.Exp != 0 && model.Exp <= time.Now().Unix() {
+	if exp != 0 && exp <= time.Now().Unix() {
 		return nil, nil
 	}
 
-	return model.Val, nil
+	return val, nil
+}
+
+// parseData returns the value and the expiration held by the properties of a node.
+func parseData(data map[string]any) ([]byte, int64, error) {
+	// The types Set stores. The driver made the bytes for this result alone, so they need no copy.
+	val, valOK := data["v"].([]byte)
+	exp, expOK := data["e"].(int64)
+	if valOK && expOK {
+		return val, exp, nil
+	}
+
+	// A node written by something else: anything that converts to the model by way of JSON will do.
+	var m model
+	bt, err := json.Marshal(data)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := json.Unmarshal(bt, &m); err != nil {
+		return nil, 0, err
+	}
+	return m.Val, m.Exp, nil
 }
 
 func (s *Storage) Get(key string) ([]byte, error) {
@@ -278,16 +296,9 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 		}
 	}
 
-	// create the structure for the storage
-	data := model{
-		Key: key,
-		Val: val,
-		Exp: expireAt,
-	}
-
 	_, err := neo4j.ExecuteQuery(
 		ctx, s.db, s.cypherMerge,
-		map[string]any{"key": data.Key, "val": data.Val, "exp": data.Exp},
+		map[string]any{"key": key, "val": val, "exp": expireAt},
 		neo4j.EagerResultTransformer,
 	)
 

@@ -11,8 +11,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/gocql/gocql"
-	"github.com/scylladb/gocqlx/v2"
-	"github.com/scylladb/gocqlx/v2/qb"
 )
 
 var (
@@ -36,10 +34,30 @@ type Storage struct {
 	closed      atomic.Bool
 	cluster     *gocql.ClusterConfig
 	session     *gocql.Session
-	sx          gocqlx.Session
 	keyspace    string
 	table       string
 	ownsSession bool
+
+	// gocql prepares a statement once per text, so these stay the same on every call.
+	cqlSelect    string
+	cqlInsert    string
+	cqlInsertTTL string
+	cqlDelete    string
+}
+
+// newStorage returns a storage for the table, without a session yet.
+func newStorage(keyspace, table string) *Storage {
+	name := keyspace + "." + table
+	insert := "INSERT INTO " + name + " (key,value,expires_at) VALUES (?,?,?)"
+	return &Storage{
+		keyspace:  keyspace,
+		table:     table,
+		cqlSelect: "SELECT value,expires_at FROM " + name + " WHERE key=?",
+		// Not a TTL of 0, which would override a default TTL set on the table.
+		cqlInsert:    insert,
+		cqlInsertTTL: insert + " USING TTL ?",
+		cqlDelete:    "DELETE FROM " + name + " WHERE key=?",
+	}
 }
 
 // isValidKey reports whether the text key column can hold key; Cassandra answers any other with an error, a lookup included.
@@ -118,12 +136,9 @@ func New(cnfg Config) (*Storage, error) {
 	cluster.PoolConfig = poolConfig(cfg)
 
 	// Create storage instance
-	storage := &Storage{
-		cluster:     cluster,
-		keyspace:    keyspace,
-		table:       table,
-		ownsSession: true,
-	}
+	storage := newStorage(keyspace, table)
+	storage.cluster = cluster
+	storage.ownsSession = true
 
 	// Initialize keyspace
 	if err := storage.createOrVerifyKeySpace(cfg.Reset); err != nil {
@@ -161,12 +176,8 @@ func NewFromConnection(session *gocql.Session, cnfg Config) (*Storage, error) {
 		return nil, err
 	}
 
-	storage := &Storage{
-		session:  session,
-		sx:       gocqlx.NewSession(session),
-		keyspace: keyspace,
-		table:    table,
-	}
+	storage := newStorage(keyspace, table)
+	storage.session = session
 
 	// Only this storage's own table is dropped: the keyspace is the caller's, and schema_info is a
 	// name this driver never creates, so dropping it here could only take out someone else's table.
@@ -213,7 +224,6 @@ func (s *Storage) createOrVerifyKeySpace(reset bool) error {
 		return fmt.Errorf("failed to connect to keyspace %s: %w", s.keyspace, err)
 	}
 	s.session = session
-	s.sx = gocqlx.NewSession(session)
 
 	// New returns nil when this fails, so nothing can close the session afterwards; release it here.
 	closeOwned := func() {
@@ -274,20 +284,20 @@ func (s *Storage) createDataTable() error {
 		)
 	`, s.keyspace, s.table)
 
-	// Use gocqlx session
-	return s.sx.Query(query, []string{}).ExecRelease()
+	return s.exec(context.Background(), query)
 }
 
 // dropDataTable drops the key-value table alone, leaving the rest of the keyspace untouched.
 func (s *Storage) dropDataTable() error {
 	query := fmt.Sprintf("DROP TABLE IF EXISTS %s.%s", s.keyspace, s.table)
-	return s.sx.Query(query, []string{}).ExecRelease()
+	return s.exec(context.Background(), query)
 }
 
-// queryResult holds the result of a SELECT query
-type queryResult struct {
-	Value     []byte    `db:"value"`
-	ExpiresAt time.Time `db:"expires_at"`
+// exec runs a statement that returns no rows.
+func (s *Storage) exec(ctx context.Context, stmt string, args ...any) error {
+	query := s.session.Query(stmt, args...).WithContext(ctx)
+	defer query.Release()
+	return query.Exec()
 }
 
 // maxTTLSeconds is the largest TTL Cassandra accepts, 20 years, which also fits a 32 bit int.
@@ -317,33 +327,15 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, value []byte, 
 		return ErrInvalidKey
 	}
 
-	// Calculate expiration time
-	var expiresAt *time.Time
-	var ttl int
-
 	// An expiration at or below zero means none, so the configured default is not substituted here.
-	if exp > 0 {
-		// Derive both from the clamped TTL, so the column and Cassandra's own expiry cannot disagree.
-		ttl = ttlSeconds(exp)
-		t := time.Now().Add(time.Duration(ttl) * time.Second)
-		expiresAt = &t
+	if exp <= 0 {
+		return s.exec(ctx, s.cqlInsert, key, value, nil)
 	}
 
-	// Use query builder for insert
-	stmt, names := qb.Insert(fmt.Sprintf("%s.%s", s.keyspace, s.table)).
-		Columns("key", "value", "expires_at").
-		ToCql()
-
-	if ttl > 0 {
-		stmt += fmt.Sprintf(" USING TTL %d", ttl)
-	}
-
-	// Use gocqlx session
-	return s.sx.Query(stmt, names).BindMap(map[string]any{
-		"key":        key,
-		"value":      value,
-		"expires_at": expiresAt,
-	}).WithContext(ctx).ExecRelease()
+	// Derive both from the clamped TTL, so the column and Cassandra's own expiry cannot disagree.
+	ttl := ttlSeconds(exp)
+	expiresAt := time.Now().Add(time.Duration(ttl) * time.Second)
+	return s.exec(ctx, s.cqlInsertTTL, key, value, expiresAt, ttl)
 }
 
 // Set stores a key-value pair with optional expiration
@@ -360,17 +352,14 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 	if !isValidKey(key) {
 		return nil, nil
 	}
-	// Use query builder for select
-	stmt, names := qb.Select(fmt.Sprintf("%s.%s", s.keyspace, s.table)).
-		Columns("value", "expires_at").
-		Where(qb.Eq("key")).
-		ToCql()
+	query := s.session.Query(s.cqlSelect, key).WithContext(ctx)
+	defer query.Release()
 
-	var result queryResult
-	// Use gocqlx session
-	if err := s.sx.Query(stmt, names).BindMap(map[string]any{
-		"key": key,
-	}).WithContext(ctx).GetRelease(&result); err != nil {
+	var (
+		value     []byte
+		expiresAt time.Time
+	)
+	if err := query.Scan(&value, &expiresAt); err != nil {
 		if errors.Is(err, gocql.ErrNotFound) {
 			return nil, nil
 		}
@@ -378,12 +367,12 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 	}
 
 	// Check if the key has expired
-	if !result.ExpiresAt.IsZero() && time.Now().After(result.ExpiresAt) {
+	if !expiresAt.IsZero() && time.Now().After(expiresAt) {
 		// Not deleted here: that would drop a concurrent Set, and the TTL reclaims the row anyway.
 		return nil, nil
 	}
 
-	return result.Value, nil
+	return value, nil
 }
 
 // Get retrieves a value by key.
@@ -399,15 +388,7 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 	if !isValidKey(key) {
 		return nil
 	}
-	// Use query builder for delete
-	stmt, names := qb.Delete(fmt.Sprintf("%s.%s", s.keyspace, s.table)).
-		Where(qb.Eq("key")).
-		ToCql()
-
-	// Use gocqlx session
-	return s.sx.Query(stmt, names).BindMap(map[string]any{
-		"key": key,
-	}).WithContext(ctx).ExecRelease()
+	return s.exec(ctx, s.cqlDelete, key)
 }
 
 // Delete removes a key from storage.
@@ -423,7 +404,7 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 	}
 	// Use direct TRUNCATE query with proper escaping
 	query := fmt.Sprintf("TRUNCATE TABLE %s.%s", s.keyspace, s.table)
-	return s.sx.Query(query, []string{}).WithContext(ctx).ExecRelease()
+	return s.exec(ctx, query)
 }
 
 // Reset clears all keys from storage.

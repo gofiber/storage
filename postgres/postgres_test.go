@@ -360,6 +360,49 @@ func Test_Postgres_Set_Override(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// A role that may write values but not read them can Set a new key and one that exists.
+func Test_Postgres_Set_By_Role_That_Cannot_Read_Values(t *testing.T) {
+	cfg := newTestConfig(t)
+	testStore := newTestStoreWithConfig(t, cfg)
+	defer testStore.Close()
+
+	for _, query := range []string{
+		"CREATE USER writer WITH PASSWORD 'writer'",
+		"GRANT INSERT, SELECT (k), UPDATE (v, e) ON fiber_storage TO writer",
+	} {
+		_, err := testStore.Conn().Exec(context.Background(), query)
+		require.NoError(t, err)
+	}
+
+	cfg.ConnectionURI = strings.Replace(cfg.ConnectionURI, postgresUser+":"+postgresPass, "writer:writer", 1)
+	cfg.Reset = false
+	writer := newTestStoreWithConfig(t, cfg)
+	defer writer.Close()
+	require.NoError(t, writer.Set("john", []byte("doe"), 0))
+	require.NoError(t, writer.Set("john", []byte("roe"), 0))
+	_, err := writer.Get("john")
+	require.ErrorContains(t, err, "permission denied")
+
+	val, err := testStore.Get("john")
+	require.NoError(t, err)
+	require.Equal(t, []byte("roe"), val)
+}
+
+// ON CONFLICT names the row to insert "excluded", so a table of that name must not get in its way.
+func Test_Postgres_Set_Table_Named_Excluded(t *testing.T) {
+	cfg := newTestConfig(t)
+	cfg.Table = "excluded"
+	testStore := newTestStoreWithConfig(t, cfg)
+	defer testStore.Close()
+
+	require.NoError(t, testStore.Set("john", []byte("doe"), 0))
+	require.NoError(t, testStore.Set("john", []byte("roe"), 0))
+
+	val, err := testStore.Get("john")
+	require.NoError(t, err)
+	require.Equal(t, []byte("roe"), val)
+}
+
 func Test_Postgres_Get(t *testing.T) {
 	var (
 		key = "john"

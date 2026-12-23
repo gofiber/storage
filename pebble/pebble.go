@@ -3,6 +3,7 @@ package pebble
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/gofiber/utils/v2"
 )
 
 // resetBatchSize bounds the deletions Reset buffers, so a large database need not fit in memory.
@@ -28,6 +30,21 @@ const collectLockBudget = 5 * time.Millisecond
 
 // ErrClosed is returned after Close, since Pebble panics when a closed database is used.
 var ErrClosed = errors.New("pebble: storage is closed")
+
+// ErrUnknownEnvelope is returned for an entry written by a newer version of this driver.
+var ErrUnknownEnvelope = errors.New("pebble: entry was written by a newer version of this driver")
+
+// ErrCorruptEnvelope is returned for an entry in this driver's framing that is cut short.
+var ErrCorruptEnvelope = errors.New("pebble: entry is missing its value")
+
+// An entry is stored as envelopeMagic, envelopeVersion, its deadline in Unix seconds as a big-endian uint64, 0
+// meaning none, and the value. Earlier versions stored CacheType as JSON, which is still read: it opens with a
+// brace, never with the NUL of the magic.
+const (
+	envelopeMagic     = "\x00FS"
+	envelopeVersion   = 1
+	envelopeHeaderLen = len(envelopeMagic) + 1 + 8
+)
 
 type Storage struct {
 	db           *pebble.DB
@@ -112,6 +129,7 @@ func (s *Storage) isClosedLocked() bool {
 	return s.closed || s.shared.dbClosed
 }
 
+// CacheType is the JSON entry earlier versions of this driver stored. It is still read, but no longer written.
 type CacheType struct {
 	Data    []byte `json:"data"`
 	Created int64  `json:"created"`
@@ -358,20 +376,66 @@ func (s *Storage) deleteWithinBudget(keys [][]byte) (handled int, ok bool) {
 	return handled, batch.Commit(s.writeOptions) == nil
 }
 
+// putEnvelope writes the entry of val to dst, which is envelopeHeaderLen bytes longer than val.
+func putEnvelope(dst, val []byte, expires int64) {
+	n := copy(dst, envelopeMagic)
+	dst[n] = envelopeVersion
+	binary.BigEndian.PutUint64(dst[n+1:], uint64(expires)) //nolint:gosec // converted back by openEnvelope
+	copy(dst[envelopeHeaderLen:], val)
+}
+
+// openEnvelope returns the value and deadline of an entry in this driver's framing. The value points into data.
+// framed is false for any other entry, which is JSON.
+func openEnvelope(data []byte) (val []byte, expires int64, framed bool, err error) {
+	if !bytes.HasPrefix(data, []byte(envelopeMagic)) {
+		return nil, 0, false, nil
+	}
+	if len(data) > len(envelopeMagic) && data[len(envelopeMagic)] != envelopeVersion {
+		return nil, 0, true, ErrUnknownEnvelope
+	}
+	// Set stores no empty value, so an entry that ends with its header lost it.
+	if len(data) <= envelopeHeaderLen {
+		return nil, 0, true, ErrCorruptEnvelope
+	}
+	expires = int64(binary.BigEndian.Uint64(data[len(envelopeMagic)+1:])) //nolint:gosec // converted by putEnvelope
+	return data[envelopeHeaderLen:], expires, true, nil
+}
+
+// decode returns the value and deadline of an entry. The value is a copy: data is only valid until Pebble's closer is closed.
+func decode(data []byte) ([]byte, int64, error) {
+	val, expires, framed, err := openEnvelope(data)
+	if err != nil {
+		return nil, 0, err
+	}
+	if framed {
+		return utils.CopyBytes(val), expires, nil
+	}
+
+	var cache CacheType
+	if err := json.Unmarshal(data, &cache); err != nil {
+		return nil, 0, err
+	}
+	return cache.Data, cache.Expires, nil
+}
+
 // expired reports whether a value is past its expiration; an undecodable one counts as not expired so Get can report it instead.
 // Only the expiry is decoded: the collector walks every key, and pulling in Data would base64-decode and copy each payload for nothing.
 func expired(value []byte, now int64) bool {
+	if _, expires, framed, err := openEnvelope(value); framed {
+		return err == nil && isExpired(expires, now)
+	}
+
 	var cache struct {
 		Expires int64 `json:"expires"`
 	}
 	if err := json.Unmarshal(value, &cache); err != nil {
 		return false
 	}
-	return cache.Expires > 0 && cache.Expires <= now
+	return isExpired(cache.Expires, now)
 }
 
-func isExpired(cache CacheType, now int64) bool {
-	return cache.Expires > 0 && cache.Expires <= now
+func isExpired(expires, now int64) bool {
+	return expires > 0 && expires <= now
 }
 
 // Get retrieves the value by key.
@@ -386,7 +450,8 @@ func (s *Storage) Get(key string) ([]byte, error) {
 		return nil, ErrClosed
 	}
 
-	data, closer, err := s.db.Get([]byte(key))
+	// Pebble only reads the key, and lets go of it once closer is closed.
+	data, closer, err := s.db.Get(utils.UnsafeBytes(key))
 	if err != nil {
 		if errors.Is(err, pebble.ErrNotFound) {
 			return nil, nil
@@ -395,8 +460,7 @@ func (s *Storage) Get(key string) ([]byte, error) {
 	}
 
 	// data is only valid until closer is closed, so decode it first.
-	var cache CacheType
-	err = json.Unmarshal(data, &cache)
+	val, expires, err := decode(data)
 	// Report both when both fail: the decode error says the entry is corrupt, the more useful of the two.
 	if closeErr := closer.Close(); closeErr != nil {
 		return nil, errors.Join(err, closeErr)
@@ -405,12 +469,12 @@ func (s *Storage) Get(key string) ([]byte, error) {
 		return nil, err
 	}
 
-	if isExpired(cache, time.Now().Unix()) {
+	if isExpired(expires, time.Now().Unix()) {
 		// Not deleted here: without compare-and-delete that would drop a value a concurrent Set wrote.
 		return nil, nil
 	}
 
-	return cache.Data, nil
+	return val, nil
 }
 
 // GetWithContext retrieves value by key, aborting if ctx is already done.
@@ -427,26 +491,14 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 		return nil
 	}
 
-	now := time.Now()
-
-	cache := CacheType{
-		Data:    val,
-		Created: now.Unix(),
-		Expires: 0,
-	}
-
+	var expires int64
 	if exp > 0 {
-		// Round the one-second deadline up rather than deriving it from the truncated Created stamp, so nothing expires early.
-		deadline := now.Add(exp)
-		cache.Expires = deadline.Unix()
+		// Round the one-second deadline up, so nothing expires early.
+		deadline := time.Now().Add(exp)
+		expires = deadline.Unix()
 		if deadline.Nanosecond() != 0 {
-			cache.Expires++
+			expires++
 		}
-	}
-
-	jsonString, err := json.Marshal(cache)
-	if err != nil {
-		return err
 	}
 
 	s.shared.life.RLock()
@@ -460,7 +512,23 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 	s.shared.mu.RLock()
 	defer s.shared.mu.RUnlock()
 
-	return s.db.Set([]byte(key), jsonString, s.writeOptions)
+	return s.put(key, val, expires)
+}
+
+// put stores the entry of val. It is written straight into the batch, where db.Set would copy it from a buffer of its own.
+func (s *Storage) put(key string, val []byte, expires int64) error {
+	batch := s.db.NewBatch()
+	op := batch.SetDeferred(len(key), envelopeHeaderLen+len(val))
+	copy(op.Key, key)
+	putEnvelope(op.Value, val, expires)
+	if err := op.Finish(); err != nil {
+		return errors.Join(err, batch.Close())
+	}
+	if err := batch.Commit(s.writeOptions); err != nil {
+		// Not closed, as db.Set does not either: Pebble may still hold a batch that failed to commit.
+		return err
+	}
+	return batch.Close()
 }
 
 // SetWithContext sets value by key, aborting if ctx is already done.
@@ -484,7 +552,7 @@ func (s *Storage) Delete(key string) error {
 		return ErrClosed
 	}
 
-	return s.db.Delete([]byte(key), s.writeOptions)
+	return s.db.Delete(utils.UnsafeBytes(key), s.writeOptions)
 }
 
 // DeleteWithContext deletes key, aborting if ctx is already done.

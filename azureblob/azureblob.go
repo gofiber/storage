@@ -29,6 +29,9 @@ type Storage struct {
 	httpClient *http.Client
 }
 
+// maxPresize bounds how far Get trusts Content-Length for its up-front allocation.
+const maxPresize = 64 << 20
+
 // expMetadataKey is the blob metadata (x-ms-meta-exp) that holds an entry's deadline in Unix seconds.
 const expMetadataKey = "exp"
 
@@ -170,8 +173,12 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		return nil, nil
 	}
 
-	data, err := io.ReadAll(resp.Body)
-	return data, err
+	if n := resp.ContentLength; n != nil && *n > 0 && *n <= maxPresize {
+		data := make([]byte, *n)
+		read, err := io.ReadFull(resp.Body, data)
+		return data[:read], err
+	}
+	return io.ReadAll(resp.Body)
 }
 
 // Get gets value by key

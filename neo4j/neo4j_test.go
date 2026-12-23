@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"os"
 	"strings"
@@ -493,6 +494,30 @@ func Test_Neo4jStore_CancelledContext(t *testing.T) {
 	val, err = store.Get("john")
 	require.NoError(t, err)
 	require.Equal(t, []byte("doe"), val)
+}
+
+func Test_Neo4jStore_ParseData(t *testing.T) {
+	for name, tc := range map[string]struct {
+		data map[string]any
+		val  []byte
+		exp  int64
+	}{
+		"as set":      {map[string]any{"k": "john", "v": []byte("doe"), "e": int64(7)}, []byte("doe"), 7},
+		"no exp":      {map[string]any{"k": "john", "v": []byte("doe")}, []byte("doe"), 0},
+		"no value":    {map[string]any{"k": "john", "e": int64(7)}, nil, 7},
+		"float exp":   {map[string]any{"k": "john", "v": []byte("doe"), "e": float64(7)}, []byte("doe"), 7},
+		"base64 text": {map[string]any{"k": "john", "v": "ZG9l", "e": int64(7)}, []byte("doe"), 7},
+	} {
+		val, exp, err := parseData(tc.data)
+		require.NoError(t, err, name)
+		require.Equal(t, tc.val, val, name)
+		require.Equal(t, tc.exp, exp, name)
+	}
+
+	_, _, err := parseData(map[string]any{"v": []byte("doe"), "e": "never"})
+	require.Error(t, err)
+	_, _, err = parseData(map[string]any{"v": []byte("doe"), "e": math.NaN()})
+	require.Error(t, err)
 }
 
 func Test_Neo4jStore_Get_MalformedData(t *testing.T) {

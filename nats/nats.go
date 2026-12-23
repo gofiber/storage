@@ -1,9 +1,7 @@
 package nats
 
 import (
-	"bytes"
 	"context"
-	"encoding/gob"
 	"errors"
 	"fmt"
 	"net"
@@ -66,15 +64,6 @@ type Storage struct {
 	// storage was built to perform has simply not happened yet, so a retry still asks for creation;
 	// createdBucket alone would leave a storage whose first attempt failed unable to ever create it.
 	resolved bool
-}
-
-type entry struct {
-	Data   []byte
-	Expiry int64
-}
-
-func init() {
-	gob.Register(entry{})
 }
 
 // connectHandler is a helper function to set the initial connect handler
@@ -469,18 +458,6 @@ func read(ctx context.Context, kv jetstream.KeyValue, key string) (data []byte, 
 	return data, expired, v.Revision(), nil
 }
 
-// decodeEntry decodes a stored value and reports whether it has expired.
-func decodeEntry(value []byte) (data []byte, expired bool, err error) {
-	e := entry{}
-	if err := gob.NewDecoder(bytes.NewBuffer(value)).Decode(&e); err != nil {
-		// A value this driver cannot decode is a real failure; reporting it as an expiry deleted the data.
-		return nil, false, fmt.Errorf("decode: %w", err)
-	}
-
-	// Expiry == 0 means the entry never expires (see SetWithContext).
-	return e.Data, e.Expiry != 0 && e.Expiry <= time.Now().Unix(), nil
-}
-
 // Get value by key
 func (s *Storage) Get(key string) ([]byte, error) {
 	return s.GetWithContext(context.Background(), key)
@@ -513,23 +490,16 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 			expSeconds++
 		}
 	}
-	// encode
-	e := new(bytes.Buffer)
-	if err := gob.NewEncoder(e).Encode(entry{
-		Data:   val,
-		Expiry: expSeconds,
-	}); err != nil {
-		return fmt.Errorf("encode: %w", err)
-	}
+	value := encodeEntry(val, expSeconds)
 
 	// set
-	if _, err = kv.Put(ctx, key, e.Bytes()); err != nil {
+	if _, err = kv.Put(ctx, key, value); err != nil {
 		if !errors.Is(err, jetstream.ErrKeyNotFound) {
 			s.invalidateOnStreamGone(kv, err)
 			return fmt.Errorf("put: %w", err)
 		}
 		// The inner error used to shadow this one, so a Create that succeeded still reported ErrKeyNotFound.
-		if _, err = kv.Create(ctx, key, e.Bytes()); err != nil {
+		if _, err = kv.Create(ctx, key, value); err != nil {
 			s.invalidateOnStreamGone(kv, err)
 			return fmt.Errorf("create: %w", err)
 		}

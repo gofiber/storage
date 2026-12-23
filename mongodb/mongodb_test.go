@@ -2,9 +2,11 @@ package mongodb
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"os"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -393,11 +395,107 @@ func Test_MongoDB_ReleaseItem_Clears_Every_Field(t *testing.T) {
 
 	s.releaseItem(it)
 
-	// Get decodes into a pooled item, so a leftover identifier would travel into the next Set.
+	// A leftover field would travel into the next Set.
 	require.Equal(t, bson.ObjectID{}, it.ObjectID)
 	require.Empty(t, it.Key)
 	require.Nil(t, it.Value)
 	require.True(t, it.Expiration.IsZero())
+}
+
+func Test_MongoDB_ReadDocument(t *testing.T) {
+	marshal := func(doc any) bson.Raw {
+		raw, err := bson.Marshal(doc)
+		require.NoError(t, err)
+		return raw
+	}
+	deadline := time.Now().Add(time.Hour).UTC()
+
+	// The documents Set stores.
+	val, exp, ok := readDocument(marshal(item{Key: "john", Value: []byte("doe"), Expiration: deadline}))
+	require.True(t, ok)
+	require.Equal(t, []byte("doe"), val)
+	require.True(t, deadline.Truncate(time.Millisecond).Equal(exp))
+
+	val, exp, ok = readDocument(marshal(item{Key: "john", Value: []byte("doe")}))
+	require.True(t, ok)
+	require.Equal(t, []byte("doe"), val)
+	require.True(t, exp.IsZero())
+
+	// Everything else is for the decoder.
+	malformed := marshal(item{Key: "john", Value: []byte("doe"), Expiration: deadline})
+	malformed[len(malformed)-14] = 0xEE // the type of exp
+	for name, doc := range map[string]bson.Raw{
+		"no value":        marshal(bson.D{{Key: "key", Value: "john"}}),
+		"value is text":   marshal(bson.D{{Key: "value", Value: "doe"}}),
+		"value subtype":   marshal(bson.D{{Key: "value", Value: bson.Binary{Subtype: 5, Data: []byte("doe")}}}),
+		"exp is null":     marshal(bson.D{{Key: "value", Value: []byte("doe")}, {Key: "exp", Value: nil}}),
+		"exp is a number": marshal(bson.D{{Key: "value", Value: []byte("doe")}, {Key: "exp", Value: int64(1)}}),
+		"EXP":             marshal(bson.D{{Key: "value", Value: []byte("doe")}, {Key: "EXP", Value: deadline}}),
+		"malformed":       malformed,
+		"empty":           nil,
+	} {
+		_, _, ok := readDocument(doc)
+		require.False(t, ok, name)
+	}
+}
+
+func Test_MongoDB_Get_Other_Documents(t *testing.T) {
+	store := newTestStore(t)
+	defer store.Close()
+
+	// Documents not written by Set are read the way the decoder reads them.
+	for key, doc := range map[string]bson.D{
+		"text":     {{Key: "key", Value: "text"}, {Key: "value", Value: "doe"}},
+		"null-exp": {{Key: "key", Value: "null-exp"}, {Key: "value", Value: []byte("doe")}, {Key: "exp", Value: nil}},
+		"reversed": {{Key: "exp", Value: time.Now().Add(time.Hour)}, {Key: "value", Value: []byte("doe")}, {Key: "key", Value: "reversed"}},
+	} {
+		_, err := store.col.InsertOne(context.Background(), doc)
+		require.NoError(t, err)
+		val, err := store.Get(key)
+		require.NoError(t, err, key)
+		require.Equal(t, []byte("doe"), val, key)
+	}
+
+	// The decoder matches names without regard to case, so this one has expired.
+	_, err := store.col.InsertOne(context.Background(), bson.D{
+		{Key: "key", Value: "upper"}, {Key: "value", Value: []byte("doe")}, {Key: "EXP", Value: time.Now().Add(-time.Hour)},
+	})
+	require.NoError(t, err)
+	val, err := store.Get("upper")
+	require.NoError(t, err)
+	require.Nil(t, val)
+}
+
+// A client of the caller's can store values in a form of its own, which only its codecs read back.
+func Test_MongoDB_NewFromConnection_Codecs(t *testing.T) {
+	bytesType := reflect.TypeFor[[]byte]()
+	registry := bson.NewRegistry()
+	registry.RegisterTypeEncoder(bytesType, bson.ValueEncoderFunc(
+		func(_ bson.EncodeContext, w bson.ValueWriter, val reflect.Value) error {
+			return w.WriteBinary([]byte(hex.EncodeToString(val.Bytes())))
+		}))
+	registry.RegisterTypeDecoder(bytesType, bson.ValueDecoderFunc(
+		func(_ bson.DecodeContext, r bson.ValueReader, val reflect.Value) error {
+			data, _, err := r.ReadBinary()
+			if err == nil {
+				data, err = hex.DecodeString(string(data))
+				val.SetBytes(data)
+			}
+			return err
+		}))
+
+	client, err := mongo.Connect(options.Client().ApplyURI(newTestConfig(t).ConnectionURI).SetRegistry(registry))
+	require.NoError(t, err)
+	defer client.Disconnect(context.Background()) //nolint:errcheck // best effort cleanup
+
+	store := NewFromConnection(client)
+	defer store.Close() //nolint:errcheck // best effort cleanup
+	for _, exp := range []time.Duration{0, time.Hour} {
+		require.NoError(t, store.Set("john", []byte("doe"), exp))
+		val, err := store.Get("john")
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), val)
+	}
 }
 
 func Test_MongoDB_NewFromConnection(t *testing.T) {

@@ -37,11 +37,12 @@ type Storage struct {
 	stopped    chan struct{}
 	stopOnce   sync.Once
 	closed     atomic.Bool
+	calls      sync.RWMutex // read-locked by the calls that use a statement
 
-	sqlSelect string
-	sqlInsert string
-	sqlDelete string
-	sqlReset  string
+	selectStmt statement
+	insertStmt statement
+	deleteStmt statement
+	sqlReset   string
 
 	sqlGCSelect string
 	sqlGCDelete string
@@ -139,9 +140,9 @@ func New(config ...Config) *Storage {
 		ownsDB:     ownsDB,
 		done:       make(chan struct{}),
 		stopped:    make(chan struct{}),
-		sqlSelect:  fmt.Sprintf("SELECT v, e FROM %s WHERE k=?;", cfg.Table),
-		sqlInsert:  fmt.Sprintf("INSERT INTO %s (k, v, e) VALUES (?,?,?) ON DUPLICATE KEY UPDATE v = ?, e = ?", cfg.Table),
-		sqlDelete:  fmt.Sprintf("DELETE FROM %s WHERE k=?", cfg.Table),
+		selectStmt: statement{db: db, query: fmt.Sprintf("SELECT v, e FROM %s WHERE k=?;", cfg.Table)},
+		insertStmt: statement{db: db, query: fmt.Sprintf("INSERT INTO %s (k, v, e) VALUES (?,?,?) ON DUPLICATE KEY UPDATE v = ?, e = ?", cfg.Table)},
+		deleteStmt: statement{db: db, query: fmt.Sprintf("DELETE FROM %s WHERE k=?", cfg.Table)},
 		sqlReset:   fmt.Sprintf("TRUNCATE TABLE %s;", cfg.Table),
 		// The sweep reads expired keys without locking and deletes them one by one, rechecking e so an entry set again survives.
 		sqlGCSelect: fmt.Sprintf("SELECT k FROM %s WHERE e > 0 AND e <= ? ORDER BY e LIMIT %d", cfg.Table, gcBatchSize),
@@ -163,6 +164,8 @@ func New(config ...Config) *Storage {
 			panic(err)
 		}
 	}()
+
+	store.prepare()
 
 	// Start garbage collector
 	go store.gcTicker()
@@ -188,22 +191,20 @@ func NewFromConnection(db *sql.DB, config ...Config) *Storage {
 
 // GetWithContext gets value by key with context
 func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error) {
-	if s.isClosed() {
+	if !s.beginCall() {
 		return nil, ErrClosed
 	}
+	defer s.calls.RUnlock()
 	if len(key) <= 0 {
 		return nil, nil
 	}
-	row := s.db.QueryRowContext(ctx, s.sqlSelect, key)
-
-	// Add db response to data
 
 	var (
 		data []byte
 		exp  int64
 	)
 
-	if err := row.Scan(&data, &exp); err != nil {
+	if err := s.selectStmt.scanRow(ctx, key, &data, &exp); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
@@ -225,9 +226,10 @@ func (s *Storage) Get(key string) ([]byte, error) {
 
 // SetWithContext key with value and expiration time with context
 func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
-	if s.isClosed() {
+	if !s.beginCall() {
 		return ErrClosed
 	}
+	defer s.calls.RUnlock()
 	// Ain't Nobody Got Time For That
 	if len(key) <= 0 || len(val) <= 0 {
 		return nil
@@ -245,8 +247,7 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 			expSeconds++
 		}
 	}
-	_, err := s.db.ExecContext(ctx, s.sqlInsert, key, val, expSeconds, val, expSeconds)
-	return err
+	return s.insertStmt.exec(ctx, key, val, expSeconds, val, expSeconds)
 }
 
 // Set key with value and expiration time
@@ -256,15 +257,15 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 
 // DeleteWithContext key by key with context
 func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
-	if s.isClosed() {
+	if !s.beginCall() {
 		return ErrClosed
 	}
+	defer s.calls.RUnlock()
 	// Ain't Nobody Got Time For That
 	if len(key) <= 0 {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, s.sqlDelete, key)
-	return err
+	return s.deleteStmt.exec(ctx, key)
 }
 
 // Delete entry by key
@@ -304,6 +305,8 @@ func (s *Storage) Close() error {
 	}
 
 	if !s.ownsDB {
+		// This waits for the calls still running, and a stalled one must not hold Close open.
+		go s.closeStatements()
 		return nil
 	}
 
@@ -396,12 +399,23 @@ func (s *Storage) deleteExpired(ctx context.Context, conn *sql.Conn, keys [][]by
 		return err
 	}
 	defer tx.Rollback() //nolint:errcheck // a no-op once committed
-	stmt, err := tx.PrepareContext(ctx, s.sqlGCDelete)
-	if err != nil {
+	del := func(k []byte) error {
+		_, err := tx.ExecContext(ctx, s.sqlGCDelete, k, now)
 		return err
 	}
+	// Without a kept statement the connections interpolate, perhaps because a proxy cannot prepare any.
+	if s.deleteStmt.stmt != nil {
+		stmt, err := tx.PrepareContext(ctx, s.sqlGCDelete)
+		if err != nil {
+			return err
+		}
+		del = func(k []byte) error {
+			_, err := stmt.ExecContext(ctx, k, now)
+			return err
+		}
+	}
 	for _, k := range keys {
-		if _, err := stmt.ExecContext(ctx, k, now); err != nil {
+		if err := del(k); err != nil {
 			return err
 		}
 	}

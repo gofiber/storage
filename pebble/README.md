@@ -38,6 +38,8 @@ func (s *Storage) Conn() *pebble.DB
 
 **Note:** `Reset` deletes in bounded chunks so that resetting a large database does not have to fit in memory. A reset that spans more than one chunk is therefore not atomic: a concurrent reader can observe the database part way through it. `Set` waits for a running `Reset`; `Get` and `Delete` do not.
 
+**Note:** An entry read directly through `Conn()` is not the bare value: 12 bytes with a marker and the expiration come first. Entries that versions up to v2.2.6 of this driver stored as JSON (`CacheType`) keep that form until the key is set again. They are still read, but those versions cannot read the entries this one writes. `Get` returns `ErrUnknownEnvelope` for an entry written by a newer version of the driver and `ErrCorruptEnvelope` for one that lost its value.
+
 **Note:** Expiration is tracked with a one-second granularity, so an `exp` shorter than a second is rounded up to one second. Expired entries are reported as a miss immediately and reclaimed in the background on `GCInterval`; `Get` does not delete them, since Pebble has no compare-and-delete and doing so could drop a value a concurrent `Set` had just written. Each run reads the whole keyspace, in short passes that hold the storage's write-order lock while deleting, during which a `Set` waits but a `Get` or `Delete` does not, so on stores with millions of keys raise `GCInterval` to keep the collector from running all the time.
 
 **Note:** `WriteOptions` defaults to `nil`, which Pebble reads as a synchronous write, so every `Set` and `Delete` is flushed to disk before it returns. Pass `&pebble.WriteOptions{}` to let Pebble buffer writes instead, which is far faster but loses the most recent writes if the process dies.

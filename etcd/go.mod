@@ -3,6 +3,7 @@ module github.com/gofiber/storage/etcd/v2
 go 1.26.0
 
 require (
+	github.com/gofiber/utils/v2 v2.6.7
 	github.com/stretchr/testify v1.12.1
 	github.com/testcontainers/testcontainers-go v0.45.0
 	github.com/testcontainers/testcontainers-go/modules/etcd v0.45.0

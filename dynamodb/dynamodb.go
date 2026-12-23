@@ -169,6 +169,11 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		return nil, nil
 	}
 
+	// The type Set stores. The response is not kept by the client, so its value can be returned as it is.
+	if val, ok := getItemOutput.Item[valAttrName].(*types.AttributeValueMemberB); ok {
+		return val.Value, nil
+	}
+
 	item := &table{}
 	err = attributevalue.UnmarshalMap(getItemOutput.Item, &item)
 

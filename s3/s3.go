@@ -34,6 +34,9 @@ type Storage struct {
 	bucket         string
 }
 
+// maxPresize bounds how far Get trusts Content-Length for its up-front allocation.
+const maxPresize = 64 << 20
+
 // expMetadataKey is the user metadata (x-amz-meta-exp) that holds an entry's deadline in Unix seconds.
 const expMetadataKey = "exp"
 
@@ -163,11 +166,15 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		return nil, nil
 	}
 
-	data, err := io.ReadAll(out.Body)
-	if err != nil {
+	var data bytes.Buffer
+	if size := aws.ToInt64(out.ContentLength); size > 0 && size <= maxPresize {
+		// MinRead spare bytes take the final EOF read, which is where the SDK verifies the checksum.
+		data.Grow(int(size) + bytes.MinRead)
+	}
+	if _, err := data.ReadFrom(out.Body); err != nil {
 		return nil, err
 	}
-	return data, nil
+	return data.Bytes(), nil
 }
 
 // Get gets value by key
