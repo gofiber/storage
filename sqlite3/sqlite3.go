@@ -87,13 +87,17 @@ func New(config ...Config) *Storage {
 // its SQL again, about half the time of a Get. The storage uses four, the rest is room for statements sent through Conn.
 const stmtCacheParam = "_stmt_cache_size=8"
 
-// withStmtCache adds stmtCacheParam to dsn. A size dsn sets itself is kept: go-sqlite3 reads the first one.
+// withStmtCache adds stmtCacheParam to dsn. A size dsn sets itself is kept: go-sqlite3 reads the first one. A dsn
+// that starts with a question mark is a file name without parameters to go-sqlite3, so it stays as it is.
 func withStmtCache(dsn string) string {
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
+	switch strings.IndexByte(dsn, '?') {
+	case -1:
+		return dsn + "?" + stmtCacheParam
+	case 0:
+		return dsn
+	default:
+		return dsn + "&" + stmtCacheParam
 	}
-	return dsn + sep + stmtCacheParam
 }
 
 // NewFromConnection creates a new storage on an existing database handle, which stays the caller's to close.

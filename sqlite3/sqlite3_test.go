@@ -895,6 +895,7 @@ func Test_SQLite3_StatementCache(t *testing.T) {
 	require.Equal(t, "x.db?_stmt_cache_size=8", withStmtCache("x.db"))
 	require.Equal(t, ":memory:?_stmt_cache_size=8", withStmtCache(":memory:"))
 	require.Equal(t, "file:x.db?cache=shared&_stmt_cache_size=8", withStmtCache("file:x.db?cache=shared"))
+	require.Equal(t, "?x.db", withStmtCache("?x.db"), "a file name, in which go-sqlite3 looks for no parameters")
 
 	// allocs reports what a Get allocates, which is more when its statement is compiled each time.
 	allocs := func(params string) float64 {
