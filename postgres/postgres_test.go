@@ -360,6 +360,21 @@ func Test_Postgres_Set_Override(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// ON CONFLICT names the row to insert "excluded", which must not be taken for a table of that name.
+func Test_Postgres_Set_Table_Named_Excluded(t *testing.T) {
+	cfg := newTestConfig(t)
+	cfg.Table = "excluded"
+	testStore := newTestStoreWithConfig(t, cfg)
+	defer testStore.Close()
+
+	require.NoError(t, testStore.Set("john", []byte("doe"), 0))
+	require.NoError(t, testStore.Set("john", []byte("roe"), 0))
+
+	val, err := testStore.Get("john")
+	require.NoError(t, err)
+	require.Equal(t, []byte("roe"), val)
+}
+
 func Test_Postgres_Get(t *testing.T) {
 	var (
 		key = "john"

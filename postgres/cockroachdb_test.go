@@ -64,6 +64,20 @@ func Test_CockroachDB_Set_Override(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func Test_CockroachDB_Set_Table_Named_Excluded(t *testing.T) {
+	cfg := newCockroachDBTestConfig(t)
+	cfg.Table = "excluded"
+	testStore := New(cfg)
+	defer testStore.Close()
+
+	require.NoError(t, testStore.Set("john", []byte("doe"), 0))
+	require.NoError(t, testStore.Set("john", []byte("roe"), 0))
+
+	val, err := testStore.Get("john")
+	require.NoError(t, err)
+	require.Equal(t, []byte("roe"), val)
+}
+
 func Test_CockroachDB_Get(t *testing.T) {
 	val := []byte("doe")
 
