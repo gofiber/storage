@@ -629,6 +629,18 @@ func TestEtcd_NewFromConnection_CopiesValue(t *testing.T) {
 	require.Equal(t, []string{"doe"}, kv.vals)
 }
 
+func TestEtcd_Conn_ReplacedKV_CopiesValue(t *testing.T) {
+	// A client New opened can get another KV as well, as etcd documents it for prefixed keys.
+	store := newOfflineStore(t)
+	kv := &keepingKV{}
+	store.Conn().KV = kv
+
+	val := []byte("doe")
+	require.NoError(t, store.Set("john", val, 0))
+	copy(val, "bad")
+	require.Equal(t, []string{"doe"}, kv.vals)
+}
+
 func TestEtcd_Close_ReportsClientCloseError_Once(t *testing.T) {
 	store := newOfflineStore(t)
 

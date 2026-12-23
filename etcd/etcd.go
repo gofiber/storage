@@ -17,6 +17,9 @@ type Storage struct {
 	db     *clientv3.Client
 	ownsDB bool
 
+	// defaultKV is the KV that came with a client New opened, nil for a client of the caller's.
+	defaultKV clientv3.KV
+
 	closed atomic.Bool
 }
 
@@ -35,8 +38,9 @@ func New(config ...Config) *Storage {
 	}
 
 	store := &Storage{
-		db:     cli,
-		ownsDB: true,
+		db:        cli,
+		ownsDB:    true,
+		defaultKV: cli.KV,
 	}
 
 	return store
@@ -85,10 +89,10 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 		return nil
 	}
 
-	// Not copied for a client New opened: it copies the value into the request before it sends anything.
-	// A client of the caller's can have a KV that keeps it.
+	// Not copied for the default KV, which copies the value into the request before it sends anything.
+	// One of the caller's, on their own client or set through Conn, can keep it.
 	var value string
-	if s.ownsDB {
+	if s.db.KV == s.defaultKV {
 		value = utils.UnsafeString(val)
 	} else {
 		value = string(val)
