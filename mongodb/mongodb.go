@@ -1,6 +1,7 @@
 package mongodb
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -212,7 +213,8 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 	}
 
 	val, expiration, ok := readDocument(doc)
-	if !ok {
+	// A client of the caller's can have codecs of its own, which only the decoder uses.
+	if !ok || !s.ownsDB {
 		var it item
 		if err := res.Decode(&it); err != nil {
 			return nil, err
@@ -235,24 +237,34 @@ func keyFilter(key string) bson.D {
 }
 
 // readDocument returns the value and the expiration of a document as Set stores it, a binary value and a date
-// or none, without decoding it. A document with fields of other types is left to the decoder.
+// or none, without decoding it. Any other document is left to the decoder, which also accepts field names in
+// another case.
 func readDocument(doc bson.Raw) (val []byte, expiration time.Time, ok bool) {
-	rawVal, err := doc.LookupErr("value")
-	if err != nil {
-		return nil, time.Time{}, false
+	for i := uint(0); ; i++ {
+		field, err := doc.IndexErr(i)
+		if err != nil {
+			// Past the last field, unless the document is malformed.
+			return val, expiration, val != nil && doc.Validate() == nil
+		}
+		// The name lies between the type and a NUL byte; field.Key would allocate a string for it.
+		name, _, _ := bytes.Cut(field[1:], []byte{0})
+		switch string(name) {
+		case "_id", "key":
+		case "value":
+			var subtype byte
+			if subtype, val, ok = field.Value().BinaryOK(); !ok || subtype != bson.TypeBinaryGeneric {
+				return nil, time.Time{}, false
+			}
+		case "exp":
+			millis, ok := field.Value().DateTimeOK()
+			if !ok {
+				return nil, time.Time{}, false
+			}
+			expiration = time.UnixMilli(millis)
+		default:
+			return nil, time.Time{}, false
+		}
 	}
-	subtype, val, ok := rawVal.BinaryOK()
-	if !ok || subtype != bson.TypeBinaryGeneric {
-		return nil, time.Time{}, false
-	}
-
-	rawExp, err := doc.LookupErr("exp")
-	if err != nil {
-		// Missing, unless the document is malformed.
-		return val, time.Time{}, doc.Validate() == nil
-	}
-	millis, ok := rawExp.DateTimeOK()
-	return val, time.UnixMilli(millis), ok
 }
 
 // Get gets value by key

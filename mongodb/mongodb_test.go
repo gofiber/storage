@@ -2,9 +2,11 @@ package mongodb
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"os"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -428,6 +430,7 @@ func Test_MongoDB_ReadDocument(t *testing.T) {
 		"value subtype":   marshal(bson.D{{Key: "value", Value: bson.Binary{Subtype: 5, Data: []byte("doe")}}}),
 		"exp is null":     marshal(bson.D{{Key: "value", Value: []byte("doe")}, {Key: "exp", Value: nil}}),
 		"exp is a number": marshal(bson.D{{Key: "value", Value: []byte("doe")}, {Key: "exp", Value: int64(1)}}),
+		"EXP":             marshal(bson.D{{Key: "value", Value: []byte("doe")}, {Key: "EXP", Value: deadline}}),
 		"malformed":       malformed,
 		"empty":           nil,
 	} {
@@ -451,6 +454,47 @@ func Test_MongoDB_Get_Other_Documents(t *testing.T) {
 		val, err := store.Get(key)
 		require.NoError(t, err, key)
 		require.Equal(t, []byte("doe"), val, key)
+	}
+
+	// The decoder matches names without regard to case, so this one has expired.
+	_, err := store.col.InsertOne(context.Background(), bson.D{
+		{Key: "key", Value: "upper"}, {Key: "value", Value: []byte("doe")}, {Key: "EXP", Value: time.Now().Add(-time.Hour)},
+	})
+	require.NoError(t, err)
+	val, err := store.Get("upper")
+	require.NoError(t, err)
+	require.Nil(t, val)
+}
+
+// A client of the caller's can store values in a form of its own, which only its codecs read back.
+func Test_MongoDB_NewFromConnection_Codecs(t *testing.T) {
+	bytesType := reflect.TypeFor[[]byte]()
+	registry := bson.NewRegistry()
+	registry.RegisterTypeEncoder(bytesType, bson.ValueEncoderFunc(
+		func(_ bson.EncodeContext, w bson.ValueWriter, val reflect.Value) error {
+			return w.WriteBinary([]byte(hex.EncodeToString(val.Bytes())))
+		}))
+	registry.RegisterTypeDecoder(bytesType, bson.ValueDecoderFunc(
+		func(_ bson.DecodeContext, r bson.ValueReader, val reflect.Value) error {
+			data, _, err := r.ReadBinary()
+			if err == nil {
+				data, err = hex.DecodeString(string(data))
+				val.SetBytes(data)
+			}
+			return err
+		}))
+
+	client, err := mongo.Connect(options.Client().ApplyURI(newTestConfig(t).ConnectionURI).SetRegistry(registry))
+	require.NoError(t, err)
+	defer client.Disconnect(context.Background()) //nolint:errcheck // best effort cleanup
+
+	store := NewFromConnection(client)
+	defer store.Close() //nolint:errcheck // best effort cleanup
+	for _, exp := range []time.Duration{0, time.Hour} {
+		require.NoError(t, store.Set("john", []byte("doe"), exp))
+		val, err := store.Get("john")
+		require.NoError(t, err)
+		require.Equal(t, []byte("doe"), val)
 	}
 }
 
