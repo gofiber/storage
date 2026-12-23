@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"strconv"
 	"sync"
 	"testing"
@@ -1108,9 +1109,11 @@ func Test_Redis_Increment_LongExpiry(t *testing.T) {
 	count, ttl, err := testStore.IncrementWithContext(ctx, "c", 1, time.Duration(math.MaxInt64))
 	require.NoError(t, err)
 	require.Equal(t, int64(1), count)
-	require.Positive(t, ttl)
-	require.LessOrEqual(t, ttl, time.Duration(math.MaxInt64))
-	require.Positive(t, testStore.Conn().PTTL(ctx, "c").Val())
+	require.Equal(t, time.Duration(math.MaxInt64), ttl, "exp is rounded up past the longest Duration")
+	// The raw reply: go-redis's PTTL returns a Duration, which the rounded-up expiry can overflow.
+	pttl, err := testStore.Conn().Do(ctx, "PTTL", "c").Int64()
+	require.NoError(t, err)
+	require.Positive(t, pttl)
 }
 
 func Test_Redis_Increment_Expires(t *testing.T) {
@@ -1128,10 +1131,17 @@ func Test_Redis_Increment_Expires(t *testing.T) {
 	require.Equal(t, int64(1), count, "an expired counter starts over")
 	require.Equal(t, 300*time.Millisecond, ttl)
 
-	count, ttl, err = testStore.IncrementWithContext(ctx, "sub", 1, time.Microsecond)
-	require.NoError(t, err)
-	require.Equal(t, int64(1), count)
-	require.Equal(t, time.Millisecond, ttl, "a sub-millisecond expiry rounds up to 1ms; PEXPIRE 0 would delete the key")
+	for exp, want := range map[time.Duration]time.Duration{
+		1:                      time.Millisecond, // PX 0 would be an error
+		500 * time.Microsecond: time.Millisecond,
+		time.Millisecond:       time.Millisecond,
+		time.Millisecond + 1:   2 * time.Millisecond,
+	} {
+		count, ttl, err = testStore.IncrementWithContext(ctx, "round:"+exp.String(), 1, exp)
+		require.NoError(t, err)
+		require.Equal(t, int64(1), count)
+		require.Equal(t, want, ttl, "%s rounds up to whole milliseconds", exp)
+	}
 }
 
 func Test_Redis_Increment_ContextCanceled(t *testing.T) {
@@ -1199,6 +1209,40 @@ func Test_Redis_Increment_ConcurrentClients(t *testing.T) {
 	require.Equal(t, fmt.Sprint(total), stores[0].Conn().Get(context.Background(), "shared").Val())
 }
 
+// Hits and credits from many goroutines cancel out exactly, and credits beyond the count stop at 0.
+func Test_Redis_Increment_ConcurrentCredits(t *testing.T) {
+	const workers, perWorker = 16, 25
+	testStore := newTestStore(t)
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx := context.Background()
+	run := func(deltas ...int64) {
+		var wg sync.WaitGroup
+		for _, delta := range deltas {
+			for range workers {
+				wg.Go(func() {
+					for range perWorker {
+						if count, _, err := testStore.IncrementWithContext(ctx, "n", delta, time.Minute); err != nil || count < 0 {
+							t.Errorf("delta %d: count %d, err %v", delta, count, err)
+							return
+						}
+					}
+				})
+			}
+		}
+		wg.Wait()
+	}
+
+	// Seeded with every credit below, so none is refused.
+	const seed = workers * perWorker
+	_, _, err := testStore.IncrementWithContext(ctx, "n", seed, time.Minute)
+	require.NoError(t, err)
+	run(1, -1)
+	require.Equal(t, strconv.Itoa(seed), testStore.Conn().Get(ctx, "n").Val())
+
+	run(-1, -1) // twice as many credits as hits left
+	require.Equal(t, "0", testStore.Conn().Get(ctx, "n").Val())
+}
+
 func Benchmark_Redis_Increment(b *testing.B) {
 	testStore := newTestStore(b)
 	defer func() { require.NoError(b, testStore.Close()) }()
@@ -1248,4 +1292,103 @@ func Test_Redis_Increment_Credit(t *testing.T) {
 	count, _, err = testStore.IncrementWithContext(ctx, "r", -1, exp)
 	require.NoError(t, err)
 	require.Zero(t, count, "a sub-millisecond bound rounds up to the PTTL it is compared with")
+}
+
+// After SCRIPT FLUSH, as after a failover, the script still runs once per call, and EVAL caches it again. The
+// digest comes from SCRIPT LOAD: hashing it here would panic under GODEBUG=fips140=only.
+func Test_Redis_Increment_ScriptFlush(t *testing.T) {
+	testStore := newTestStore(t)
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx := context.Background()
+	db := testStore.Conn()
+	sha, err := db.ScriptLoad(ctx, incrementLua).Result()
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		delta, want int64
+	}{{delta: 2, want: 2}, {delta: -1, want: 1}} {
+		require.NoError(t, db.ScriptFlush(ctx).Err())
+		loaded, err := db.ScriptExists(ctx, sha).Result()
+		require.NoError(t, err)
+		require.Equal(t, []bool{false}, loaded, "the server has no copy of the script")
+
+		count, _, err := testStore.IncrementWithContext(ctx, "n", tc.delta, time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, count)
+		require.Equal(t, strconv.FormatInt(tc.want, 10), db.Get(ctx, "n").Val(), "the script ran once")
+
+		loaded, err = db.ScriptExists(ctx, sha).Result()
+		require.NoError(t, err)
+		require.Equal(t, []bool{true}, loaded, "EVAL cached the script")
+	}
+}
+
+// A counter given its expiry outside this driver, beyond the longest Duration, reports the longest Duration
+// rather than a negative one, and keeps its expiry.
+func Test_Redis_Increment_FarExpiry(t *testing.T) {
+	testStore := newTestStore(t)
+	defer func() { require.NoError(t, testStore.Close()) }()
+	ctx := context.Background()
+	db := testStore.Conn()
+	const longestMs = math.MaxInt64 / int64(time.Millisecond)
+	require.NoError(t, db.Do(ctx, "SET", "far", "5", "PX", longestMs+time.Hour.Milliseconds()).Err())
+
+	count, ttl, err := testStore.IncrementWithContext(ctx, "far", 1, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(6), count)
+	require.Equal(t, time.Duration(math.MaxInt64), ttl)
+	count, ttl, err = testStore.IncrementWithContext(ctx, "far", -1, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(6), count, "the counter has more than exp left")
+	require.Equal(t, time.Duration(math.MaxInt64), ttl)
+	pttl, err := db.Do(ctx, "PTTL", "far").Int64()
+	require.NoError(t, err)
+	require.Greater(t, pttl, longestMs, "the stored expiry is unchanged")
+}
+
+// The script needs EVAL, PTTL, GET, SET and INCRBY only, and a user denied SET leaves no counter behind.
+func Test_Redis_Increment_ACL(t *testing.T) {
+	ctx := context.Background()
+	addr := newConfigFromContainer(t, testredis.WithAddress()).Addrs[0]
+	admin := goredis.NewClient(&goredis.Options{Addr: addr})
+	defer func() { require.NoError(t, admin.Close()) }()
+	user := func(name string, rules ...any) *Storage {
+		args := append([]any{"ACL", "SETUSER", name, "on", ">secret", "~counter:*", "-@all"}, rules...)
+		require.NoError(t, admin.Do(ctx, args...).Err())
+		// The connection check sends PING, which the user may not run.
+		store := New(Config{Addrs: []string{addr}, Username: name, Password: "secret", SkipConnectionCheck: true})
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		return store
+	}
+
+	store := user("counter", "+eval", "+pttl", "+get", "+set", "+incrby")
+	for _, tc := range []struct {
+		delta, want int64
+	}{{delta: 1, want: 1}, {delta: 2, want: 3}, {delta: -1, want: 2}} {
+		count, _, err := store.IncrementWithContext(ctx, "counter:n", tc.delta, time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, count)
+		require.Positive(t, admin.PTTL(ctx, "counter:n").Val(), "the counter has an expiry")
+	}
+
+	require.NoError(t, admin.Set(ctx, "counter:plain", "41", 0).Err())
+	count, ttl, err := store.IncrementWithContext(ctx, "counter:plain", 1, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count, "a key without an expiry is replaced")
+	require.Equal(t, time.Minute, ttl)
+	require.Positive(t, admin.PTTL(ctx, "counter:plain").Val())
+
+	_, _, err = user("noset", "+eval", "+pttl", "+get", "+incrby").IncrementWithContext(ctx, "counter:m", 1, time.Minute)
+	require.ErrorContains(t, err, "no permissions")
+	require.Zero(t, admin.Exists(ctx, "counter:m").Val(), "a refused SET leaves no counter")
+}
+
+// The package loads and counts under GODEBUG=fips140=only, where hashing the script on the client panics: this
+// runs Test_Redis_Increment again in a child process in that mode.
+func Test_Redis_Increment_FIPS140Only(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^Test_Redis_Increment$", "-test.v") //nolint:gosec // the test binary itself
+	cmd.Env = append(os.Environ(), "GODEBUG=fips140=only")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	require.Contains(t, string(out), "--- PASS: Test_Redis_Increment ", "the child ran the test")
 }

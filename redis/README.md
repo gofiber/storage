@@ -44,6 +44,8 @@ func (s *Storage) Keys() ([][]byte, error)
 
 **Note:** A credit, an `IncrementWithContext` with a `delta` below 0, is not idempotent. go-redis retries a command whose reply is lost (`MaxRetries`, 3 by default), so such a credit can run again and give back more than one hit.
 
+**Note:** `IncrementWithContext` runs a script that calls `PTTL`, `GET`, `SET` and `INCRBY`, so an ACL user needs `EVAL` and those commands.
+
 ### Installation
 
 Redis is tested on the 2 last [Go versions](https://golang.org/dl/) with support for modules. So make sure to initialize one first if you didn't do that yet:

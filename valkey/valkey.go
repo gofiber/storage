@@ -234,8 +234,8 @@ var errIncrementExpiration = errors.New("valkey: increment needs a positive expi
 // expiry ARGV[2] (ms), so a counter never exists without one; it creates none for
 // a delta below 1. A credit, a delta below 0, applies only while the counter has
 // at most ARGV[2] left and stays at 0 or above. It returns the count, read back as
-// a string so it stays exact, and the milliseconds left. Apart from that SET, it
-// is the script of the redis driver.
+// a string so it stays exact, and the milliseconds left. It is the script of the
+// redis driver.
 const incrementLua = `
 local ttl = redis.call('PTTL', KEYS[1])
 local delta = tonumber(ARGV[1])
