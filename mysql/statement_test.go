@@ -144,6 +144,33 @@ func Test_MYSQL_Statements(t *testing.T) {
 		exercise(t, store, "john")
 	})
 
+	t.Run("not broken by a server with a small packet limit", func(t *testing.T) {
+		cfg, err := mysqldriver.ParseDSN(dsn)
+		require.NoError(t, err)
+		cfg.User = "root"
+		root := open(t, cfg.FormatDSN())
+		_, err = root.Exec("SET GLOBAL max_allowed_packet = 32768")
+		require.NoError(t, err)
+		defer root.Exec("SET GLOBAL max_allowed_packet = DEFAULT") //nolint:errcheck // best effort cleanup
+
+		// The client asks each new connection for the limit and splits long arguments to fit it.
+		small, err := c.ConnectionString(context.Background(), "maxAllowedPacket=0")
+		require.NoError(t, err)
+		store := NewFromConnection(open(t, small), Config{Table: "stmt_small", Reset: true, GCInterval: time.Hour})
+		defer store.Close() //nolint:errcheck // best effort cleanup
+
+		tooLong := make([]byte, 40_000)
+		require.LessOrEqual(t, len(tooLong), maxStmtArg)
+		var myErr *mysqldriver.MySQLError
+		require.ErrorAs(t, store.Set("john", tooLong, 0), &myErr)
+		exercise(t, store, "john")
+		_, err = store.Get(string(tooLong))
+		require.ErrorAs(t, err, &myErr)
+		exercise(t, store, "john")
+		require.ErrorAs(t, store.Delete(string(tooLong)), &myErr)
+		exercise(t, store, "john")
+	})
+
 	t.Run("released on Close of a borrowed handle", func(t *testing.T) {
 		db := open(t, dsn)
 		before := serverStatus(t, db, "Prepared_stmt_count")
@@ -185,6 +212,17 @@ func Test_MYSQL_Statements(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("Close waited for the stalled Set")
 		}
+
+		// A call that Close let through still runs, and must not wait for the stalled one.
+		time.Sleep(100 * time.Millisecond) // for the statements to be waiting to be closed
+		accepted := make(chan error, 1)
+		go func() { accepted <- store.insertStmt.exec(context.Background(), "jane", "doe", 0, "doe", 0) }()
+		select {
+		case err := <-accepted:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("an accepted Set waited for the stalled one")
+		}
 		require.NoError(t, tx.Rollback())
 		require.NoError(t, <-set)
 	})
@@ -196,5 +234,8 @@ func Test_MYSQL_IsStatementLost(t *testing.T) {
 	require.False(t, isStatementLost(&mysqldriver.MySQLError{Number: 1064}))
 	require.True(t, isStatementLost(&mysqldriver.MySQLError{Number: errUnknownStmtHandler}))
 	require.True(t, isStatementLost(fmt.Errorf("wrapped: %w", &mysqldriver.MySQLError{Number: errNeedReprepare})))
+	require.True(t, isStatementLost(&mysqldriver.MySQLError{Number: errUnknown,
+		Message: "Parameter of prepared statement which is set through mysql_send_long_data() is longer than 'max_allowed_packet' bytes"}))
+	require.False(t, isStatementLost(&mysqldriver.MySQLError{Number: errUnknown, Message: "Unknown error"}))
 	require.False(t, isStatementLost(errors.New("other")))
 }

@@ -37,6 +37,7 @@ type Storage struct {
 	stopped    chan struct{}
 	stopOnce   sync.Once
 	closed     atomic.Bool
+	calls      sync.RWMutex // read-locked by the calls that use a statement
 
 	selectStmt statement
 	insertStmt statement
@@ -190,9 +191,10 @@ func NewFromConnection(db *sql.DB, config ...Config) *Storage {
 
 // GetWithContext gets value by key with context
 func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error) {
-	if s.isClosed() {
+	if !s.beginCall() {
 		return nil, ErrClosed
 	}
+	defer s.calls.RUnlock()
 	if len(key) <= 0 {
 		return nil, nil
 	}
@@ -224,9 +226,10 @@ func (s *Storage) Get(key string) ([]byte, error) {
 
 // SetWithContext key with value and expiration time with context
 func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
-	if s.isClosed() {
+	if !s.beginCall() {
 		return ErrClosed
 	}
+	defer s.calls.RUnlock()
 	// Ain't Nobody Got Time For That
 	if len(key) <= 0 || len(val) <= 0 {
 		return nil
@@ -254,9 +257,10 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 
 // DeleteWithContext key by key with context
 func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
-	if s.isClosed() {
+	if !s.beginCall() {
 		return ErrClosed
 	}
+	defer s.calls.RUnlock()
 	// Ain't Nobody Got Time For That
 	if len(key) <= 0 {
 		return nil
@@ -301,7 +305,7 @@ func (s *Storage) Close() error {
 	}
 
 	if !s.ownsDB {
-		// Closing a statement waits for the calls still running it, and a stalled one must not hold Close open.
+		// This waits for the calls still running, and a stalled one must not hold Close open.
 		go s.closeStatements()
 		return nil
 	}
