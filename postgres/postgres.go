@@ -215,8 +215,8 @@ func NewWithContext(ctx context.Context, config ...Config) *Storage {
 		done:       make(chan struct{}),
 		stopped:    make(chan struct{}),
 		sqlSelect:  fmt.Sprintf(`SELECT v, e FROM %s WHERE k=$1;`, fullTableName),
-		// The alias keeps a table that is itself named excluded apart from the EXCLUDED row.
-		sqlInsert: fmt.Sprintf("INSERT INTO %s AS t (k, v, e) VALUES ($1, $2, $3) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, e = EXCLUDED.e", fullTableName),
+		// The update takes the parameters again: reading them from EXCLUDED needs the right to select v and e.
+		sqlInsert: fmt.Sprintf("INSERT INTO %s (k, v, e) VALUES ($1, $2, $3) ON CONFLICT (k) DO UPDATE SET v = $2, e = $3", fullTableName),
 		sqlDelete: fmt.Sprintf("DELETE FROM %s WHERE k=$1", fullTableName),
 		sqlReset:  fmt.Sprintf("TRUNCATE TABLE %s;", fullTableName),
 		sqlGC:     fmt.Sprintf("DELETE FROM %s WHERE e <= $1 AND e != 0", fullTableName),
