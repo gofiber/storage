@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -180,21 +181,34 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	if len(key) <= 0 || len(val) <= 0 {
 		return nil
 	}
-	// Copy key and val when ctx can end: a command still queued then is written after the call returned,
-	// and the caller's buffers may be reused by that time. Otherwise Do waits, so both are sent as they are.
-	var value string
-	if ctx.Done() != nil {
-		key = strings.Clone(key)
-		value = string(val)
-	} else {
-		value = valkey.BinaryString(val)
-	}
+	// Copy key and val: when the connection breaks or ctx ends, the client can still be reading the command after
+	// Do returned, and the caller's buffers may be reused by that time.
+	buf := setBuffers.Get().(*[]byte)
+	data := slices.Grow((*buf)[:0], len(key)+len(val))
+	data = append(append(data, key...), val...)
+	args := valkey.BinaryString(data)
+
+	cmd := s.db.B().Set().Key(args[:len(key)]).Value(args[len(key):])
+	var err error
 	if exp <= 0 {
-		return s.db.Do(ctx, s.db.B().Set().Key(key).Value(value).Build()).Error()
+		err = s.db.Do(ctx, cmd.Build()).Error()
+	} else {
+		err = s.db.Do(ctx, cmd.PxMilliseconds(expirationMilliseconds(exp)).Build()).Error()
 	}
 
-	return s.db.Do(ctx, s.db.B().Set().Key(key).Value(value).PxMilliseconds(expirationMilliseconds(exp)).Build()).Error()
+	// A command the server confirmed is not read again, except by a client of the caller's that keeps its commands.
+	if err == nil && s.ownsDB && cap(data) <= maxPooledBuffer {
+		*buf = data
+		setBuffers.Put(buf)
+	}
+	return err
 }
+
+// maxPooledBuffer is the largest buffer Set keeps for the next call, so one large value does not stay in memory.
+const maxPooledBuffer = 64 << 10
+
+// setBuffers holds the buffers Set copies its key and value to.
+var setBuffers = sync.Pool{New: func() any { return new([]byte) }}
 
 // expirationMilliseconds converts exp for PX: EX truncates to seconds, and a Duration round trip overflowed int64.
 func expirationMilliseconds(exp time.Duration) int64 {
@@ -218,7 +232,7 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 	if len(key) <= 0 {
 		return nil
 	}
-	// Copy key when ctx can end, as in SetWithContext.
+	// Copy key when ctx can end, as in GetWithContext.
 	if ctx.Done() != nil {
 		key = strings.Clone(key)
 	}
@@ -289,7 +303,7 @@ func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta in
 	if exp <= 0 {
 		return 0, 0, errIncrementExpiration
 	}
-	// Copy key when ctx can end, as in SetWithContext.
+	// Copy key when ctx can end, as in GetWithContext.
 	if ctx.Done() != nil {
 		key = strings.Clone(key)
 	}
