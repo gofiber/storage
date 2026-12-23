@@ -1,9 +1,13 @@
 package etcd
 
 import (
+	"cmp"
 	"crypto/tls"
 	"time"
 )
+
+// defaultPrefix also covers a replaced ConfigDefault: without a prefix, Reset would delete every key in the cluster.
+const defaultPrefix = "fiber_storage/"
 
 // Config defines the config for storage.
 type Config struct {
@@ -31,14 +35,16 @@ var ConfigDefault = Config{
 	Username:    "",
 	Password:    "",
 	TLS:         nil,
-	Prefix:      "fiber_storage/",
+	Prefix:      defaultPrefix,
 }
 
 // Helper function to set default values
 func configDefault(config ...Config) Config {
 	// Return default config if nothing provided
 	if len(config) < 1 {
-		return ConfigDefault
+		cfg := ConfigDefault
+		cfg.Prefix = cmp.Or(cfg.Prefix, defaultPrefix)
+		return cfg
 	}
 
 	// Override default config
@@ -53,9 +59,7 @@ func configDefault(config ...Config) Config {
 	if cfg.DialTimeout == 0 {
 		cfg.DialTimeout = ConfigDefault.DialTimeout
 	}
-	if cfg.Prefix == "" {
-		cfg.Prefix = ConfigDefault.Prefix
-	}
+	cfg.Prefix = cmp.Or(cfg.Prefix, ConfigDefault.Prefix, defaultPrefix)
 
 	return cfg
 }

@@ -98,7 +98,7 @@ The storage keeps its entries under `Prefix`: it reads, writes and resets only k
 
 `Set` and `Delete` revoke the lease of the entry they replace, while `Reset` leaves leases to expire. A lease that other code attached to several keys, such as a `concurrency.Session` lease, takes all of its keys with it, so do not store keys of your own under the prefix. With authentication enabled, `Set` and `Delete` also need read permission on the prefix, since they fetch the entry they replace.
 
-> **Upgrading:** versions up to v2.3.7 stored keys at the root of the keyspace, without a prefix. This version does not find those entries, so sessions start over. Entries with an expiration leave etcd on their own; delete those stored without one with `etcdctl`.
+> **Upgrading:** versions up to v2.3.7 stored keys at the root of the keyspace, without a prefix. This version does not find those entries, so sessions start over. Entries with an expiration leave etcd on their own; delete those stored without one with `etcdctl`. With authentication enabled, give the role access to the prefix before you upgrade. Upgrade all instances of an application together: old and new ones do not see each other's entries, and a `Reset` on an old one still deletes every key in the cluster.
 
 ### Using an Existing Etcd Connection
 If your application already holds a `*clientv3.Client`, you can build the storage on it instead of dialing a second time.

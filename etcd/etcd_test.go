@@ -462,6 +462,19 @@ func newOfflineStore(t testing.TB) *Storage {
 	return store
 }
 
+func Test_Etcd_ConfigDefault_Replaced_Keeps_A_Prefix(t *testing.T) {
+	original := ConfigDefault
+	t.Cleanup(func() { ConfigDefault = original })
+	ConfigDefault = Config{Endpoints: original.Endpoints}
+
+	require.Equal(t, defaultPrefix, configDefault().Prefix)
+	require.Equal(t, defaultPrefix, configDefault(Config{}).Prefix)
+
+	ConfigDefault.Prefix = "app/"
+	require.Equal(t, "app/", configDefault().Prefix)
+	require.Equal(t, "app/", configDefault(Config{}).Prefix)
+}
+
 func Test_Etcd_ConfigDefault(t *testing.T) {
 	t.Run("no config", func(t *testing.T) {
 		require.Equal(t, ConfigDefault, configDefault())
