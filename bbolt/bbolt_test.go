@@ -420,7 +420,7 @@ func Test_Bbolt_ConfigDefault(t *testing.T) {
 	require.Equal(t, ConfigDefault.Database, cfg.Database)
 	require.Equal(t, ConfigDefault.Bucket, cfg.Bucket)
 
-	want := Config{Database: "custom.db", Bucket: "custom", Timeout: time.Second, ReadOnly: true, Reset: true}
+	want := Config{Database: "custom.db", Bucket: "custom", Timeout: time.Second, ReadOnly: true, Reset: true, GCInterval: time.Minute}
 	require.Equal(t, want, configDefault(want))
 }
 
@@ -759,4 +759,155 @@ func Test_Bbolt_New_Free_List_Layout_Needs_No_Migration(t *testing.T) {
 	require.NoError(t, err)
 	check(conn)
 	require.NoError(t, conn.Close())
+}
+
+// countKeys returns how many entries the bucket holds, expired ones included.
+func countKeys(t *testing.T, store *Storage) int {
+	t.Helper()
+
+	n := 0
+	require.NoError(t, store.Conn().View(func(tx *bbolt.Tx) error {
+		return tx.Bucket([]byte(store.bucket)).ForEach(func(_, _ []byte) error {
+			n++
+			return nil
+		})
+	}))
+
+	return n
+}
+
+// putRaw writes entries past the storage, in one transaction.
+func putRaw(t *testing.T, store *Storage, entries map[string][]byte) {
+	t.Helper()
+
+	require.NoError(t, store.Conn().Update(func(tx *bbolt.Tx) error {
+		for k, v := range entries {
+			if err := tx.Bucket([]byte(store.bucket)).Put([]byte(k), v); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+}
+
+func Test_Bbolt_Expiration(t *testing.T) {
+	store := newTestStore(t)
+
+	require.NoError(t, store.Set("short", []byte("a"), 50*time.Millisecond))
+	require.NoError(t, store.Set("long", []byte("b"), time.Hour))
+	require.NoError(t, store.Set("forever", []byte("c"), 0))
+	require.NoError(t, store.Set("cleared", []byte("d"), 50*time.Millisecond))
+	require.NoError(t, store.Set("cleared", []byte("d"), 0))
+
+	time.Sleep(60 * time.Millisecond)
+
+	val, err := store.Get("short")
+	require.NoError(t, err)
+	require.Nil(t, val)
+
+	for key, want := range map[string]string{"long": "b", "forever": "c", "cleared": "d"} {
+		val, err = store.Get(key)
+		require.NoError(t, err)
+		require.Equal(t, want, string(val), key)
+	}
+}
+
+func Test_Bbolt_Get_EntriesOfEarlierVersions(t *testing.T) {
+	store := newTestStore(t)
+
+	legacy := map[string][]byte{
+		"text":         []byte("doe"),
+		"one byte":     {0},
+		"magic only":   []byte(entryMagic),
+		"short header": append([]byte(entryMagic), 0, 0, 0, 0, 0, 0, 1),
+	}
+	putRaw(t, store, legacy)
+	store.collect()
+
+	for key, want := range legacy {
+		val, err := store.Get(key)
+		require.NoError(t, err)
+		require.Equal(t, want, val, key)
+	}
+}
+
+func Test_Bbolt_Collect(t *testing.T) {
+	store := newTestStore(t)
+
+	// Expired entries in more than one pass, with live ones between them.
+	past := encodeEntry([]byte("old"), time.Nanosecond)
+	entries := make(map[string][]byte)
+	for i := range 2*collectScanLimit + 1 {
+		entries[fmt.Sprintf("%05d", i)] = past
+	}
+	entries["00500a"] = encodeEntry([]byte("live"), time.Hour)
+	entries["01500a"] = encodeEntry([]byte("live"), 0)
+	entries["99999"] = []byte("written by v2.2.10")
+	putRaw(t, store, entries)
+	require.NoError(t, store.Conn().Update(func(tx *bbolt.Tx) error {
+		_, err := tx.Bucket([]byte(store.bucket)).CreateBucketIfNotExists([]byte("nested"))
+		return err
+	}))
+	time.Sleep(2 * time.Millisecond)
+
+	store.collect()
+
+	require.Equal(t, 4, countKeys(t, store))
+	for _, key := range []string{"00500a", "01500a", "99999"} {
+		val, err := store.Get(key)
+		require.NoError(t, err)
+		require.NotNil(t, val, key)
+	}
+}
+
+func Test_Bbolt_Collect_KeepsRefreshedEntry(t *testing.T) {
+	store := newTestStore(t)
+
+	putRaw(t, store, map[string][]byte{"john": encodeEntry([]byte("old"), time.Nanosecond)})
+	time.Sleep(2 * time.Millisecond)
+
+	expired, next, err := store.expiredKeys(nil)
+	require.NoError(t, err)
+	require.Nil(t, next)
+	require.Equal(t, [][]byte{[]byte("john")}, expired)
+
+	require.NoError(t, store.Set("john", []byte("new"), time.Hour))
+	require.NoError(t, store.deleteExpired(expired))
+
+	val, err := store.Get("john")
+	require.NoError(t, err)
+	require.Equal(t, []byte("new"), val)
+}
+
+func Test_Bbolt_GC_DeletesInBackground(t *testing.T) {
+	conn, err := bbolt.Open(filepath.Join(t.TempDir(), "fiber.db"), 0o600, nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, conn.Close()) }()
+
+	store := NewFromConnection(conn, Config{GCInterval: 10 * time.Millisecond})
+	require.NoError(t, store.Set("john", []byte("doe"), time.Millisecond))
+	require.Eventually(t, func() bool { return countKeys(t, store) == 0 }, 5*time.Second, 10*time.Millisecond)
+
+	// Close stops the collector, although the database stays open.
+	require.NoError(t, store.Close())
+	putRaw(t, store, map[string][]byte{"john": encodeEntry([]byte("doe"), time.Nanosecond)})
+	time.Sleep(50 * time.Millisecond)
+	require.Equal(t, 1, countKeys(t, store))
+}
+
+func Test_Bbolt_ReadOnly_Expiration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fiber.db")
+	writable := New(Config{Database: path})
+	require.NoError(t, writable.Set("john", []byte("doe"), time.Millisecond))
+	require.NoError(t, writable.Close())
+	time.Sleep(5 * time.Millisecond)
+
+	store := New(Config{Database: path, ReadOnly: true, GCInterval: time.Millisecond})
+	defer store.Close()
+	time.Sleep(20 * time.Millisecond)
+
+	val, err := store.Get("john")
+	require.NoError(t, err)
+	require.Nil(t, val)
+	require.Equal(t, 1, countKeys(t, store))
 }
