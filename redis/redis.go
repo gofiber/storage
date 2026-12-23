@@ -211,23 +211,25 @@ func (s *Storage) Delete(key string) error {
 // errIncrementExpiration is returned by IncrementWithContext for an expiration that is not positive.
 var errIncrementExpiration = errors.New("redis: increment needs a positive expiration")
 
-// incrementScript adds ARGV[1] to the counter under KEYS[1] atomically. It sets
-// the expiry ARGV[2] (ms) only when it creates the counter, creates none for a
-// delta below 1, and replaces a key without an expiry. A credit, a delta below 0,
-// applies only while the counter has at most ARGV[2] left and stays at 0 or
-// above. It returns the count, read back as a string so it stays exact, and the
-// milliseconds left.
-var incrementScript = redis.NewScript(`
+// incrementLua adds ARGV[1] to the counter under KEYS[1] atomically. It creates a
+// counter, or replaces a key without an expiry, with one SET that also sets the
+// expiry ARGV[2] (ms), so a counter never exists without one; it creates none for
+// a delta below 1. A credit, a delta below 0, applies only while the counter has
+// at most ARGV[2] left and stays at 0 or above. It returns the count, read back as
+// a string so it stays exact, and the milliseconds left. It goes out with EVAL each
+// time: redis.NewScript would hash it when the package loads, which panics under
+// GODEBUG=fips140=only.
+const incrementLua = `
 local ttl = redis.call('PTTL', KEYS[1])
 local delta = tonumber(ARGV[1])
 if ttl < 0 then
   if delta < 1 then
     return {0, 0}
   end
-  if ttl == -1 then
-    redis.call('DEL', KEYS[1])
-  end
-elseif delta < 0 then
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+  return {ARGV[1], tonumber(ARGV[2])}
+end
+if delta < 0 then
   -- The floor compares decimal text, which stays exact where a Lua number would round.
   local count = redis.call('GET', KEYS[1])
   local n = string.sub(ARGV[1], 2)
@@ -236,12 +238,8 @@ elseif delta < 0 then
   end
 end
 redis.call('INCRBY', KEYS[1], ARGV[1])
-if ttl < 0 then
-  ttl = tonumber(ARGV[2])
-  redis.call('PEXPIRE', KEYS[1], ARGV[2])
-end
 return {redis.call('GET', KEYS[1]), ttl}
-`)
+`
 
 // IncrementWithContext atomically adds delta to the counter under key and returns
 // the new count and the time left until it expires (fiber.IncrementStorage). A
@@ -261,20 +259,25 @@ func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta in
 	if exp <= 0 {
 		return 0, 0, errIncrementExpiration
 	}
-	// Rounded up, so a credit's bound never falls below the PTTL it is compared with, short of the
-	// longest Duration, whose milliseconds would overflow the ttl returned.
+	// Rounded up, so a credit's bound never falls below the PTTL it is compared with.
 	ms := exp.Milliseconds()
-	if exp%time.Millisecond != 0 && ms < math.MaxInt64/int64(time.Millisecond) {
+	if exp%time.Millisecond != 0 {
 		ms++
 	}
-	res, err := incrementScript.Run(ctx, s.db, []string{key}, delta, ms).Int64Slice()
+	res, err := s.db.Eval(ctx, incrementLua, []string{key}, delta, ms).Int64Slice()
 	if err != nil {
 		return 0, 0, err
 	}
 	if len(res) != 2 {
 		return 0, 0, fmt.Errorf("redis: unexpected increment reply %v", res)
 	}
-	return res[0], time.Duration(res[1]) * time.Millisecond, nil
+	// The milliseconds left can exceed the longest Duration: after the round-up above, or when the key got its
+	// expiry outside this driver. Report the longest Duration then.
+	ttl := time.Duration(math.MaxInt64)
+	if res[1] <= math.MaxInt64/int64(time.Millisecond) {
+		ttl = time.Duration(res[1]) * time.Millisecond
+	}
+	return res[0], ttl, nil
 }
 
 // ResetWithContext all keys with context
