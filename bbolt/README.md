@@ -132,7 +132,7 @@ Open the database with `NoFreelistSync: true` and `FreelistType: bbolt.FreelistM
 
 The database stays yours to close, after the storage: `Close` on a storage built this way stops the background deletion and leaves the database open, so the rest of your application keeps working. The storage itself is closed: any operation on it afterwards returns `ErrClosed`.
 
-End your own write transaction on the database before you call `Close` on the storage. `Close` waits for the background deletion, which cannot finish while another write transaction is open, so calling it inside one can block forever.
+Do not call the storage, `Close` included, inside a transaction of your own, and keep read transactions short. The background deletion waits for an open write transaction, and for open read transactions when the file has to grow. A call made inside one can then block forever.
 
 ```go
 import (

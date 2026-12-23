@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -264,26 +265,23 @@ func Test_Bbolt_Close_Twice(t *testing.T) {
 }
 
 func Test_Bbolt_Close_Concurrent_Waits_For_Collector(t *testing.T) {
-	store := newTestStore(t)
+	synctest.Test(t, func(t *testing.T) {
+		store := &Storage{done: make(chan struct{})}
+		// Stands in for a sweep that is still running.
+		store.collector.Add(1)
 
-	// Stands in for a sweep that is still running.
-	store.collector.Add(1)
+		closed := make(chan error, 2)
+		for range 2 {
+			go func() { closed <- store.Close() }()
+		}
 
-	closed := make(chan error, 2)
-	for range 2 {
-		go func() { closed <- store.Close() }()
-	}
+		synctest.Wait()
+		require.Empty(t, closed)
 
-	select {
-	case <-closed:
 		store.collector.Done()
-		t.Fatal("Close returned while the collector was running")
-	case <-time.After(100 * time.Millisecond):
-	}
-
-	store.collector.Done()
-	require.NoError(t, <-closed)
-	require.NoError(t, <-closed)
+		require.NoError(t, <-closed)
+		require.NoError(t, <-closed)
+	})
 }
 
 func Test_Bbolt_Reset_Keeps_Bucket_Sequence(t *testing.T) {
