@@ -132,6 +132,8 @@ Open the database with `NoFreelistSync: true` and `FreelistType: bbolt.FreelistM
 
 The database stays yours to close, after the storage: `Close` on a storage built this way stops the background deletion and leaves the database open, so the rest of your application keeps working. The storage itself is closed: any operation on it afterwards returns `ErrClosed`.
 
+End your own write transaction on the database before you call `Close` on the storage. `Close` waits for the background deletion, which cannot finish while another write transaction is open, so calling it inside one can block forever.
+
 ```go
 import (
     bboltstorage "github.com/gofiber/storage/bbolt/v2"

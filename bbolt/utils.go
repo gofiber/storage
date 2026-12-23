@@ -20,7 +20,8 @@ const (
 func encodeEntry(value []byte, exp time.Duration) []byte {
 	var deadline uint64
 	if exp > 0 {
-		deadline = uint64(time.Now().Add(exp).UnixMilli())
+		// Rounded up, so an entry never expires early.
+		deadline = uint64(time.Now().Add(exp).Add(time.Millisecond - 1).UnixMilli())
 	}
 
 	entry := make([]byte, 0, entryHeaderLen+len(value))

@@ -59,6 +59,7 @@ func New(config ...Config) *Storage {
 // bbolt takes an exclusive lock on its file, so sharing the open handle is the way to back a storage
 // with a database the application already uses. Only the Bucket, Reset, ReadOnly and GCInterval options are
 // read, and a read-only handle makes the storage read-only whatever Config.ReadOnly says.
+// End your own write transaction before Close: it waits for the background deletion, which may be waiting for that one.
 func NewFromConnection(conn *bbolt.DB, config ...Config) *Storage {
 	if conn == nil {
 		panic("bbolt: nil database")
@@ -364,15 +365,15 @@ func (s *Storage) isClosed() bool {
 // Close the database unless it came from NewFromConnection. Safe to call more than once; a failed close is reported once.
 func (s *Storage) Close() error {
 	// Idempotent: only the first Close tears anything down.
-	if !s.closed.CompareAndSwap(false, true) {
-		return nil
+	first := s.closed.CompareAndSwap(false, true)
+	if first {
+		close(s.done)
 	}
 
-	// Stopped before returning, so the storage no longer uses a database the caller closes next.
-	close(s.done)
+	// Every caller waits, so the storage no longer uses a database that is closed next.
 	s.collector.Wait()
 
-	if !s.ownsConn {
+	if !first || !s.ownsConn {
 		return nil
 	}
 

@@ -263,6 +263,29 @@ func Test_Bbolt_Close_Twice(t *testing.T) {
 	})
 }
 
+func Test_Bbolt_Close_Concurrent_Waits_For_Collector(t *testing.T) {
+	store := newTestStore(t)
+
+	// Stands in for a sweep that is still running.
+	store.collector.Add(1)
+
+	closed := make(chan error, 2)
+	for range 2 {
+		go func() { closed <- store.Close() }()
+	}
+
+	select {
+	case <-closed:
+		store.collector.Done()
+		t.Fatal("Close returned while the collector was running")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	store.collector.Done()
+	require.NoError(t, <-closed)
+	require.NoError(t, <-closed)
+}
+
 func Test_Bbolt_Reset_Keeps_Bucket_Sequence(t *testing.T) {
 	store := newTestStore(t)
 
@@ -809,6 +832,19 @@ func Test_Bbolt_Expiration(t *testing.T) {
 		val, err = store.Get(key)
 		require.NoError(t, err)
 		require.Equal(t, want, string(val), key)
+	}
+}
+
+func Test_Bbolt_Expiration_Never_Early(t *testing.T) {
+	for range 100 {
+		start := time.Now()
+		entry := encodeEntry([]byte("doe"), 10*time.Millisecond)
+
+		_, expired := decodeEntry(entry, start.Add(10*time.Millisecond-time.Nanosecond))
+		require.False(t, expired)
+
+		_, expired = decodeEntry(entry, time.Now().Add(11*time.Millisecond))
+		require.True(t, expired)
 	}
 }
 
