@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dgraph-io/badger/v3"
+	"github.com/dgraph-io/badger/v4"
 	"github.com/stretchr/testify/require"
 )
 
@@ -619,17 +619,71 @@ func Test_Badger_Garbage_Collector_Keeps_Deletions_When_The_Last_Level_Empties(t
 		return err1 == nil && err2 == nil && first == nil && second == nil
 	}, 6*time.Second, 50*time.Millisecond)
 	collect()
-	levels = store.db.Levels()
-	for _, level := range levels[:len(levels)-1] {
-		require.Zero(t, level.NumTables, "level %d is left above an empty last level", level.Level)
-	}
-
-	// Compacted past a level still holding the session, the deletion would be dropped and the session return.
+	// Flatten stops at the level above once the last one is empty. Compacted past the session there, the deletion
+	// would be dropped and the session return.
 	require.NoError(t, store.Delete("session"))
 	collect()
 	result, err := store.Get("session")
 	require.NoError(t, err)
 	require.Nil(t, result, "a deleted key came back")
+}
+
+func Test_Badger_Garbage_Collector_Keeps_Deletions_When_The_Last_Level_Shrinks(t *testing.T) {
+	dir := t.TempDir()
+
+	const baseLevelSize = 1 << 20
+	store := New(Config{
+		Database: dir,
+		BadgerOptions: testOptions(dir).WithValueThreshold(64 << 10).WithValueLogFileSize(1 << 20).
+			WithMemTableSize(1 << 20).WithBaseTableSize(64 << 10).WithBaseLevelSize(baseLevelSize),
+		GCInterval: time.Hour,
+	})
+	defer store.Close() //nolint:errcheck // best effort cleanup
+
+	cache := func(n int, exp time.Duration) {
+		for i := range n {
+			page := make([]byte, 200)
+			_, _ = rand.Read(page) // incompressible, so the levels fill up
+			require.NoError(t, store.Set(fmt.Sprintf("page%05d", i), page, exp))
+		}
+	}
+	collect := func() {
+		store.vlogWritten.Store(store.vlogFileSize) // as after a value-log file's worth of large values
+		store.collect()
+	}
+
+	// More than baseLevelSize on the last level, all of it about to expire.
+	cache(9000, 3*time.Second)
+	collect()
+
+	// Badger's own compactions put the sessions on the level above and then drop the expired pages below.
+	shrunk := func() bool {
+		levels := store.db.Levels()
+		last := levels[len(levels)-1]
+		return levels[len(levels)-2].NumTables > 0 && last.NumTables > 0 && last.Size <= baseLevelSize
+	}
+	for burst := 0; burst < 4 && !shrunk(); burst++ {
+		for i := range 20 {
+			require.NoError(t, store.Set(fmt.Sprintf("session%02d", i), []byte("user"), time.Hour))
+		}
+		cache(17000, time.Second)
+		time.Sleep(2 * time.Second)
+		cache(6000, time.Second)
+		time.Sleep(2 * time.Second)
+	}
+	if !shrunk() {
+		t.Skip("Badger's compactions did not leave data above a small last level")
+	}
+
+	for i := range 20 {
+		require.NoError(t, store.Delete(fmt.Sprintf("session%02d", i)))
+	}
+	collect()
+	for i := range 20 {
+		result, err := store.Get(fmt.Sprintf("session%02d", i))
+		require.NoError(t, err)
+		require.Nil(t, result, "a deleted key came back")
+	}
 }
 
 // newFlattenUnderWrites returns a storage with several MiB on its last level and four writers that fill a memtable

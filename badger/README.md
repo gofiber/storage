@@ -16,6 +16,7 @@ A fast key-value DB using [dgraph-io/badger](https://github.com/dgraph-io/badger
 - [Examples](#examples)
 - [Config](#config)
 - [Default Config](#default-config)
+- [Upgrading from v2](#upgrading-from-v2)
 
 ### Signatures
 
@@ -47,7 +48,7 @@ go mod init github.com/<user>/<repo>
 And then install the badger implementation:
 
 ```bash
-go get github.com/gofiber/storage/badger/v2
+go get github.com/gofiber/storage/badger/v3
 ```
 
 ### Examples
@@ -55,7 +56,7 @@ go get github.com/gofiber/storage/badger/v2
 Import the storage package.
 
 ```go
-import "github.com/gofiber/storage/badger/v2"
+import "github.com/gofiber/storage/badger/v3"
 ```
 
 You can use the following possibilities to create a storage:
@@ -124,7 +125,7 @@ var ConfigDefault = Config{
 ### Garbage Collection
 Every `GCInterval` the storage runs Badger's value-log garbage collection until nothing is left to rewrite. Badger only collects value-log files that an LSM compaction has accounted for, and a value of `ValueThreshold` (1 MiB by default) or more leaves just a pointer in the memtable, so a store of mostly large values would never compact on its own. Once a value-log file's worth (`ValueLogFileSize`) of such values has been written, the storage flushes the memtable and compacts the LSM down to its last level, where Badger drops expired entries, rewriting most of it; the LSM holds the keys and the values below `ValueThreshold`, so it stays small while most values live in the value log. A value log of more than one file at startup makes the first collection flush as well, so space an earlier process left behind comes back; a value still live at a flush gives its space back only at the next one.
 
-The flush first waits for any compaction in progress, and while it runs, for longer the more keys and small values level 0 and the base level hold, reads stall, writes through the storage wait, and writes through `Conn()` fail with `badger.ErrBlockedWrites`. Moving the LSM down to its last level then pauses Badger's background compactions. The move ends only once a single level holds data, and each memtable that writes fill puts a table on level 0 again, so writes go on for at most `GCInterval`, capped at 10 seconds, and then, or as soon as `Close` waits, writes through the storage wait until it is done: under steady writes, every collection that flushes pauses them. Writes through `Conn()` are not held back, so a steady stream of them can still keep the move, and the collector, from finishing. Should expired entries empty the last level before the rest has moved down, the storage flushes and moves the LSM down once more, as Badger would otherwise drop later deletions while the values they delete remain on the level above. A store that an earlier release left in that state is put right at its first collection that flushes, but a deletion still in the memtable or on level 0 when that collection runs can be undone once, so after upgrading, delete again any key whose deletion must hold, such as a revoked session, if it was deleted shortly before the restart. `Reset` and `Close` wait for it and for a value-log file being rewritten; `Close` also waits for a `Get`, `Set` or `Delete` that is already running, and one that starts later returns `ErrClosed`. Don't call `DropAll`, `DropPrefix` or `Flatten` on the database while the storage is open, also not on one passed to `NewFromConnection`: they would race the collector; use `Reset` instead of `DropAll`. The flush reserves keys starting with `"\x00fiber-storage:badger:"` and the key `"\xff\xff\xff\xfffiber-storage:badger:hi"`, so don't store keys like these.
+The flush first waits for any compaction in progress, and while it runs, for longer the more keys and small values level 0 and the base level hold, reads stall, writes through the storage wait, and writes through `Conn()` fail with `badger.ErrBlockedWrites`. Moving the LSM down to its last level then pauses Badger's background compactions. The move ends only once a single level holds data, and each memtable that writes fill puts a table on level 0 again, so writes go on for at most `GCInterval`, capped at 10 seconds, and then, or as soon as `Close` waits, writes through the storage wait until it is done: under steady writes, every collection that flushes pauses them. Writes through `Conn()` are not held back, so a steady stream of them can still keep the move, and the collector, from finishing. `Reset` and `Close` wait for it and for a value-log file being rewritten; `Close` also waits for a `Get`, `Set` or `Delete` that is already running, and one that starts later returns `ErrClosed`. Don't call `DropAll`, `DropPrefix` or `Flatten` on the database while the storage is open, also not on one passed to `NewFromConnection`: they would race the collector; use `Reset` instead of `DropAll`. The flush reserves keys starting with `"\x00fiber-storage:badger:"` and the key `"\xff\xff\xff\xfffiber-storage:badger:hi"`, so don't store keys like these.
 
 A rewrite deletes its value-log file once the values are written back, also under a `Get` that has found its key and not yet read the value, so `Get` looks the key up again when the read fails. If the value still cannot be read, because its file is damaged or missing, `Get` returns `ErrValueUnreadable` instead of reporting a key that exists as absent. As `DropAll` is not safe under reads, `Reset` waits for the `Get`, `Set` and `Delete` calls already running, and calls that arrive meanwhile wait for it.
 
@@ -141,8 +142,8 @@ Open the database with a logger, as `badger.DefaultOptions` does. Badger calls i
 
 ```go
 import (
-    "github.com/dgraph-io/badger/v3"
-    badgerstorage "github.com/gofiber/storage/badger/v2"
+    "github.com/dgraph-io/badger/v4"
+    badgerstorage "github.com/gofiber/storage/badger/v3"
 )
 
 func main() {
@@ -156,3 +157,10 @@ func main() {
     defer store.Close()
 }
 ```
+
+### Upgrading from v2
+v3 uses Badger v4. With the Badger v3 that v2 uses, a compaction could drop a deletion while the deleted value was still stored, so a deleted key, such as a revoked session, came back.
+
+- Change the import to `github.com/gofiber/storage/badger/v3`. If you use `NewFromConnection`, `Conn()`, `BadgerOptions` or `Logger`, change `github.com/dgraph-io/badger/v3` to `github.com/dgraph-io/badger/v4` as well.
+- Existing databases open as they are, as Badger v4 did not change the data format.
+- A key that came back under v2 stays until it expires or is deleted again, so delete revoked sessions once more.
