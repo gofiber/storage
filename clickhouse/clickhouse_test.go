@@ -727,13 +727,15 @@ type stubConn struct {
 	driver.Conn
 
 	exec     func(query string) error
+	args     []any // of the last Exec
 	ping     error
 	row      chdriver.Row
 	closeErr error
 	closed   int
 }
 
-func (c *stubConn) Exec(_ context.Context, query string, _ ...any) error {
+func (c *stubConn) Exec(_ context.Context, query string, args ...any) error {
+	c.args = args
 	if c.exec != nil {
 		return c.exec(query)
 	}
@@ -904,6 +906,18 @@ func Test_NewStorage_Success(t *testing.T) {
 	require.Equal(t, "t", client.table)
 	require.True(t, client.ownsConn)
 	require.Zero(t, conn.closed)
+}
+
+// A connection of the caller's can be a wrapper that keeps the arguments, to log them later for one.
+func Test_Set_NewFromConnection_Copies_Value(t *testing.T) {
+	conn := &stubConn{}
+	client, err := NewFromConnection(conn, Config{Table: "t"})
+	require.NoError(t, err)
+
+	value := []byte("doe")
+	require.NoError(t, client.Set("john", value, 0))
+	copy(value, "bad")
+	require.Contains(t, conn.args, driver.Named("value", "doe"))
 }
 
 func Test_EmptyKeyAndValue_AreNoOps(t *testing.T) {

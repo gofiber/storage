@@ -166,6 +166,15 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, value []byte, 
 		exp = uint32(min(deadline.Unix(), math.MaxUint32))
 	}
 
+	// Not copied for a connection New opened: the client encodes its parameters before it waits for the server.
+	// A connection of the caller's can be a wrapper that keeps them.
+	var val string
+	if s.ownsConn {
+		val = utils.UnsafeString(value)
+	} else {
+		val = string(value)
+	}
+
 	return s.
 		session.
 		Exec(
@@ -173,8 +182,7 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, value []byte, 
 			insertDataString,
 			driver.Named("table", s.table),
 			driver.Named("key", key),
-			// Not copied here: the client encodes its parameters before it waits for the server.
-			driver.Named("value", utils.UnsafeString(value)),
+			driver.Named("value", val),
 			driver.Named("expiration", exp),
 		)
 }
