@@ -606,6 +606,29 @@ func (kv resentPutKV) Put(ctx context.Context, key, val string, opts ...clientv3
 	return kv.KV.Put(ctx, key, val, opts...)
 }
 
+// keepingKV keeps the values it is given, as a wrapper with a cache of its own does.
+type keepingKV struct {
+	clientv3.KV
+	vals []string
+}
+
+func (kv *keepingKV) Put(_ context.Context, _, val string, _ ...clientv3.OpOption) (*clientv3.PutResponse, error) {
+	kv.vals = append(kv.vals, val)
+	return &clientv3.PutResponse{}, nil
+}
+
+func TestEtcd_NewFromConnection_CopiesValue(t *testing.T) {
+	kv := &keepingKV{}
+	client := clientv3.NewCtxClient(context.Background())
+	client.KV = kv
+	store := NewFromConnection(client)
+
+	val := []byte("doe")
+	require.NoError(t, store.Set("john", val, 0))
+	copy(val, "bad")
+	require.Equal(t, []string{"doe"}, kv.vals)
+}
+
 func TestEtcd_Close_ReportsClientCloseError_Once(t *testing.T) {
 	store := newOfflineStore(t)
 

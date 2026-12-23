@@ -85,8 +85,14 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 		return nil
 	}
 
-	// Not copied here: the client copies it into the request before it sends anything.
-	value := utils.UnsafeString(val)
+	// Not copied for a client New opened: it copies the value into the request before it sends anything.
+	// A client of the caller's can have a KV that keeps it.
+	var value string
+	if s.ownsDB {
+		value = utils.UnsafeString(val)
+	} else {
+		value = string(val)
+	}
 
 	// Each Put asks for the previous entry, to revoke its lease. Reading only the key before the Put would spare the
 	// transfer of the old value, but etcd 3.7 reports no lease for such a read, and the old one would be left behind.
