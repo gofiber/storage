@@ -38,7 +38,9 @@ func (s *Storage) Conn() *bbolt.DB
 
 **Note:** If the configured bucket is dropped outside this driver, every method returns `ErrBucketNotFound`, which callers can match with `errors.Is`.
 
-**Note:** Bbolt has no notion of key expiration, so the `exp` argument of `Set` is ignored and stored entries live until they are deleted or the storage is reset.
+**Note:** Bbolt has no notion of key expiration, so the storage keeps it with the entry: an expired entry is reported as a miss at once, and deleted in the background every `GCInterval`. A sweep reads the whole bucket in short transactions, so raise `GCInterval` for buckets with millions of entries. A read-only storage reports expired entries as missing too, but deletes none.
+
+**Note:** Versions up to v2.2.10 ignored the `exp` argument of `Set` and stored the bare value. Those entries are still read, and **never expire**: if the bucket holds sessions, tokens or other short-lived entries, clear it once when upgrading, with `Reset: true` or a call to `Reset`. Entries written by this version start with 12 bytes that hold a marker (`\x00FS\x01`) and the expiration, which code that reads them through `Conn()` has to skip. Earlier versions return these bytes as part of the value, so clear the bucket before a downgrade as well.
 
 **Note:** `New` opens the database with bbolt's `NoFreelistSync` option and the hashmap free list, so that the cost of a write does not grow with the space deleted entries left behind in the file. bbolt rebuilds the free list by scanning the file when `New` opens it for writing, which takes longer the more entries it holds, and scans it again under the write lock whenever a commit fails (a full disk, for instance). No migration is needed: a file written by an earlier version opens as it is, and a file written by this one opens with bbolt's default options too.
 
@@ -102,6 +104,11 @@ type Config struct {
 	//
 	// Optional. Default is false
 	Reset bool
+
+	// GCInterval is how often expired entries are deleted in the background.
+	//
+	// Optional. Default is 10 * time.Second
+	GCInterval time.Duration
 }
 ```
 
@@ -109,20 +116,23 @@ type Config struct {
 ```go
 // ConfigDefault is the default config
 var ConfigDefault = Config{
-	Database: "fiber.db",
-	Bucket:   "fiber_storage",
-	Timeout:  60 * time.Second,
-	ReadOnly: false,
-	Reset:    false,
+	Database:   "fiber.db",
+	Bucket:     "fiber_storage",
+	Timeout:    60 * time.Second,
+	ReadOnly:   false,
+	Reset:      false,
+	GCInterval: 10 * time.Second,
 }
 ```
 
 ### Using an Existing Bbolt Database
-bbolt takes an exclusive lock on its file, so an application that already keeps a `*bbolt.DB` open cannot have the storage open the same file again. Pass the open database instead. Only the `Bucket`, `Reset` and `ReadOnly` options are read: a database opened with `bbolt.Options{ReadOnly: true}` makes the storage read-only on its own, so it needs no extra config, and setting `ReadOnly` yourself makes the storage read-only over a writable handle too.
+bbolt takes an exclusive lock on its file, so an application that already keeps a `*bbolt.DB` open cannot have the storage open the same file again. Pass the open database instead. Only the `Bucket`, `Reset`, `ReadOnly` and `GCInterval` options are read: a database opened with `bbolt.Options{ReadOnly: true}` makes the storage read-only on its own, so it needs no extra config, and setting `ReadOnly` yourself makes the storage read-only over a writable handle too.
 
 Open the database with `NoFreelistSync: true` and `FreelistType: bbolt.FreelistMapType`, as `New` does. With the default `bbolt.Options` every `Set` and `Delete` writes the list of all free pages to the file, and that list grows by 8 bytes for each page deleted entries leave behind: 2 MB per write once 1 GB of entries has been deleted.
 
-The database stays yours to close: `Close` on a storage built this way leaves it open, so the rest of your application keeps working. The storage itself is closed: any operation on it afterwards returns `ErrClosed`.
+The database stays yours to close, after the storage: `Close` on a storage built this way stops the background deletion and leaves the database open, so the rest of your application keeps working. The storage itself is closed: any operation on it afterwards returns `ErrClosed`.
+
+Do not call the storage, `Close` included, inside a transaction of your own, and keep read transactions short. The background deletion waits for an open write transaction, and for open read transactions when the file has to grow. A call made inside one can then block forever.
 
 ```go
 import (

@@ -29,15 +29,21 @@ type Config struct {
 	//
 	// Optional. Default is false
 	Reset bool
+
+	// GCInterval is how often expired entries are deleted in the background.
+	//
+	// Optional. Default is 10 * time.Second
+	GCInterval time.Duration
 }
 
 // ConfigDefault is the default config
 var ConfigDefault = Config{
-	Database: "fiber.db",
-	Bucket:   "fiber_storage",
-	Timeout:  60 * time.Second,
-	ReadOnly: false,
-	Reset:    false,
+	Database:   "fiber.db",
+	Bucket:     "fiber_storage",
+	Timeout:    60 * time.Second,
+	ReadOnly:   false,
+	Reset:      false,
+	GCInterval: 10 * time.Second,
 }
 
 // Helper function to set default values
@@ -57,6 +63,10 @@ func configDefault(config ...Config) Config {
 
 	if cfg.Bucket == "" {
 		cfg.Bucket = ConfigDefault.Bucket
+	}
+
+	if cfg.GCInterval <= 0 {
+		cfg.GCInterval = ConfigDefault.GCInterval
 	}
 
 	return cfg
