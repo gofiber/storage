@@ -934,6 +934,7 @@ func Test_Pebble_Envelope(t *testing.T) {
 	data, closer, err := store.Conn().Get([]byte("john"))
 	require.NoError(t, err)
 	require.Equal(t, []byte("\x00FS\x01\x00\x00\x00\x00\x00\x00\x00\x00doe"), data)
+	data = bytes.Clone(data) // valid only until closer is closed
 	require.NoError(t, closer.Close())
 
 	// A value that spells an envelope of either kind comes back as it was set.
