@@ -124,6 +124,26 @@ func Test_MYSQL_Statements(t *testing.T) {
 		}
 	})
 
+	t.Run("not broken by an argument the server refuses", func(t *testing.T) {
+		db := open(t, dsn)
+		store := NewFromConnection(db, Config{Table: "stmt_refused", Reset: true, GCInterval: time.Hour})
+		defer store.Close() //nolint:errcheck // best effort cleanup
+
+		var limit int
+		require.NoError(t, db.QueryRow("SELECT @@max_allowed_packet").Scan(&limit))
+		tooLong := make([]byte, limit+1)
+
+		// Each error is the server's, so the one connection stays in use.
+		var myErr *mysqldriver.MySQLError
+		require.ErrorAs(t, store.Set("john", tooLong, 0), &myErr)
+		exercise(t, store, "john")
+		_, err := store.Get(string(tooLong))
+		require.ErrorAs(t, err, &myErr)
+		exercise(t, store, "john")
+		require.ErrorAs(t, store.Delete(string(tooLong)), &myErr)
+		exercise(t, store, "john")
+	})
+
 	t.Run("released on Close of a borrowed handle", func(t *testing.T) {
 		db := open(t, dsn)
 		before := serverStatus(t, db, "Prepared_stmt_count")

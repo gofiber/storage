@@ -14,6 +14,11 @@ const (
 	errNeedReprepare      = 1615 // ER_NEED_REPREPARE
 )
 
+// maxStmtArg is the longest argument sent through a statement that is kept, the size a BLOB column holds. The driver
+// sends much longer ones ahead of the call, and when the server refuses one there, as it does over its
+// max_allowed_packet, that statement fails on every later call too.
+const maxStmtArg = 1<<16 - 1
+
 // statement is a query with parameters. Running it through db makes database/sql prepare it, execute it and
 // close it again on every call, so it is kept prepared unless the connections put the parameters in themselves.
 type statement struct {
@@ -22,9 +27,26 @@ type statement struct {
 	query string
 }
 
+// fitsStatement reports whether no argument is longer than maxStmtArg.
+func fitsStatement(args []any) bool {
+	for _, arg := range args {
+		switch v := arg.(type) {
+		case []byte:
+			if len(v) > maxStmtArg {
+				return false
+			}
+		case string:
+			if len(v) > maxStmtArg {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // exec runs the statement.
 func (q *statement) exec(ctx context.Context, args ...any) error {
-	if q.stmt != nil {
+	if q.stmt != nil && fitsStatement(args) {
 		if _, err := q.stmt.ExecContext(ctx, args...); !isStatementLost(err) {
 			return err
 		}
@@ -35,7 +57,7 @@ func (q *statement) exec(ctx context.Context, args ...any) error {
 
 // scanRow runs the statement for key and copies the first row into dest.
 func (q *statement) scanRow(ctx context.Context, key string, dest ...any) error {
-	if q.stmt != nil {
+	if q.stmt != nil && len(key) <= maxStmtArg {
 		if err := q.stmt.QueryRowContext(ctx, key).Scan(dest...); !isStatementLost(err) {
 			return err
 		}

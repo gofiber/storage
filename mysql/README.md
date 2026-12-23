@@ -157,7 +157,7 @@ var ConfigDefault = Config{
 ```
 
 ### Prepared Statements
-`Get`, `Set` and `Delete` run statements prepared once per connection, so each call is a single round trip. A connection holds three of them, which count towards the server's `max_prepared_stmt_count`.
+`Get`, `Set` and `Delete` run statements prepared once per connection, so each call is a single round trip. A connection holds three of them, which count towards the server's `max_prepared_stmt_count`. A `Set` of a value over 65,535 bytes, more than the `BLOB` column holds, prepares a statement of its own.
 
 With `interpolateParams=true` in the DSN nothing is prepared: the parameters go into the query text, which is a single round trip too. Use it when a proxy between the application and the server does not support prepared statements.
 
