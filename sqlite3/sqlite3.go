@@ -84,7 +84,7 @@ func New(config ...Config) *Storage {
 }
 
 // stmtCacheParam makes go-sqlite3 keep the prepared statements of each connection. Without it every call compiles
-// its SQL again, about half the time of a Get. The storage uses four, the rest is room for statements sent through Conn.
+// its SQL again, about half the time of a Get. The storage uses five, the rest is room for statements sent through Conn.
 const stmtCacheParam = "_stmt_cache_size=8"
 
 // withStmtCache adds stmtCacheParam to dsn. A size dsn sets itself is kept: go-sqlite3 reads the first one. A dsn

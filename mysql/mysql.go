@@ -399,12 +399,23 @@ func (s *Storage) deleteExpired(ctx context.Context, conn *sql.Conn, keys [][]by
 		return err
 	}
 	defer tx.Rollback() //nolint:errcheck // a no-op once committed
-	stmt, err := tx.PrepareContext(ctx, s.sqlGCDelete)
-	if err != nil {
+	del := func(k []byte) error {
+		_, err := tx.ExecContext(ctx, s.sqlGCDelete, k, now)
 		return err
 	}
+	// Without a kept statement the connections interpolate, perhaps because a proxy cannot prepare any.
+	if s.deleteStmt.stmt != nil {
+		stmt, err := tx.PrepareContext(ctx, s.sqlGCDelete)
+		if err != nil {
+			return err
+		}
+		del = func(k []byte) error {
+			_, err := stmt.ExecContext(ctx, k, now)
+			return err
+		}
+	}
 	for _, k := range keys {
-		if _, err := stmt.ExecContext(ctx, k, now); err != nil {
+		if err := del(k); err != nil {
 			return err
 		}
 	}

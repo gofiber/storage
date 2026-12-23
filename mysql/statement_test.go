@@ -90,6 +90,14 @@ func Test_MYSQL_Statements(t *testing.T) {
 		store := NewFromConnection(db, Config{Table: "stmt_interpolated", Reset: true, GCInterval: time.Hour})
 		defer store.Close() //nolint:errcheck // best effort cleanup
 		exercise(t, store, "john")
+
+		// The collector prepares nothing either.
+		_, err = db.Exec("INSERT INTO stmt_interpolated (k, v, e) VALUES ('expired', 'v', 1)")
+		require.NoError(t, err)
+		store.gc(context.Background(), time.Now())
+		var left int
+		require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM stmt_interpolated WHERE k = 'expired'").Scan(&left))
+		require.Zero(t, left)
 		require.Equal(t, before, serverStatus(t, db, "Com_stmt_prepare"))
 	})
 

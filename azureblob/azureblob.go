@@ -1,7 +1,6 @@
 package azureblob
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -174,13 +173,12 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 		return nil, nil
 	}
 
-	var data bytes.Buffer
-	if resp.ContentLength != nil && *resp.ContentLength > 0 && *resp.ContentLength <= maxPresize {
-		// MinRead spare bytes take the final EOF read, which would grow the buffer otherwise.
-		data.Grow(int(*resp.ContentLength) + bytes.MinRead)
+	if n := resp.ContentLength; n != nil && *n > 0 && *n <= maxPresize {
+		data := make([]byte, *n)
+		read, err := io.ReadFull(resp.Body, data)
+		return data[:read], err
 	}
-	_, err = data.ReadFrom(resp.Body)
-	return data.Bytes(), err
+	return io.ReadAll(resp.Body)
 }
 
 // Get gets value by key
