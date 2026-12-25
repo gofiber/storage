@@ -1,0 +1,72 @@
+on:
+  schedule:
+    # daily full sweep; the push trigger only covers the changed module
+    - cron: '0 10 * * *'
+  push:
+    branches:
+      - master
+      - main
+    paths:
+      - "parquet/**"
+      - ".github/workflows/test-parquet.yml"
+  pull_request:
+    paths:
+      - "parquet/**"
+      - ".github/workflows/test-parquet.yml"
+  workflow_dispatch:
+name: "Tests Parquet"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  Tests:
+    strategy:
+      matrix:
+        go-version:
+          - 1.26.x
+          - 1.27.x
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 30
+    steps:
+      - name: Fetch Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '${{ matrix.go-version }}'
+          check-latest: true
+          cache-dependency-path: parquet/go.sum
+      # The first SQL query downloads DataFusion's library, 128 MB from GitHub. A failed download can be tried again here, but
+      # not in the suite, where nothing is rerun. The timeout is for one that hangs, which would take 10 minutes otherwise.
+      - name: Download DataFusion
+        working-directory: ./parquet
+        run: |
+          for pause in 10 60 0; do
+            go test ./... -race -count=1 -timeout=5m -run='^Test_Parquet_SQL_Times$' && exit 0
+            sleep "$pause"
+          done
+          exit 1
+      # Unlike in the other drivers, no test is rerun when it fails: a second run would hide a rare loss of data.
+      - name: Test Parquet
+        uses: gofiber/.github/.github/actions/gotestsum@main
+        with:
+          working-directory: ./parquet
+          args: ./... -race -count=1
+      # The race detector does not support 386. cgo is off there, so SQL reports that it needs it.
+      - name: Test Parquet on 32-bit
+        working-directory: ./parquet
+        env:
+          GOARCH: '386'
+        run: go test -count=1 ./...
+      - name: Compile for Windows and macOS
+        working-directory: ./parquet
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          GOOS=windows GOARCH=amd64 go vet ./...
+          GOOS=darwin GOARCH=arm64 go vet ./...
