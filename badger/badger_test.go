@@ -619,6 +619,8 @@ func Test_Badger_Garbage_Collector_Keeps_Deletions_When_The_Last_Level_Empties(t
 		return err1 == nil && err2 == nil && first == nil && second == nil
 	}, 6*time.Second, 50*time.Millisecond)
 	collect()
+	levels = store.db.Levels()
+	require.Zero(t, levels[len(levels)-1].NumTables, "the last level must be empty")
 	// Flatten stops at the level above once the last one is empty. Compacted past the session there, the deletion
 	// would be dropped and the session return.
 	require.NoError(t, store.Delete("session"))
