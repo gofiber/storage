@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/cockroachdb/pebble v1.1.5
-	github.com/gofiber/utils/v2 v2.6.7
+	github.com/gofiber/utils/v2 v2.7.0
 	github.com/stretchr/testify v1.12.1
 )
 
