@@ -19,7 +19,7 @@ A Etcd storage driver using [`etcd-io/etcd`](https://github.com/etcd-io/etcd).
 ### Signatures
 ```go
 func New(config ...Config) *Storage
-func NewFromConnection(db *clientv3.Client) *Storage
+func NewFromConnection(db *clientv3.Client, config ...Config) *Storage
 func (s *Storage) Get(key string) ([]byte, error)
 func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error)
 func (s *Storage) Set(key string, val []byte, exp time.Duration) error
@@ -73,6 +73,11 @@ type Config struct {
     Password    string
 	// TLS holds the client secure credentials, if any.
 	TLS *tls.Config
+    // Prefix is put in front of every key, and Reset deletes the keys that start with it.
+    // End it with a separator, or Reset also deletes the keys of a longer prefix.
+    //
+    // Optional. Default is "fiber_storage/"
+    Prefix string
 }
 ```
 
@@ -84,17 +89,23 @@ var ConfigDefault = Config{
     Username:    "",
     Password:    "",
     TLS:         nil,
+    Prefix:      "fiber_storage/",
 }
 ```
+
+### Keys on a Shared Cluster
+The storage keeps its entries under `Prefix`: it reads, writes and resets only keys that start with it. Applications that share a cluster need a prefix each, or they read each other's entries and a `Reset` of one deletes those of all.
+
+`Set` and `Delete` revoke the lease of the entry they replace, while `Reset` leaves leases to expire. A lease that other code attached to several keys, such as a `concurrency.Session` lease, takes all of its keys with it, so do not store keys of your own under the prefix. With authentication enabled, `Set` and `Delete` also need read permission on the prefix, since they fetch the entry they replace.
+
+> **Upgrading:** versions up to v2.3.7 stored keys at the root of the keyspace, without a prefix. This version does not find those entries, so sessions start over. Entries with an expiration leave etcd on their own; delete those stored without one with `etcdctl`. With authentication enabled, give the role access to the prefix before you upgrade. Upgrade all instances of an application together: old and new ones do not see each other's entries, and a `Reset` on an old one still deletes every key in the cluster.
 
 ### Using an Existing Etcd Connection
 If your application already holds a `*clientv3.Client`, you can build the storage on it instead of dialing a second time.
 
 The client stays yours to close: `Close` on a storage built this way leaves it open, so the rest of your application keeps working. The storage itself is closed: any operation on it afterwards returns `ErrClosed`.
 
-> **Warning:** the storage does not namespace its keys. `Reset` deletes **every key** reachable through the client — on a cluster shared with service discovery or configuration, that is all of it.
->
-> `Set` and `Delete` revoke the lease of the entry they replace, while `Reset` leaves leases to expire. A lease that other code attached to several keys, such as a `concurrency.Session` lease, takes all of its keys with it, so keep such keys out of the storage's reach. With authentication enabled, `Set` and `Delete` also need read permission on the key, since they fetch the entry they replace.
+Of the config, only `Prefix` is read. Your own keys are safe from the storage as long as none of them starts with it.
 
 ```go
 import (
@@ -111,7 +122,9 @@ func main() {
     }
     defer client.Close()
 
-    store := etcd.NewFromConnection(client)
+    store := etcd.NewFromConnection(client, etcd.Config{
+        Prefix: "my_app/sessions/",
+    })
     defer store.Close()
 }
 ```

@@ -3,6 +3,7 @@ package bbolt
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,13 +20,18 @@ var ErrReadOnly = errors.New("bbolt: storage is read-only")
 // ErrClosed is returned by every operation attempted after Close.
 var ErrClosed = errors.New("bbolt: storage is closed")
 
-// Storage interface that is implemented by storage providers. bbolt has no expiration, so Set ignores exp.
+// collectScanLimit bounds the entries one collector transaction covers, so writers never wait for a whole bucket.
+const collectScanLimit = 1000
+
+// Storage interface that is implemented by storage providers
 type Storage struct {
-	conn     *bbolt.DB
-	bucket   string
-	readOnly bool
-	ownsConn bool
-	closed   atomic.Bool
+	conn      *bbolt.DB
+	bucket    string
+	readOnly  bool
+	ownsConn  bool
+	closed    atomic.Bool
+	done      chan struct{}
+	collector sync.WaitGroup
 }
 
 // New creates a new storage
@@ -51,8 +57,10 @@ func New(config ...Config) *Storage {
 
 // NewFromConnection creates a storage on an already open database, which stays the caller's to close.
 // bbolt takes an exclusive lock on its file, so sharing the open handle is the way to back a storage
-// with a database the application already uses. Only the Bucket, Reset and ReadOnly options are read,
-// and a read-only handle makes the storage read-only whatever Config.ReadOnly says.
+// with a database the application already uses. Only the Bucket, Reset, ReadOnly and GCInterval options are
+// read, and a read-only handle makes the storage read-only whatever Config.ReadOnly says.
+// Do not call the storage, Close included, inside a transaction of your own: the background deletion may be waiting
+// for it, and the call then blocks forever.
 func NewFromConnection(conn *bbolt.DB, config ...Config) *Storage {
 	if conn == nil {
 		panic("bbolt: nil database")
@@ -101,12 +109,110 @@ func newStorage(conn *bbolt.DB, ownsConn bool, cfg Config) *Storage {
 		}
 	}
 
-	return &Storage{
+	store := &Storage{
 		conn:     conn,
 		bucket:   cfg.Bucket,
 		readOnly: cfg.ReadOnly,
 		ownsConn: ownsConn,
+		done:     make(chan struct{}),
 	}
+
+	if !store.readOnly {
+		store.collector.Go(func() { store.gc(cfg.GCInterval) })
+	}
+
+	return store
+}
+
+// gc deletes expired entries in the background until Close.
+func (s *Storage) gc(interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-ticker.C:
+			s.collect()
+		}
+	}
+}
+
+// collect sweeps the bucket once. A pass that fails ends the sweep, the next tick starts over.
+func (s *Storage) collect() {
+	var from []byte
+	for {
+		expired, next, err := s.expiredKeys(from)
+		if err != nil {
+			return
+		}
+		// A write transaction syncs the file even when it changes nothing, so only start one with work to do.
+		if len(expired) > 0 && s.deleteExpired(expired) != nil {
+			return
+		}
+		if next == nil {
+			return
+		}
+		from = next
+
+		select {
+		case <-s.done:
+			return
+		default:
+		}
+	}
+}
+
+// expiredKeys scans up to collectScanLimit entries starting at from; next is nil once the end was reached.
+func (s *Storage) expiredKeys(from []byte) (keys [][]byte, next []byte, err error) {
+	err = s.conn.View(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(utils.UnsafeBytes(s.bucket))
+		if b == nil {
+			return ErrBucketNotFound
+		}
+
+		now := time.Now()
+		scanned := 0
+		c := b.Cursor()
+		for k, v := c.Seek(from); k != nil; k, v = c.Next() {
+			if scanned == collectScanLimit {
+				next = cloneBytes(k)
+				return nil
+			}
+			scanned++
+
+			if _, expired := decodeEntry(v, now); expired {
+				keys = append(keys, cloneBytes(k))
+			}
+		}
+
+		return nil
+	})
+
+	return keys, next, err
+}
+
+// deleteExpired reads each entry again, since a Set may have replaced it after the scan.
+func (s *Storage) deleteExpired(keys [][]byte) error {
+	return s.conn.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(utils.UnsafeBytes(s.bucket))
+		if b == nil {
+			return ErrBucketNotFound
+		}
+
+		now := time.Now()
+		for _, key := range keys {
+			if _, expired := decodeEntry(b.Get(key), now); !expired {
+				continue
+			}
+			if err := b.Delete(key); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
 }
 
 // Get value by key
@@ -131,7 +237,12 @@ func (s *Storage) Get(key string) ([]byte, error) {
 		if v == nil {
 			return nil
 		}
-		value = cloneBytes(v)
+		// The collector deletes it: a Get must not wait for the write lock.
+		data, expired := decodeEntry(v, time.Now())
+		if expired {
+			return nil
+		}
+		value = cloneBytes(data)
 
 		return nil
 	})
@@ -150,7 +261,7 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 	return s.Get(key)
 }
 
-// Set key with value
+// Set key with value. The entry expires after exp, or never if exp is not positive.
 func (s *Storage) Set(key string, value []byte, exp time.Duration) error {
 	if s.isClosed() {
 		return ErrClosed
@@ -163,12 +274,14 @@ func (s *Storage) Set(key string, value []byte, exp time.Duration) error {
 		return ErrReadOnly
 	}
 
+	entry := encodeEntry(value, exp)
+
 	return s.conn.Update(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(utils.UnsafeBytes(s.bucket))
 		if b == nil {
 			return ErrBucketNotFound
 		}
-		return b.Put(utils.UnsafeBytes(key), value)
+		return b.Put(utils.UnsafeBytes(key), entry)
 	})
 }
 
@@ -253,11 +366,15 @@ func (s *Storage) isClosed() bool {
 // Close the database unless it came from NewFromConnection. Safe to call more than once; a failed close is reported once.
 func (s *Storage) Close() error {
 	// Idempotent: only the first Close tears anything down.
-	if !s.closed.CompareAndSwap(false, true) {
-		return nil
+	first := s.closed.CompareAndSwap(false, true)
+	if first {
+		close(s.done)
 	}
 
-	if !s.ownsConn {
+	// Every caller waits, so the storage no longer uses a database that is closed next.
+	s.collector.Wait()
+
+	if !first || !s.ownsConn {
 		return nil
 	}
 

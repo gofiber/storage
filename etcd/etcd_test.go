@@ -337,6 +337,48 @@ func TestEtcd_NewFromConnection(t *testing.T) {
 	require.ErrorIs(t, store.Set("jane", []byte("doe"), 0), ErrClosed)
 }
 
+// The storage must leave alone what another application keeps on the same cluster.
+func TestEtcd_Prefix_IsolatesKeys(t *testing.T) {
+	store := newTestStore(t)
+	defer store.Close()
+
+	ctx := context.Background()
+	foreign := store.Conn()
+	lease, err := foreign.Grant(ctx, 300)
+	require.NoError(t, err)
+	for _, key := range []string{"/services/node-1", "/services/leader"} {
+		_, err = foreign.Put(ctx, key, "10.0.0.1", clientv3.WithLease(lease.ID))
+		require.NoError(t, err)
+	}
+	countForeign := func() int64 {
+		resp, err := foreign.Get(ctx, "/services/", clientv3.WithPrefix(), clientv3.WithCountOnly())
+		require.NoError(t, err)
+		return resp.Count
+	}
+
+	val, err := store.Get("/services/node-1")
+	require.NoError(t, err)
+	require.Nil(t, val)
+
+	require.NoError(t, store.Set("/services/node-1", []byte("doe"), 0))
+	require.NoError(t, store.Delete("/services/node-1"))
+	require.Equal(t, int64(2), countForeign(), "the lease of another application was revoked")
+
+	other := NewFromConnection(store.Conn(), Config{Prefix: "other/"})
+	require.NoError(t, other.Set("john", []byte("other"), 0))
+	require.NoError(t, store.Set("john", []byte("doe"), 0))
+
+	require.NoError(t, store.Reset())
+	require.Equal(t, int64(2), countForeign(), "Reset deleted the keys of another application")
+
+	val, err = store.Get("john")
+	require.NoError(t, err)
+	require.Nil(t, val)
+	val, err = other.Get("john")
+	require.NoError(t, err)
+	require.Equal(t, []byte("other"), val)
+}
+
 // newFlakyPutStore returns a storage on a client of owner's server whose next Put, while fail is set, ends in an
 // error: after the server applied it if applied is set, as when its response is lost, and before otherwise.
 func newFlakyPutStore(t *testing.T, owner *Storage, fail, applied *atomic.Bool) *Storage {
@@ -420,6 +462,19 @@ func newOfflineStore(t testing.TB) *Storage {
 	return store
 }
 
+func Test_Etcd_ConfigDefault_Replaced_Keeps_A_Prefix(t *testing.T) {
+	original := ConfigDefault
+	t.Cleanup(func() { ConfigDefault = original })
+	ConfigDefault = Config{Endpoints: original.Endpoints}
+
+	require.Equal(t, defaultPrefix, configDefault().Prefix)
+	require.Equal(t, defaultPrefix, configDefault(Config{}).Prefix)
+
+	ConfigDefault.Prefix = "app/"
+	require.Equal(t, "app/", configDefault().Prefix)
+	require.Equal(t, "app/", configDefault(Config{}).Prefix)
+}
+
 func Test_Etcd_ConfigDefault(t *testing.T) {
 	t.Run("no config", func(t *testing.T) {
 		require.Equal(t, ConfigDefault, configDefault())
@@ -431,6 +486,7 @@ func Test_Etcd_ConfigDefault(t *testing.T) {
 		require.Equal(t, ConfigDefault.DialTimeout, cfg.DialTimeout)
 		require.Equal(t, ConfigDefault.Username, cfg.Username)
 		require.Equal(t, ConfigDefault.Password, cfg.Password)
+		require.Equal(t, ConfigDefault.Prefix, cfg.Prefix)
 	})
 
 	t.Run("provided values are kept", func(t *testing.T) {
@@ -439,6 +495,7 @@ func Test_Etcd_ConfigDefault(t *testing.T) {
 			DialTimeout: time.Minute,
 			Username:    "user",
 			Password:    "pass",
+			Prefix:      "app/",
 		}
 		require.Equal(t, want, configDefault(want))
 	})
@@ -544,7 +601,7 @@ func TestEtcd_SetWithTTL(t *testing.T) {
 		ctx := context.Background()
 
 		leaseOf := func(key string) clientv3.LeaseID {
-			resp, err := store.Conn().Get(ctx, key)
+			resp, err := store.Conn().Get(ctx, ConfigDefault.Prefix+key)
 			require.NoError(t, err)
 			require.Len(t, resp.Kvs, 1)
 			id := clientv3.LeaseID(resp.Kvs[0].Lease)
@@ -586,7 +643,7 @@ func TestEtcd_SetWithTTL(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []byte("v1"), val)
 
-		resp, err := store.Conn().Get(context.Background(), "resent")
+		resp, err := store.Conn().Get(context.Background(), ConfigDefault.Prefix+"resent")
 		require.NoError(t, err)
 		require.Len(t, resp.Kvs, 1)
 		require.NotEqual(t, clientv3.NoLease, clientv3.LeaseID(resp.Kvs[0].Lease))

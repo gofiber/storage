@@ -16,6 +16,7 @@ var ErrClosed = errors.New("etcd: storage is closed")
 type Storage struct {
 	db     *clientv3.Client
 	ownsDB bool
+	prefix string
 
 	// defaultKV is the KV that came with a client New opened, nil for a client of the caller's.
 	defaultKV clientv3.KV
@@ -40,6 +41,7 @@ func New(config ...Config) *Storage {
 	store := &Storage{
 		db:        cli,
 		ownsDB:    true,
+		prefix:    cfg.Prefix,
 		defaultKV: cli.KV,
 	}
 
@@ -47,13 +49,15 @@ func New(config ...Config) *Storage {
 }
 
 // NewFromConnection builds a Storage on an existing client, which stays the caller's to close.
-func NewFromConnection(db *clientv3.Client) *Storage {
+// Only the Prefix option is read.
+func NewFromConnection(db *clientv3.Client, config ...Config) *Storage {
 	if db == nil {
 		panic("etcd: nil client")
 	}
 
 	return &Storage{
-		db: db,
+		db:     db,
+		prefix: configDefault(config...).Prefix,
 	}
 }
 
@@ -64,7 +68,7 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 	if len(key) <= 0 {
 		return nil, nil
 	}
-	item, err := s.db.Get(ctx, key)
+	item, err := s.db.Get(ctx, s.prefix+key)
 	if err != nil {
 		return nil, err
 	}
@@ -88,6 +92,8 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 	if len(key) <= 0 || len(val) <= 0 {
 		return nil
 	}
+
+	key = s.prefix + key
 
 	// Not copied for the default KV, which copies the value into the request before it sends anything.
 	// One of the caller's, on their own client or set through Conn, can keep it.
@@ -150,7 +156,7 @@ func (s *Storage) revokeUnlessHeld(ctx context.Context, key string, id clientv3.
 }
 
 // revoke drops a lease left without a key, best effort. Leases granted here hold one key; a lease another
-// writer attached to more keys deletes those keys too.
+// writer attached to a key under the prefix takes its other keys with it.
 func (s *Storage) revoke(ctx context.Context, id clientv3.LeaseID) {
 	if id == clientv3.NoLease {
 		return
@@ -181,7 +187,7 @@ func (s *Storage) DeleteWithContext(ctx context.Context, key string) error {
 		return nil
 	}
 
-	resp, err := s.db.Delete(ctx, key, clientv3.WithPrevKV())
+	resp, err := s.db.Delete(ctx, s.prefix+key, clientv3.WithPrevKV())
 	if err != nil {
 		return err
 	}
@@ -201,7 +207,7 @@ func (s *Storage) ResetWithContext(ctx context.Context) error {
 	if s.isClosed() {
 		return ErrClosed
 	}
-	_, err := s.db.Delete(ctx, "", clientv3.WithPrefix())
+	_, err := s.db.Delete(ctx, s.prefix, clientv3.WithPrefix())
 	if err != nil {
 		return err
 	}
