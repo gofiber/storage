@@ -600,6 +600,7 @@ func Test_Badger_Garbage_Collector_Keeps_Deletions_When_The_Last_Level_Empties(t
 	collect := func() {
 		store.vlogWritten.Store(store.vlogFileSize) // as after a value-log file's worth of large values
 		store.collect()
+		require.Zero(t, store.vlogWritten.Load(), "the flush or the flatten failed")
 	}
 
 	// Beyond BaseLevelSize on the last level, so the next flush compacts into the level above it.
@@ -652,6 +653,7 @@ func Test_Badger_Garbage_Collector_Keeps_Deletions_When_The_Last_Level_Shrinks(t
 	collect := func() {
 		store.vlogWritten.Store(store.vlogFileSize) // as after a value-log file's worth of large values
 		store.collect()
+		require.Zero(t, store.vlogWritten.Load(), "the flush or the flatten failed")
 	}
 
 	// More than baseLevelSize on the last level, all of it about to expire.
