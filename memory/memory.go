@@ -36,13 +36,12 @@ type Storage struct {
 	shards     []shard
 	seed       maphash.Seed
 	gcInterval time.Duration
+	maxEntries int
 	done       chan struct{}
 	stopped    chan struct{}
 	closeOnce  sync.Once
 
 	closed atomic.Bool
-
-	maxEntries int
 }
 
 // shardsPerCPU is how many shards New makes for each CPU, up to maxShards in all.
@@ -56,7 +55,7 @@ type shard struct {
 	mux sync.RWMutex
 	db  map[string]entry
 
-	// order holds the keys of db, the one set longest ago first, and places their elements in it. Unused without a limit.
+	// order lists the keys by when they were set, oldest first, and places finds a key in it. Only used with MaxEntries.
 	order  list.List
 	places map[string]*list.Element
 
@@ -124,23 +123,22 @@ func New(config ...Config) *Storage {
 	// Set default config
 	cfg := configDefault(config...)
 
-	shards := shardCount(runtime.GOMAXPROCS(0))
-	if cfg.MaxEntries > 0 {
-		// The entry set longest ago is the first of a single shard.
-		shards = 1
-	}
-
 	// Create storage
 	store := &Storage{
-		shards:     make([]shard, shards),
+		shards:     make([]shard, shardCount(runtime.GOMAXPROCS(0))),
 		seed:       maphash.MakeSeed(),
 		gcInterval: cfg.GCInterval,
+		maxEntries: cfg.MaxEntries,
 		done:       make(chan struct{}),
 		stopped:    make(chan struct{}),
-		maxEntries: cfg.MaxEntries,
+	}
+	if cfg.MaxEntries > 0 {
+		// A single shard, so the oldest entry of the shard is the oldest of the store.
+		store.shards = make([]shard, 1)
+		store.shards[0].places = make(map[string]*list.Element)
 	}
 	for i := range store.shards {
-		store.shards[i].reset()
+		store.shards[i].db = make(map[string]entry)
 	}
 
 	// Start garbage collector
@@ -211,39 +209,31 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 		return ErrClosed
 	}
 
-	s.store(sh, keyCopy, e)
+	s.makeRoom(sh, keyCopy)
+	sh.db[keyCopy] = e
 	return nil
 }
 
-// store puts e under key in sh, whose lock the caller holds, and drops the entry set longest ago if that is one too many.
-func (s *Storage) store(sh *shard, key string, e entry) {
-	sh.db[key] = e
+// makeRoom makes key the newest, dropping the oldest entry if key is new and the store is full. Callers hold the lock.
+func (s *Storage) makeRoom(sh *shard, key string) {
 	if s.maxEntries <= 0 {
 		return
 	}
-	if el, ok := sh.places[key]; ok {
-		sh.order.Remove(el)
+	if _, ok := sh.db[key]; !ok && len(sh.db) >= s.maxEntries {
+		oldest := sh.order.Front().Value.(string)
+		delete(sh.db, oldest)
+		sh.forget(oldest)
 	}
+	sh.forget(key)
 	sh.places[key] = sh.order.PushBack(key)
-	if len(sh.db) > s.maxEntries {
-		sh.remove(sh.order.Front().Value.(string))
-	}
 }
 
-// remove deletes key. The caller holds the lock.
-func (sh *shard) remove(key string) {
-	delete(sh.db, key)
+// forget takes key out of the order. Callers hold the lock.
+func (sh *shard) forget(key string) {
 	if el, ok := sh.places[key]; ok {
 		sh.order.Remove(el)
 		delete(sh.places, key)
 	}
-}
-
-// reset empties the shard.
-func (sh *shard) reset() {
-	sh.db = make(map[string]entry)
-	sh.places = make(map[string]*list.Element)
-	sh.order.Init()
 }
 
 // IncrementWithContext atomically adds delta to the counter under key and returns
@@ -296,6 +286,7 @@ func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta in
 		count += delta
 		// A string key is stored anew on assignment, so it is copied as Set copies it.
 		keyCopy, data := own(key, strconv.AppendInt(digits[:0], count, 10))
+		s.makeRoom(sh, keyCopy)
 		sh.db[keyCopy] = entry{data, e.expiry}
 		return count, left, nil
 	}
@@ -308,7 +299,8 @@ func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta in
 		expiry = math.MaxInt64
 	}
 	keyCopy, data := own(key, strconv.AppendInt(digits[:0], delta, 10))
-	s.store(sh, keyCopy, entry{data, expiry})
+	s.makeRoom(sh, keyCopy)
+	sh.db[keyCopy] = entry{data, expiry}
 	// The lifetime of the stored deadline, which a clamp above may have shortened.
 	return delta, time.Duration(expiry - now), nil
 }
@@ -334,7 +326,8 @@ func (s *Storage) Delete(key string) error {
 		return ErrClosed
 	}
 
-	sh.remove(key)
+	delete(sh.db, key)
+	sh.forget(key)
 	return nil
 }
 
@@ -359,7 +352,9 @@ func (s *Storage) Reset() error {
 	}
 
 	for i := range s.shards {
-		s.shards[i].reset()
+		s.shards[i].db = make(map[string]entry)
+		s.shards[i].order.Init()
+		clear(s.shards[i].places)
 	}
 	return nil
 }
@@ -424,7 +419,8 @@ func (sh *shard) collect(now int64, expired []string) []string {
 	sh.mux.Lock()
 	for _, id := range expired {
 		if sh.db[id].expiredAt(now) {
-			sh.remove(id)
+			delete(sh.db, id)
+			sh.forget(id)
 		}
 	}
 	sh.mux.Unlock()

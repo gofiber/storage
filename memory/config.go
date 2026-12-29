@@ -9,10 +9,9 @@ type Config struct {
 	// Default is 10 * time.Second
 	GCInterval time.Duration
 
-	// MaxEntries is the most entries the storage keeps. Once it holds that many,
-	// storing another key drops the entry set longest ago.
+	// Maximum number of entries. When the storage is full, a new key drops the entry that was set longest ago
 	//
-	// Default is 0, which means no limit
+	// Default is 0 (no limit)
 	MaxEntries int
 }
 

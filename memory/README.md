@@ -41,7 +41,7 @@ func (s *Storage) Keys() ([][]byte, error)
 
 **Note:** memory storage has no native context support, so the context methods run the operation to completion. They do honour a context that is already cancelled or past its deadline, returning the context error without touching the storage.
 
-**Note:** without `MaxEntries` the storage has no size limit, so a client that keeps sending new keys can use up the memory. With it, a full storage drops the entry set longest ago, which can be a live rate limit counter. A limited storage uses a single lock.
+**Note:** With `MaxEntries` set, a full storage drops the entry that was set longest ago, even if it is still in use. A rate limit can then start over, a user can be logged out, and a request retried with the same idempotency key can run twice.
 
 ### Installation
 Memory is tested on the 2 last [Go versions](https://golang.org/dl/) with support for modules. So make sure to initialize one first if you didn't do that yet:
@@ -78,10 +78,9 @@ type Config struct {
 	// Default is 10 * time.Second
 	GCInterval time.Duration
 
-	// MaxEntries is the most entries the storage keeps. Once it holds that many,
-	// storing another key drops the entry set longest ago.
+	// Maximum number of entries. When the storage is full, a new key drops the entry that was set longest ago
 	//
-	// Default is 0, which means no limit
+	// Default is 0 (no limit)
 	MaxEntries int
 }
 ```

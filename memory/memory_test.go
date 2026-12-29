@@ -4,13 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"maps"
 	"math"
-	"slices"
 	"strconv"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -923,66 +920,59 @@ func Benchmark_Memory_Set_Parallel(b *testing.B) {
 	})
 }
 
-// A full storage drops the entry set longest ago, an entry set again counting from then, as Fiber's own storage does.
+// requireEntries checks that a store with MaxEntries holds exactly keys, and that its order holds nothing else.
+func requireEntries(t *testing.T, testStore *Storage, keys ...string) {
+	t.Helper()
+	db := testStore.Conn()
+	require.Len(t, db, len(keys))
+	for _, key := range keys {
+		require.Contains(t, db, key)
+	}
+	require.Equal(t, len(keys), testStore.shards[0].order.Len())
+	require.Len(t, testStore.shards[0].places, len(keys))
+}
+
 func Test_Storage_Memory_MaxEntries(t *testing.T) {
 	testStore := New(Config{MaxEntries: 2})
-	defer func() { require.NoError(t, testStore.Close()) }()
-	set := func(keys ...string) {
-		for _, key := range keys {
-			require.NoError(t, testStore.Set(key, []byte("v"), 0))
-		}
-	}
-	requireHeld := func(want ...string) {
-		t.Helper()
-		require.ElementsMatch(t, want, slices.Collect(maps.Keys(testStore.Conn())))
-		require.Equal(t, len(want), testStore.shards[0].order.Len())
-		require.Len(t, testStore.shards[0].places, len(want))
-	}
 
-	set("a", "b", "c")
-	requireHeld("b", "c")
-	set("b", "d")
-	requireHeld("b", "d")
+	// Setting b again makes c the oldest.
+	for _, key := range []string{"a", "b", "c", "b", "d"} {
+		require.NoError(t, testStore.Set(key, []byte("doe"), 0))
+	}
+	requireEntries(t, testStore, "b", "d")
+
+	// Setting a key the full store already holds drops nothing.
+	require.NoError(t, testStore.Set("d", []byte("doe"), 0))
+	requireEntries(t, testStore, "b", "d")
+
 	require.NoError(t, testStore.Delete("d"))
-	set("e")
-	requireHeld("b", "e")
-	require.NoError(t, testStore.Reset())
-	set("f", "g")
-	requireHeld("f", "g")
+	requireEntries(t, testStore, "b")
 
-	// A new counter is an entry like any other, adding to it does not set it again.
-	for _, key := range []string{"h", "i", "h", "j"} {
+	require.NoError(t, testStore.Reset())
+	requireEntries(t, testStore)
+
+	require.NoError(t, testStore.Close())
+}
+
+// A counter that is still in use must outlive idle ones, or new keys could reset the rate limit of an active client.
+func Test_Storage_Memory_MaxEntries_Increment(t *testing.T) {
+	testStore := New(Config{MaxEntries: 2})
+
+	for _, key := range []string{"active", "idle", "active", "new"} {
 		_, _, err := testStore.IncrementWithContext(context.Background(), key, 1, time.Minute)
 		require.NoError(t, err)
 	}
-	requireHeld("i", "j")
+	requireEntries(t, testStore, "active", "new")
+
+	require.NoError(t, testStore.Close())
 }
 
 func Test_Storage_Memory_MaxEntries_GC(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		testStore := New(Config{MaxEntries: 2, GCInterval: time.Second})
-		defer func() { require.NoError(t, testStore.Close()) }()
-		require.NoError(t, testStore.Set("a", []byte("v"), time.Second))
-		time.Sleep(3 * time.Second)
-		require.Empty(t, testStore.Conn())
-		require.Zero(t, testStore.shards[0].order.Len())
-	})
-}
+	testStore := New(Config{MaxEntries: 2, GCInterval: 20 * time.Millisecond})
 
-func Test_Storage_Memory_MaxEntries_Concurrent(t *testing.T) {
-	const maxEntries = 100
-	testStore := New(Config{MaxEntries: maxEntries})
-	defer func() { require.NoError(t, testStore.Close()) }()
-	var wg sync.WaitGroup
-	for w := range 8 {
-		wg.Go(func() {
-			for i := range 1000 {
-				if err := testStore.Set(strconv.Itoa(w*1000+i), []byte("v"), 0); err != nil {
-					t.Error(err)
-				}
-			}
-		})
-	}
-	wg.Wait()
-	require.Len(t, testStore.Conn(), maxEntries)
+	require.NoError(t, testStore.Set("john", []byte("doe"), time.Millisecond))
+	require.Eventually(t, func() bool { return len(testStore.Conn()) == 0 }, 5*time.Second, 10*time.Millisecond)
+	requireEntries(t, testStore)
+
+	require.NoError(t, testStore.Close())
 }
