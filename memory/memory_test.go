@@ -968,9 +968,11 @@ func Test_Storage_Memory_MaxEntries_Increment(t *testing.T) {
 }
 
 func Test_Storage_Memory_MaxEntries_GC(t *testing.T) {
-	testStore := New(Config{MaxEntries: 2, GCInterval: 20 * time.Millisecond})
+	testStore := New(Config{MaxEntries: 3000, GCInterval: 20 * time.Millisecond})
 
-	require.NoError(t, testStore.Set("john", []byte("doe"), time.Millisecond))
+	for i := range 3000 {
+		require.NoError(t, testStore.Set(strconv.Itoa(i), []byte("doe"), time.Millisecond))
+	}
 	require.Eventually(t, func() bool { return len(testStore.Conn()) == 0 }, 5*time.Second, 10*time.Millisecond)
 	requireEntries(t, testStore)
 

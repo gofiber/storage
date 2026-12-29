@@ -417,7 +417,12 @@ func (sh *shard) collect(now int64, expired []string) []string {
 	}
 
 	sh.mux.Lock()
-	for _, id := range expired {
+	for i, id := range expired {
+		// Lets waiting operations in now and then, as a store with MaxEntries has only this lock.
+		if i%1024 == 1023 {
+			sh.mux.Unlock()
+			sh.mux.Lock()
+		}
 		if sh.db[id].expiredAt(now) {
 			delete(sh.db, id)
 			sh.forget(id)
