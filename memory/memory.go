@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"hash/maphash"
@@ -18,9 +19,6 @@ import (
 
 // ErrClosed is returned after Close: a Set landing afterwards would never be reclaimed.
 var ErrClosed = errors.New("memory: storage is closed")
-
-// ErrFull is returned for a new key when the storage already holds Config.MaxEntries entries that have not expired.
-var ErrFull = errors.New("memory: storage is full")
 
 var (
 	// errIncrementExpiration is returned by IncrementWithContext for an expiration that is not positive.
@@ -44,10 +42,7 @@ type Storage struct {
 
 	closed atomic.Bool
 
-	// maxEntries is Config.MaxEntries. Without a limit, entries and the deadlines of the shards are unused.
-	maxEntries int64
-	// entries counts the entries of all the shards, expired ones included.
-	entries atomic.Int64
+	maxEntries int
 }
 
 // shardsPerCPU is how many shards New makes for each CPU, up to maxShards in all.
@@ -61,14 +56,13 @@ type shard struct {
 	mux sync.RWMutex
 	db  map[string]entry
 
-	// deadlines orders the expirations of db, soonest first, so a full storage finds expired entries without a scan.
-	deadlines deadlines
-	// next is the soonest of deadlines, math.MaxInt64 if there is none, for reading without the lock.
-	next atomic.Int64
+	// order holds the keys of db, the one set longest ago first, and places their elements in it. Unused without a limit.
+	order  list.List
+	places map[string]*list.Element
 
 	// Keeps the locks of two shards off one cache line, which their holders would otherwise contend for.
 	_ [128 - (unsafe.Sizeof(sync.RWMutex{})+unsafe.Sizeof(map[string]entry(nil))+
-		unsafe.Sizeof(deadlines(nil))+unsafe.Sizeof(atomic.Int64{}))%128]byte
+		unsafe.Sizeof(list.List{})+unsafe.Sizeof(map[string]*list.Element(nil)))%128]byte
 }
 
 // shardCount returns the number of shards for cpus CPUs.
@@ -130,14 +124,20 @@ func New(config ...Config) *Storage {
 	// Set default config
 	cfg := configDefault(config...)
 
+	shards := shardCount(runtime.GOMAXPROCS(0))
+	if cfg.MaxEntries > 0 {
+		// The entry set longest ago is the first of a single shard.
+		shards = 1
+	}
+
 	// Create storage
 	store := &Storage{
-		shards:     make([]shard, shardCount(runtime.GOMAXPROCS(0))),
+		shards:     make([]shard, shards),
 		seed:       maphash.MakeSeed(),
 		gcInterval: cfg.GCInterval,
 		done:       make(chan struct{}),
 		stopped:    make(chan struct{}),
-		maxEntries: int64(cfg.MaxEntries),
+		maxEntries: cfg.MaxEntries,
 	}
 	for i := range store.shards {
 		store.shards[i].reset()
@@ -203,15 +203,6 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 
 	e := entry{valCopy, expire}
 	sh := s.shard(key)
-	for {
-		if err := s.set(sh, keyCopy, e); err != ErrFull || !s.reclaim() {
-			return err
-		}
-	}
-}
-
-// set is the part of Set that holds the lock of sh.
-func (s *Storage) set(sh *shard, key string, e entry) error {
 	sh.mux.Lock()
 	defer sh.mux.Unlock()
 
@@ -220,7 +211,39 @@ func (s *Storage) set(sh *shard, key string, e entry) error {
 		return ErrClosed
 	}
 
-	return s.store(sh, key, e)
+	s.store(sh, keyCopy, e)
+	return nil
+}
+
+// store puts e under key in sh, whose lock the caller holds, and drops the entry set longest ago if that is one too many.
+func (s *Storage) store(sh *shard, key string, e entry) {
+	sh.db[key] = e
+	if s.maxEntries <= 0 {
+		return
+	}
+	if el, ok := sh.places[key]; ok {
+		sh.order.Remove(el)
+	}
+	sh.places[key] = sh.order.PushBack(key)
+	if len(sh.db) > s.maxEntries {
+		sh.remove(sh.order.Front().Value.(string))
+	}
+}
+
+// remove deletes key. The caller holds the lock.
+func (sh *shard) remove(key string) {
+	delete(sh.db, key)
+	if el, ok := sh.places[key]; ok {
+		sh.order.Remove(el)
+		delete(sh.places, key)
+	}
+}
+
+// reset empties the shard.
+func (sh *shard) reset() {
+	sh.db = make(map[string]entry)
+	sh.places = make(map[string]*list.Element)
+	sh.order.Init()
 }
 
 // IncrementWithContext atomically adds delta to the counter under key and returns
@@ -244,16 +267,6 @@ func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta in
 	}
 
 	sh := s.shard(key)
-	for {
-		count, left, err := s.increment(sh, key, delta, exp)
-		if err != ErrFull || !s.reclaim() {
-			return count, left, err
-		}
-	}
-}
-
-// increment is the part of IncrementWithContext that holds the lock of sh.
-func (s *Storage) increment(sh *shard, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
 	sh.mux.Lock()
 	defer sh.mux.Unlock()
 	if s.closed.Load() {
@@ -295,9 +308,7 @@ func (s *Storage) increment(sh *shard, key string, delta int64, exp time.Duratio
 		expiry = math.MaxInt64
 	}
 	keyCopy, data := own(key, strconv.AppendInt(digits[:0], delta, 10))
-	if err := s.store(sh, keyCopy, entry{data, expiry}); err != nil {
-		return 0, 0, err
-	}
+	s.store(sh, keyCopy, entry{data, expiry})
 	// The lifetime of the stored deadline, which a clamp above may have shortened.
 	return delta, time.Duration(expiry - now), nil
 }
@@ -323,15 +334,7 @@ func (s *Storage) Delete(key string) error {
 		return ErrClosed
 	}
 
-	if s.maxEntries == 0 {
-		delete(sh.db, key)
-		return nil
-	}
-	if _, ok := sh.db[key]; ok {
-		delete(sh.db, key)
-		s.entries.Add(-1)
-		sh.dropStale()
-	}
+	sh.remove(key)
 	return nil
 }
 
@@ -358,7 +361,6 @@ func (s *Storage) Reset() error {
 	for i := range s.shards {
 		s.shards[i].reset()
 	}
-	s.entries.Store(0)
 	return nil
 }
 
@@ -400,10 +402,6 @@ func (s *Storage) gc() {
 		case <-ticker.C:
 			now := time.Now().UnixNano()
 			for i := range s.shards {
-				if s.maxEntries > 0 {
-					s.expire(&s.shards[i], now)
-					continue
-				}
 				expired = s.shards[i].collect(now, expired)
 			}
 		}
@@ -426,7 +424,7 @@ func (sh *shard) collect(now int64, expired []string) []string {
 	sh.mux.Lock()
 	for _, id := range expired {
 		if sh.db[id].expiredAt(now) {
-			delete(sh.db, id)
+			sh.remove(id)
 		}
 	}
 	sh.mux.Unlock()

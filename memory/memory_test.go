@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -918,4 +921,68 @@ func Benchmark_Memory_Set_Parallel(b *testing.B) {
 			}
 		}
 	})
+}
+
+// A full storage drops the entry set longest ago, an entry set again counting from then, as Fiber's own storage does.
+func Test_Storage_Memory_MaxEntries(t *testing.T) {
+	testStore := New(Config{MaxEntries: 2})
+	defer func() { require.NoError(t, testStore.Close()) }()
+	set := func(keys ...string) {
+		for _, key := range keys {
+			require.NoError(t, testStore.Set(key, []byte("v"), 0))
+		}
+	}
+	requireHeld := func(want ...string) {
+		t.Helper()
+		require.ElementsMatch(t, want, slices.Collect(maps.Keys(testStore.Conn())))
+		require.Equal(t, len(want), testStore.shards[0].order.Len())
+		require.Len(t, testStore.shards[0].places, len(want))
+	}
+
+	set("a", "b", "c")
+	requireHeld("b", "c")
+	set("b", "d")
+	requireHeld("b", "d")
+	require.NoError(t, testStore.Delete("d"))
+	set("e")
+	requireHeld("b", "e")
+	require.NoError(t, testStore.Reset())
+	set("f", "g")
+	requireHeld("f", "g")
+
+	// A new counter is an entry like any other, adding to it does not set it again.
+	for _, key := range []string{"h", "i", "h", "j"} {
+		_, _, err := testStore.IncrementWithContext(context.Background(), key, 1, time.Minute)
+		require.NoError(t, err)
+	}
+	requireHeld("i", "j")
+}
+
+func Test_Storage_Memory_MaxEntries_GC(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		testStore := New(Config{MaxEntries: 2, GCInterval: time.Second})
+		defer func() { require.NoError(t, testStore.Close()) }()
+		require.NoError(t, testStore.Set("a", []byte("v"), time.Second))
+		time.Sleep(3 * time.Second)
+		require.Empty(t, testStore.Conn())
+		require.Zero(t, testStore.shards[0].order.Len())
+	})
+}
+
+func Test_Storage_Memory_MaxEntries_Concurrent(t *testing.T) {
+	const maxEntries = 100
+	testStore := New(Config{MaxEntries: maxEntries})
+	defer func() { require.NoError(t, testStore.Close()) }()
+	var wg sync.WaitGroup
+	for w := range 8 {
+		wg.Go(func() {
+			for i := range 1000 {
+				if err := testStore.Set(strconv.Itoa(w*1000+i), []byte("v"), 0); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	require.Len(t, testStore.Conn(), maxEntries)
 }

@@ -41,9 +41,7 @@ func (s *Storage) Keys() ([][]byte, error)
 
 **Note:** memory storage has no native context support, so the context methods run the operation to completion. They do honour a context that is already cancelled or past its deadline, returning the context error without touching the storage.
 
-**Note:** Without `MaxEntries` the storage has no size limit, so a client that keeps sending new keys can use up the memory. With it, a full storage deletes expired entries to make room, and otherwise `Set` and `IncrementWithContext` return `ErrFull` for a new key. Entries that have not expired are never evicted: a rate limiter keeps its counts, but new clients get an error until entries expire. The limit counts entries, not bytes.
-
-**Note:** Do not limit a storage used by the idempotency middleware. It saves the response after the handler has run, so when a new key is refused, a retry runs the handler again.
+**Note:** without `MaxEntries` the storage has no size limit, so a client that keeps sending new keys can use up the memory. With it, a full storage drops the entry set longest ago, which can be a live rate limit counter. A limited storage uses a single lock.
 
 ### Installation
 Memory is tested on the 2 last [Go versions](https://golang.org/dl/) with support for modules. So make sure to initialize one first if you didn't do that yet:
@@ -69,7 +67,6 @@ store := memory.New()
 // Initialize custom config
 store := memory.New(memory.Config{
 	GCInterval: 10 * time.Second,
-	MaxEntries: 100_000,
 })
 ```
 
@@ -81,11 +78,10 @@ type Config struct {
 	// Default is 10 * time.Second
 	GCInterval time.Duration
 
-	// MaxEntries is the most entries the storage holds. Once it is full of entries
-	// that have not expired, storing a new key returns ErrFull; the keys it holds
-	// can still be read, updated and deleted.
+	// MaxEntries is the most entries the storage keeps. Once it holds that many,
+	// storing another key drops the entry set longest ago.
 	//
-	// Optional. Default is 0, which means no limit
+	// Default is 0, which means no limit
 	MaxEntries int
 }
 ```
@@ -94,6 +90,5 @@ type Config struct {
 ```go
 var ConfigDefault = Config{
 	GCInterval: 10 * time.Second,
-	MaxEntries: 0,
 }
 ```
