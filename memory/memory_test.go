@@ -920,7 +920,7 @@ func Benchmark_Memory_Set_Parallel(b *testing.B) {
 	})
 }
 
-// requireEntries checks that a store with MaxEntries holds exactly keys, and that its order holds nothing else.
+// requireEntries checks that a store with MaxEntries holds exactly keys, and that it keeps track of nothing else.
 func requireEntries(t *testing.T, testStore *Storage, keys ...string) {
 	t.Helper()
 	db := testStore.Conn()
@@ -930,6 +930,7 @@ func requireEntries(t *testing.T, testStore *Storage, keys ...string) {
 	}
 	require.Equal(t, len(keys), testStore.shards[0].order.Len())
 	require.Len(t, testStore.shards[0].places, len(keys))
+	require.Len(t, testStore.shards[0].expiries, len(keys))
 }
 
 func Test_Storage_Memory_MaxEntries(t *testing.T) {
@@ -963,6 +964,28 @@ func Test_Storage_Memory_MaxEntries_Increment(t *testing.T) {
 		require.NoError(t, err)
 	}
 	requireEntries(t, testStore, "active", "new")
+
+	require.NoError(t, testStore.Close())
+}
+
+// An entry that expired but was not collected yet is dropped before a live one.
+func Test_Storage_Memory_MaxEntries_Expired(t *testing.T) {
+	testStore := New(Config{MaxEntries: 3, GCInterval: time.Hour})
+
+	require.NoError(t, testStore.Set("oldest", []byte("doe"), 0))
+	require.NoError(t, testStore.Set("live", []byte("doe"), time.Millisecond))
+	require.NoError(t, testStore.Set("expired", []byte("doe"), time.Hour))
+	// Setting a key again changes when it expires.
+	require.NoError(t, testStore.Set("live", []byte("doe"), time.Hour))
+	require.NoError(t, testStore.Set("expired", []byte("doe"), time.Millisecond))
+	time.Sleep(20 * time.Millisecond)
+
+	require.NoError(t, testStore.Set("new", []byte("doe"), 0))
+	requireEntries(t, testStore, "oldest", "live", "new")
+
+	// Nothing has expired now, so the oldest goes.
+	require.NoError(t, testStore.Set("newer", []byte("doe"), 0))
+	requireEntries(t, testStore, "live", "new", "newer")
 
 	require.NoError(t, testStore.Close())
 }

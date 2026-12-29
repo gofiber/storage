@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"container/heap"
 	"container/list"
 	"context"
 	"errors"
@@ -55,13 +56,47 @@ type shard struct {
 	mux sync.RWMutex
 	db  map[string]entry
 
-	// order lists the keys by when they were set, oldest first, and places finds a key in it. Only used with MaxEntries.
-	order  list.List
-	places map[string]*list.Element
+	// Only used with MaxEntries: order lists the items by when they were set, oldest first, places finds a key in it,
+	// and expiries has the item that expires first at index 0.
+	order    list.List
+	places   map[string]*list.Element
+	expiries expiryHeap
 
 	// Keeps the locks of two shards off one cache line, which their holders would otherwise contend for.
 	_ [128 - (unsafe.Sizeof(sync.RWMutex{})+unsafe.Sizeof(map[string]entry(nil))+
-		unsafe.Sizeof(list.List{})+unsafe.Sizeof(map[string]*list.Element(nil)))%128]byte
+		unsafe.Sizeof(list.List{})+unsafe.Sizeof(map[string]*list.Element(nil))+unsafe.Sizeof(expiryHeap(nil)))%128]byte
+}
+
+// item is a key in a store with MaxEntries. index is its place in the expiryHeap.
+type item struct {
+	key    string
+	expiry int64
+	index  int
+}
+
+// expiryHeap implements heap.Interface.
+type expiryHeap []*item
+
+func (h expiryHeap) Len() int           { return len(h) }
+func (h expiryHeap) Less(i, j int) bool { return h[i].expiry < h[j].expiry }
+
+func (h expiryHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index, h[j].index = i, j
+}
+
+func (h *expiryHeap) Push(x any) {
+	it := x.(*item)
+	it.index = len(*h)
+	*h = append(*h, it)
+}
+
+func (h *expiryHeap) Pop() any {
+	last := len(*h) - 1
+	it := (*h)[last]
+	(*h)[last] = nil
+	*h = (*h)[:last]
+	return it
 }
 
 // shardCount returns the number of shards for cpus CPUs.
@@ -209,29 +244,51 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 		return ErrClosed
 	}
 
-	s.makeRoom(sh, keyCopy)
 	sh.db[keyCopy] = e
+	if s.maxEntries > 0 {
+		s.limit(sh, keyCopy)
+	}
 	return nil
 }
 
-// makeRoom makes key the newest, dropping the oldest entry if key is new and the store is full. Callers hold the lock.
-func (s *Storage) makeRoom(sh *shard, key string) {
-	if s.maxEntries <= 0 {
-		return
+// limit makes key, which was just set, the newest. If that is one entry too many, it drops an expired one, or the oldest
+// if none has expired. Callers hold the lock.
+func (s *Storage) limit(sh *shard, key string) {
+	expiry := sh.db[key].expiry
+	if expiry == 0 {
+		// Never expires, so it goes last.
+		expiry = math.MaxInt64
 	}
-	if _, ok := sh.db[key]; !ok && len(sh.db) >= s.maxEntries {
-		oldest := sh.order.Front().Value.(string)
-		delete(sh.db, oldest)
-		sh.forget(oldest)
+	el := sh.places[key]
+	if el == nil && len(sh.db) > s.maxEntries {
+		// key takes over the item of the entry it replaces.
+		el = sh.order.Front()
+		if first := sh.expiries[0]; first.expiry <= time.Now().UnixNano() {
+			el = sh.places[first.key]
+		}
+		dropped := el.Value.(*item).key
+		delete(sh.db, dropped)
+		delete(sh.places, dropped)
 	}
-	sh.forget(key)
-	sh.places[key] = sh.order.PushBack(key)
+	if el == nil {
+		it := &item{expiry: expiry}
+		heap.Push(&sh.expiries, it)
+		el = sh.order.PushBack(it)
+	}
+	it := el.Value.(*item)
+	it.key = key
+	if it.expiry != expiry {
+		it.expiry = expiry
+		heap.Fix(&sh.expiries, it.index)
+	}
+	sh.order.MoveToBack(el)
+	sh.places[key] = el
 }
 
-// forget takes key out of the order. Callers hold the lock.
+// forget takes key out of order, places and expiries. Callers hold the lock.
 func (sh *shard) forget(key string) {
 	if el, ok := sh.places[key]; ok {
-		sh.order.Remove(el)
+		heap.Remove(&sh.expiries, sh.order.Remove(el).(*item).index)
 		delete(sh.places, key)
 	}
 }
@@ -286,8 +343,10 @@ func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta in
 		count += delta
 		// A string key is stored anew on assignment, so it is copied as Set copies it.
 		keyCopy, data := own(key, strconv.AppendInt(digits[:0], count, 10))
-		s.makeRoom(sh, keyCopy)
 		sh.db[keyCopy] = entry{data, e.expiry}
+		if s.maxEntries > 0 {
+			s.limit(sh, keyCopy)
+		}
 		return count, left, nil
 	}
 	if delta < 1 {
@@ -299,8 +358,10 @@ func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta in
 		expiry = math.MaxInt64
 	}
 	keyCopy, data := own(key, strconv.AppendInt(digits[:0], delta, 10))
-	s.makeRoom(sh, keyCopy)
 	sh.db[keyCopy] = entry{data, expiry}
+	if s.maxEntries > 0 {
+		s.limit(sh, keyCopy)
+	}
 	// The lifetime of the stored deadline, which a clamp above may have shortened.
 	return delta, time.Duration(expiry - now), nil
 }
@@ -327,7 +388,9 @@ func (s *Storage) Delete(key string) error {
 	}
 
 	delete(sh.db, key)
-	sh.forget(key)
+	if s.maxEntries > 0 {
+		sh.forget(key)
+	}
 	return nil
 }
 
@@ -354,6 +417,7 @@ func (s *Storage) Reset() error {
 	for i := range s.shards {
 		s.shards[i].db = make(map[string]entry)
 		s.shards[i].order.Init()
+		s.shards[i].expiries = nil
 		clear(s.shards[i].places)
 	}
 	return nil

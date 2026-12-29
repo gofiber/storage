@@ -9,8 +9,8 @@ type Config struct {
 	// Default is 10 * time.Second
 	GCInterval time.Duration
 
-	// Maximum number of entries, counting expired ones until they are collected.
-	// When the storage is full, a new key drops the entry that was set longest ago
+	// Maximum number of entries. When the storage is full, a new key drops an expired entry,
+	// or the entry that was set longest ago if none has expired
 	//
 	// Default is 0 (no limit)
 	MaxEntries int
