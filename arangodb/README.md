@@ -37,6 +37,8 @@ func (s *Storage) Conn() driver.Client
 
 **Note:** The keys `.` and `..` cannot be addressed through the driver's document API, so `Get` and `Delete` treat them as missing and `Set` returns `ErrInvalidKey`. An entry stored under one of them by an earlier version is removed only by its expiration or by `Reset`.
 
+**Note:** `Set` replaces the whole document, so attributes that something else added to it are lost. If another transaction holds the key, it waits for about a second and then returns ArangoDB's conflict error (HTTP 409, error 1200).
+
 ### Installation
 ArangoDB is tested on the 2 last (1.14/1.15) [Go versions](https://golang.org/dl/) with support for modules. So make sure to initialize one first if you didn't do that yet:
 ```bash
