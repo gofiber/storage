@@ -108,8 +108,8 @@ github.com/testcontainers/testcontainers-go v0.45.0 h1:ss9Stm9KDX6JLgGL4jr2fC5dw
 github.com/testcontainers/testcontainers-go v0.45.0/go.mod h1:VMJZ7M+qhgfEHWNbtjm596OyEOraULSTDaus/h0hmJI=
 github.com/testcontainers/testcontainers-go/modules/couchbase v0.45.0 h1:2IJdAG8B2JOB1GIUNAyC2pm+uaQlN1r3IzsNtowWeG0=
 github.com/testcontainers/testcontainers-go/modules/couchbase v0.45.0/go.mod h1:KiBhSyHNFeAdoAxkzu/wwn2rtOuR22NbEPxlOSmssQQ=
-github.com/tidwall/gjson v1.22.3 h1:M7rBl3iKcBT5e7pFHa569+YY1vRXU+kpM8kv/n9f1eY=
-github.com/tidwall/gjson v1.22.3/go.mod h1:+wDZkE4V8QFjojE2MlDrNjac7Y6B8iYqy1x1ZnRPKiM=
+github.com/tidwall/gjson v1.22.4 h1:upl0zLMcKm3Mp0UiM/hzWcYDndAz2JcMgbgMMSMK0LE=
+github.com/tidwall/gjson v1.22.4/go.mod h1:+wDZkE4V8QFjojE2MlDrNjac7Y6B8iYqy1x1ZnRPKiM=
 github.com/tidwall/match v1.2.3 h1:6dLWMN3tdDduFuDI+A8hksuu8mGlZoLPseQsBTvZYls=
 github.com/tidwall/match v1.2.3/go.mod h1:eRSPERbgtNPcGhD8UCthc6PmLEQXEWd3PRB5JTxsfmM=
 github.com/tidwall/pretty v1.4.0 h1:fUmgMQ1OUoqKok56JiOeWX4FHsjzTjksj7Dqbq6F6Vg=
