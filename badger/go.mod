@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/dgraph-io/badger/v4 v4.9.6
-	github.com/gofiber/utils/v2 v2.7.0
+	github.com/gofiber/utils/v2 v2.8.0
 	github.com/stretchr/testify v1.12.1
 )
 
