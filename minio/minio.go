@@ -138,6 +138,9 @@ func (s *Storage) GetWithContext(ctx context.Context, key string) ([]byte, error
 
 	// Core returns the size with the body of the same GET, so the caller-owned value is allocated once.
 	body, info, _, err := minio.Core{Client: s.minio}.GetObject(ctx, s.cfg.Bucket, key, s.cfg.GetObjectOptions)
+	if minio.ToErrorResponse(err).Code == minio.NoSuchKey {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
