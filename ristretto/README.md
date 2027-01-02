@@ -115,6 +115,8 @@ Storages built on the same cache share one operation lock, so each one's `Reset`
 
 > **Warning:** `Reset` clears the entire shared cache, not just this storage's entries.
 
+> **Note:** A cache that `New` creates hashes `string` and `[]byte` keys with a random secret of its own, so two such keys cannot be chosen to share an entry. Keys of other types, which only `Conn()` takes, get Ristretto's default hashes. Those, which a cache passed to `NewFromConnection` uses unless it sets `KeyToHash`, have no such secret.
+
 > **Warning:** Ristretto keeps two hashes of a key instead of the key, and reads a second (conflict) hash of zero as "matches whatever entry is in the slot". The storage renames the keys that Ristretto's default `KeyToHash` gives a conflict hash of zero; a cache configured with its own `KeyToHash` must never return a conflict hash of zero for a string key.
 
 ```go

@@ -3,6 +3,8 @@ package ristretto
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"sync"
 	"time"
@@ -32,19 +34,30 @@ func cacheKey(key string) string {
 	return zeroConflictSalt + key
 }
 
-// keyToHash is the hashing of the cache New builds: Ristretto's own, except that a string key whose conflict hash
-// is zero is hashed under the name cacheKey gives it. A storage on that cache passes keys as they are, so each
-// operation hashes its key once, and gets the same hashes as a storage that renames the key first.
-func keyToHash(key any) (uint64, uint64) {
-	slot, conflict := z.KeyToHash(key)
-	if name, ok := key.(string); ok && conflict == 0 {
-		return z.KeyToHash(zeroConflictSalt + name)
+// newKeyToHash returns the hashing of a cache New builds. Ristretto takes two keys with the same hashes for one, and its own
+// hashes let a client find such keys, so these depend on a random secret. A key gets the name cacheKey gives it first,
+// so a storage that has renamed it already finds the same entry.
+func newKeyToHash() func(key any) (uint64, uint64) {
+	var secret [32]byte
+	_, _ = rand.Read(secret[:]) // never fails
+	return func(key any) (uint64, uint64) {
+		var name string
+		switch key := key.(type) {
+		case string:
+			name = key
+		case []byte:
+			name = string(key)
+		default:
+			return z.KeyToHash(key)
+		}
+		buf := make([]byte, 0, 256)
+		sum := sha256.Sum256(append(append(buf, secret[:]...), cacheKey(name)...))
+		return binary.LittleEndian.Uint64(sum[:]), max(binary.LittleEndian.Uint64(sum[8:]), 1)
 	}
-	return slot, conflict
 }
 
 // name returns the name key is passed to the cache under: as it is to the cache New builds, which renames it in
-// keyToHash, and as cacheKey gives it to one from NewFromConnection, whose hashing is the caller's.
+// its KeyToHash, and as cacheKey gives it to one from NewFromConnection, whose hashing is the caller's.
 func (s *Storage) name(key string) string {
 	if s.ownsCache {
 		return key
@@ -129,7 +142,7 @@ func New(config ...Config) *Storage {
 		NumCounters: cfg.NumCounters,
 		MaxCost:     cfg.MaxCost,
 		BufferItems: cfg.BufferItems,
-		KeyToHash:   keyToHash,
+		KeyToHash:   newKeyToHash(),
 	})
 	if err != nil {
 		panic(err)

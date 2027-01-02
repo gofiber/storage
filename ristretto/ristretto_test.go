@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -592,14 +593,27 @@ func Test_Ristretto_ZeroConflictHash_Key(t *testing.T) {
 	requireVictim()
 }
 
-// A key whose conflict hash is zero is still an ordinary key to its owner.
-// The cache New builds renames a key whose conflict hash is zero in its own hashing, and leaves other keys alone.
+// The cache New builds hashes string and []byte keys with a secret of its own, so nobody can work out keys that share
+// an entry.
 func Test_Ristretto_KeyToHash(t *testing.T) {
-	_, conflict := keyToHash(zeroConflictKey)
-	require.NotZero(t, conflict)
+	first, second := newKeyToHash(), newKeyToHash()
+	for _, key := range []string{"", "session:victim", zeroConflictKey, strings.Repeat("long", 200)} {
+		slot, conflict := first(key)
+		require.NotZero(t, conflict)
 
-	slot, conflict := keyToHash("session:victim")
-	wantSlot, wantConflict := z.KeyToHash("session:victim")
+		sameSlot, sameConflict := first([]byte(key))
+		require.Equal(t, slot, sameSlot)
+		require.Equal(t, conflict, sameConflict)
+
+		for _, hash := range []func(any) (uint64, uint64){second, z.KeyToHash} {
+			otherSlot, otherConflict := hash(key)
+			require.NotEqual(t, slot, otherSlot)
+			require.NotEqual(t, conflict, otherConflict)
+		}
+	}
+
+	slot, conflict := first(42)
+	wantSlot, wantConflict := z.KeyToHash(42)
 	require.Equal(t, wantSlot, slot)
 	require.Equal(t, wantConflict, conflict)
 }
