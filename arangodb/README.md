@@ -37,7 +37,13 @@ func (s *Storage) Conn() driver.Client
 
 **Note:** The keys `.` and `..` cannot be addressed through the driver's document API, so `Get` and `Delete` treat them as missing and `Set` returns `ErrInvalidKey`. An entry stored under one of them by an earlier version is removed only by its expiration or by `Reset`.
 
-**Note:** `Set` replaces the whole document, so attributes that something else added to it are lost. If another transaction holds the key, it waits for about a second and then returns ArangoDB's conflict error (HTTP 409, error 1200).
+**Note:** `Set` replaces the whole document, so attributes that something else added to it are lost.
+
+**Note:** If another transaction holds the key, `Set` waits for the lock. If it doesn't get the lock, it returns ArangoDB's conflict error (HTTP 409, error 1200). On a single ArangoDB 3.12.15 server, that took 1.00 to 1.21 seconds with up to 8 calls waiting. With more calls it takes longer: up to 2.6 seconds with 128 callers writing entries that the expiry sweep was removing. That is not an upper limit.
+
+**Note:** Each `Set` or `Delete` that waits for a lock occupies one of the server's threads. If many calls wait for a key that stays locked, writes to other keys stall as well. In a test on the same server, a transaction held one key for 2 seconds. With 16 callers setting that key, writes to other keys almost stopped until it was released. With 256 callers, they almost stopped for the whole 7-second test, and the transaction took 14 seconds to commit. 256 callers of `Delete` had the same effect.
+
+**Note:** If the context ends while `Set` waits for a locked key, `Set` returns an error, but the server keeps waiting and still applies the write if it gets the lock. With a short deadline and many writers on one key, most of the calls that fail this way are still written.
 
 ### Installation
 ArangoDB is tested on the 2 last (1.14/1.15) [Go versions](https://golang.org/dl/) with support for modules. So make sure to initialize one first if you didn't do that yet:
