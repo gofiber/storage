@@ -47,7 +47,6 @@ type Storage struct {
 	collectionName string
 	// AQL query used to remove expired keys
 	aqlRemoveGC string
-	aqlUpsert   string
 }
 
 type model struct {
@@ -176,8 +175,6 @@ func newStorage(ctx context.Context, client driver.Client, conn driver.Connectio
 		// ignoreErrors skips a document another writer holds, such as a key Set again while the sweep runs: the lock
 		// timeout or conflict on that one document used to fail the whole sweep, leaving every expired entry stored.
 		aqlRemoveGC: "FOR doc IN @@collection\n  FILTER doc.exp != 0 AND doc.exp <= @exp \n REMOVE { _key: doc._key } IN @@collection OPTIONS { ignoreErrors: true }",
-		// One atomic statement: check-then-create left two concurrent writers racing into a conflict.
-		aqlUpsert: "UPSERT { _key: @key }\n INSERT { _key: @key, val: @val, exp: @exp }\n UPDATE { val: @val, exp: @exp }\n IN @@collection",
 	}
 
 	// Start garbage collector
@@ -241,11 +238,12 @@ func (s *Storage) SetWithContext(ctx context.Context, key string, val []byte, ex
 			expireAt++
 		}
 	}
-	return s.exec(ctx, s.aqlUpsert, map[string]any{
-		"key": key,
-		"val": utils.UnsafeString(val),
-		"exp": expireAt,
-	})
+
+	// One document operation, so the server waits for a key another call is writing. An AQL UPSERT reads the key
+	// first and fails with a write-write conflict if it changes before the write.
+	ctx = driver.WithSilent(driver.WithOverwriteMode(ctx, driver.OverwriteModeReplace))
+	_, err := s.collection.CreateDocument(ctx, model{Key: key, Val: utils.UnsafeString(val), Exp: expireAt})
+	return err
 }
 
 // Set key with value

@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -427,7 +428,7 @@ var errBoom = errors.New("boom")
 // stubArango configures stubClient, stubDatabase and stubCollection, which implement just the driver calls
 // that newStorage and the storage operations make; any other call panics through the nil embedded interface.
 // Initialization succeeds except for the call named in failAt, which returns errBoom, while every operation
-// (query, read, remove, truncate) fails. The database and collection are reported as missing only when
+// (query, read, create, remove, truncate) fails. The database and collection are reported as missing only when
 // failAt is their creation, so that call is reached.
 type stubArango struct {
 	failAt  string
@@ -490,6 +491,10 @@ func (stubCollection) Name() string { return "fiber_storage" }
 func (stubCollection) Truncate(context.Context) error { return errBoom }
 
 func (stubCollection) ReadDocument(context.Context, string, any) (driver.DocumentMeta, error) {
+	return driver.DocumentMeta{}, errBoom
+}
+
+func (stubCollection) CreateDocument(context.Context, any) (driver.DocumentMeta, error) {
 	return driver.DocumentMeta{}, errBoom
 }
 
@@ -684,6 +689,51 @@ func Test_ArangoDB_Storage_Behavior(t *testing.T) {
 		require.Zero(t, m.Exp, "second Set without expiration must clear the deadline")
 	})
 
+	t.Run("concurrent sets of one key all succeed", func(t *testing.T) {
+		const writers, rounds = 32, 20
+		errs := make(chan error, writers*rounds)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for w := range writers {
+			wg.Go(func() {
+				<-start
+				for range rounds {
+					errs <- owner.Set("hot", []byte("writer-"+strconv.Itoa(w)), time.Hour)
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+
+		failed := 0
+		var last error
+		for err := range errs {
+			if err != nil {
+				failed++
+				last = err
+			}
+		}
+		require.Zero(t, failed, "of %d sets failed, the last with: %v", writers*rounds, last)
+
+		val, err := owner.Get("hot")
+		require.NoError(t, err)
+		require.Regexp(t, `^writer-\d+$`, string(val))
+	})
+
+	t.Run("set replaces the whole document", func(t *testing.T) {
+		ctx := context.Background()
+		_, err := owner.collection.CreateDocument(ctx, map[string]any{"_key": "whole", "val": "one", "exp": 0, "note": "added by something else"})
+		require.NoError(t, err)
+		require.NoError(t, owner.Set("whole", []byte("two"), 0))
+
+		var doc map[string]any
+		_, err = owner.collection.ReadDocument(ctx, "whole", &doc)
+		require.NoError(t, err)
+		require.Equal(t, "two", doc["val"])
+		require.NotContains(t, doc, "note")
+	})
+
 	t.Run("expiration is stored as a future unix deadline", func(t *testing.T) {
 		before := time.Now().Unix()
 		// One nanosecond, so a truncated deadline lands on now and fails regardless of the clock's phase.
@@ -853,9 +903,9 @@ func Test_ArangoDB_Unreachable_Operations(t *testing.T) {
 	require.ErrorIs(t, s.Delete("k"), errBoom)
 	require.ErrorIs(t, s.Reset(), errBoom)
 
-	// Set made one query, so a third is the collector sweeping again after a failed sweep. Close
+	// Only the collector makes queries, so a second one is it sweeping again after a failed sweep. Close
 	// must still return promptly.
-	require.Eventually(t, func() bool { return stub.queries.Load() > 2 }, 15*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return stub.queries.Load() > 1 }, 15*time.Second, 10*time.Millisecond)
 	done := make(chan error, 1)
 	go func() { done <- s.Close() }()
 	select {
